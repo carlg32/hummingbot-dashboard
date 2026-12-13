@@ -13,11 +13,18 @@ Intents:
 - HUD-12 plan, built as HUD-13: each card with a strategy shows P&L, volume and fills
   in a Trading strip under its title, worked out from the strategy's recorded fills
   (plus later one-off runs), since its first order, read-only and cached.
+- HUD-17 plan, built as HUD-19: each card with a strategy shows its Balances under
+  Trading, one row per strategy venue with every non-zero asset the host bridge reads
+  from the exchange, cached for ten minutes per container, with the bridge's password
+  on stdin only and never on the page.
 """
 
+import json
 import os
 import sqlite3
+import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from decimal import Decimal
@@ -30,7 +37,7 @@ import server
 WALLET = "openbot. Wallet not connected."
 
 
-def make_row(name, phase="Unlabeled", style="Unlabeled", legs=(), script="", note="", trading=None):
+def make_row(name, phase="Unlabeled", style="Unlabeled", legs=(), script="", note="", trading=None, balances=None):
     return {
         "bot": name,
         "running": "running",
@@ -41,6 +48,7 @@ def make_row(name, phase="Unlabeled", style="Unlabeled", legs=(), script="", not
         "script": script,
         "note": note,
         "trading": trading,
+        "balances": balances,
     }
 
 
@@ -66,8 +74,11 @@ class PageParser(HTMLParser):
                 "title": "", "container": "", "headings": [], "pill": "", "rows": [],
                 "style": attributes.get("data-style"),
                 "trade": {"heading": "", "nums": {}, "note": ""},
+                "balances": {"heading": "", "rows": [], "note": ""},
             })
         card = self.cards[-1] if self.cards and self.inside("article") else None
+        if card is not None and tag == "div" and "bal-row" in classes:
+            card["balances"]["rows"].append(["", ""])
         if card is not None and tag == "h2":
             self.text_target = (card, "title")
         elif card is not None and tag == "h3":
@@ -119,6 +130,16 @@ class PageParser(HTMLParser):
                 row[1] += data.strip()
         if self.standby_names and self.inside_standby() and self.inside("li"):
             self.standby_names[-1] += data.strip()
+        if self.cards and self.inside("article") and self.inside_class("section", "balances"):
+            balances = self.cards[-1]["balances"]
+            if self.inside("h3"):
+                balances["heading"] += data.strip()
+            elif self.inside("dt"):
+                balances["rows"][-1][0] += data.strip()
+            elif self.inside("dd"):
+                balances["rows"][-1][1] += data.strip()
+            elif self.inside("p"):
+                balances["note"] += data.strip()
 
     def inside(self, tag):
         return any(item[0] == tag for item in self.stack)
@@ -142,6 +163,13 @@ LIVE_ROWS = [
         legs=[("GRVT", "grvt_perpetual", "BNB-USDT"), ("Lighter", "lighter_perpetual", "BNB-USDC")],
         script="perp_xemm_hl_binance.py (conf_perp_xemm_bnb_grvt_lighter.yml)",
         note="bot program not started",
+        balances={
+            "state": "ok",
+            "venues": [
+                {"venue": "GRVT", "account": "grvt_perpetual", "assets": [("BNB", "0.12"), ("USDT", "128.4")]},
+                {"venue": "Lighter", "account": "lighter_perpetual", "assets": [("USDC", "96.15")]},
+            ],
+        },
     ),
     make_row("hb2", note="bot program not started"),
     make_row("hb3", note="bot program not started"),
@@ -151,6 +179,13 @@ LIVE_ROWS = [
         legs=[("Hyperliquid", "hyperliquid", "USOL-USDC"), ("Binance", "binance", "SOL-USDT")],
         script="v2_with_controllers.py (conf_v2_with_controllers_spot_xemm.yml)",
         note="bot program not started",
+        balances={
+            "state": "ok",
+            "venues": [
+                {"venue": "Hyperliquid", "account": "hyperliquid", "assets": [("SOL", "1.85")]},
+                {"venue": "Binance", "account": "binance", "assets": [("SOL", "12.5"), ("USDT", "350")]},
+            ],
+        },
     ),
 ]
 
@@ -306,8 +341,8 @@ class TitleTest(unittest.TestCase):
         self.assertEqual(
             [(card["title"], card["container"], card["headings"]) for card in parser.cards],
             [
-                ("Perps XEMM", "hb1", ["Trading", "Phase", "Script", "Container"]),
-                ("Spot XEMM", "hummingbot", ["Trading", "Phase", "Script", "Container"]),
+                ("Perps XEMM", "hb1", ["Trading", "Balances", "Phase", "Script", "Container"]),
+                ("Spot XEMM", "hummingbot", ["Trading", "Balances", "Phase", "Script", "Container"]),
             ],
         )
 
@@ -655,6 +690,279 @@ class MoneyFormatTest(unittest.TestCase):
         self.assertEqual(server.money(Decimal("-0.028865"), signed=True), "\u2212$0.0289")
         self.assertEqual(server.money(Decimal("72.828164")), "$72.83")
         self.assertEqual(server.money(Decimal("12345.6")), "$12,346")
+
+
+class FakeBridge:
+    """Stands in for docker exec, answering the way hb_bridge.py does."""
+
+    def __init__(self, totals=None, fail=None, delay=0.0):
+        self.totals = BRIDGE_TOTALS if totals is None else totals
+        self.fail = fail
+        self.delay = delay
+        self.calls = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append({"argv": list(argv), "input": kwargs.get("input")})
+        if self.delay:
+            time.sleep(self.delay)
+        if self.fail == "timeout":
+            raise subprocess.TimeoutExpired(argv, server.BRIDGE_TIMEOUT)
+        if self.fail == "exit":
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        if self.fail == "json":
+            return subprocess.CompletedProcess(argv, 0, "not json", "")
+        if self.fail == "error":
+            body = json.dumps({"ok": False, "error": "login failed: InvalidPasswordError"})
+            return subprocess.CompletedProcess(argv, 0, body, "")
+        container = argv[3]
+        body = json.dumps({"ok": True, "balances": self.totals.get(container, {})})
+        return subprocess.CompletedProcess(argv, 0, body, "")
+
+
+BRIDGE_TOTALS = {
+    "hb1": {
+        "grvt_perpetual": {"BNB": "0.12", "USDT": "128.40", "USDC": "0"},
+        "lighter_perpetual": {"USDC": "96.15"},
+        "binance_perpetual": {"USDT": "50.00"},
+    },
+    "hummingbot": {
+        "hyperliquid": {"SOL": "1.85"},
+        "binance": {"SOL": "12.5", "USDT": "350.00"},
+    },
+}
+
+HB1_LEGS = ("grvt_perpetual", "lighter_perpetual")
+
+
+class BalancesTest(unittest.TestCase):
+    def setUp(self):
+        server.BALANCE_CACHE.clear()
+        server.BALANCE_LOCKS.clear()
+        self.addCleanup(server.BALANCE_CACHE.clear)
+        self.addCleanup(server.BALANCE_LOCKS.clear)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.password = self.folder / "password"
+        self.password.write_text("hunter2\n", encoding="utf-8")
+
+    def fetch(self, bridge, container="hb1", connectors=HB1_LEGS, password=None):
+        with mock.patch.object(server, "BRIDGE_PASSWORD", password or self.password), mock.patch.object(
+            server.subprocess, "run", bridge
+        ):
+            return server.balances_for(container, list(connectors))
+
+    def build(self, bridge, containers, roots, notes=None):
+        def fake_api(path):
+            return {
+                "/docker/active-containers": (200, containers),
+                "/accounts/": (200, []),
+                "/accounts/gateway/wallets": (503, None),
+                "/bot-orchestration/bot-runs": (200, {}),
+            }.get(path, (404, None))
+
+        with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server, "api_get", fake_api
+        ), mock.patch.object(server, "instance_root", lambda name: roots.get(name)), mock.patch.object(
+            server, "strategy_note", lambda name: (notes or {}).get(name, "")
+        ), mock.patch.object(server.subprocess, "run", bridge):
+            return server.build_rows()
+
+    def hb1_root(self):
+        root = self.folder / "hb1"
+        write_instance(
+            root,
+            {"conf_perp_xemm_bnb_grvt_lighter.yml": HB1_PERP_XEMM},
+            {},
+            [("logs_conf_perp_xemm_bnb_grvt_lighter.log", 0)],
+        )
+        return root
+
+    def test_each_strategy_venue_shows_every_non_zero_asset(self):
+        balances = self.fetch(FakeBridge())
+
+        card = parse([make_row("hb1", style="Perps XEMM", script="perp.py", balances=balances)]).cards[0]
+
+        self.assertEqual(card["balances"]["heading"], "Balances")
+        self.assertEqual(
+            card["balances"]["rows"],
+            [["GRVT", "0.12 BNB · 128.4 USDT"], ["Lighter", "96.15 USDC"]],
+        )
+        self.assertEqual(card["balances"]["note"], "Reported by the exchanges · cached up to 10 minutes")
+
+    def test_a_venue_whose_balances_are_all_zero_shows_no_amounts(self):
+        totals = {"hb1": {"grvt_perpetual": {"USDC": "0.000000"}}}
+        balances = self.fetch(FakeBridge(totals=totals), connectors=("grvt_perpetual",))
+
+        card = parse([make_row("hb1", style="Perps XEMM", script="perp.py", balances=balances)]).cards[0]
+
+        self.assertEqual(card["balances"]["rows"], [])
+        self.assertEqual(card["balances"]["note"], "No non-zero balances reported")
+
+    def test_a_venue_the_exchange_refused_says_unavailable(self):
+        totals = {"hb1": {"grvt_perpetual": {"USDT": "128.40"}}}
+
+        balances = self.fetch(FakeBridge(totals=totals))
+
+        card = parse([make_row("hb1", style="Perps XEMM", script="perp.py", balances=balances)]).cards[0]
+        self.assertEqual(
+            card["balances"]["rows"],
+            [["GRVT", "128.4 USDT"], ["Lighter", "Unavailable"]],
+        )
+
+    def test_a_card_with_no_strategy_venue_asks_no_exchange(self):
+        bridge = FakeBridge()
+
+        balances = self.fetch(bridge, connectors=())
+
+        card = parse([make_row("hb1", style="Perps XEMM", script="perp.py", balances=balances)]).cards[0]
+        self.assertEqual(balances, {"state": "empty"})
+        self.assertEqual(card["balances"]["note"], "No strategy venue to ask")
+        self.assertEqual(bridge.calls, [])
+
+    def test_a_second_page_build_inside_ten_minutes_reuses_the_fetch(self):
+        bridge = FakeBridge()
+
+        first = self.fetch(bridge)
+        second = self.fetch(bridge)
+
+        self.assertEqual(len(bridge.calls), 1)
+        self.assertEqual(first, second)
+
+    def test_a_build_after_the_window_fetches_again(self):
+        bridge = FakeBridge()
+
+        with mock.patch.object(server, "BALANCE_TTL", 0):
+            self.fetch(bridge)
+            self.fetch(bridge)
+
+        self.assertEqual(len(bridge.calls), 2)
+
+    def test_two_builds_at_once_share_one_fetch(self):
+        bridge = FakeBridge(delay=0.15)
+        results = []
+
+        with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server.subprocess, "run", bridge
+        ):
+            workers = [
+                threading.Thread(target=lambda: results.append(server.balances_for("hb1", list(HB1_LEGS))))
+                for _ in range(2)
+            ]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join()
+
+        self.assertEqual(len(bridge.calls), 1)
+        self.assertEqual(results[0], results[1])
+
+    def test_one_bridge_call_per_container_asks_every_connector(self):
+        bridge = FakeBridge()
+
+        self.fetch(bridge)
+
+        argv = bridge.calls[0]["argv"]
+        self.assertEqual(argv[-1], "balances")
+        self.assertEqual(argv[3], "hb1")
+        start = argv.index("timeout")
+        self.assertEqual(argv[start : start + 4], ["timeout", "-s", "KILL", str(server.BRIDGE_KILL_AFTER)])
+        self.assertLess(server.BRIDGE_KILL_AFTER, server.BRIDGE_TIMEOUT)
+
+    def test_the_card_keeps_only_the_connectors_its_strategy_names(self):
+        bridge = FakeBridge()
+
+        rows, _note = self.build(
+            bridge,
+            [{"name": "hb1", "status": "running"}, {"name": "hb2", "status": "running"}],
+            {"hb1": self.hb1_root()},
+            {"hb1": "bot program not started", "hb2": "bot program not started"},
+        )
+
+        self.assertEqual(len(bridge.calls), 1)
+        self.assertEqual(bridge.calls[0]["argv"][3], "hb1")
+        self.assertEqual(
+            [venue["account"] for venue in rows[0]["balances"]["venues"]],
+            ["grvt_perpetual", "lighter_perpetual"],
+        )
+        card = parse(rows).cards[0]
+        self.assertNotIn("Binance", [row[0] for row in card["balances"]["rows"]])
+        self.assertEqual(rows[1]["balances"], {"state": "on-standby"})
+
+    def test_a_bot_on_standby_gets_no_strip_and_no_bridge_call(self):
+        bridge = FakeBridge()
+
+        rows, _note = self.build(bridge, [{"name": "hb2", "status": "running"}], {}, {})
+        parser = parse(rows)
+
+        self.assertEqual(parser.cards, [])
+        self.assertEqual(parser.standby_names, ["hb2"])
+        self.assertEqual(bridge.calls, [])
+
+    def test_a_stopped_bot_program_still_shows_its_balances(self):
+        bridge = FakeBridge()
+
+        rows, _note = self.build(
+            bridge,
+            [{"name": "hb1", "status": "running"}],
+            {"hb1": self.hb1_root()},
+            {"hb1": "bot program not started"},
+        )
+        card = parse(rows).cards[0]
+
+        self.assertEqual(card["pill"], "Bot has stopped")
+        self.assertEqual(card["balances"]["rows"][0][0], "GRVT")
+        self.assertEqual(len(bridge.calls), 1)
+
+    def test_a_failed_bridge_call_costs_only_that_strip(self):
+        for failure in ("exit", "timeout", "json", "error"):
+            with self.subTest(failure=failure):
+                server.BALANCE_CACHE.clear()
+                balances = self.fetch(FakeBridge(fail=failure))
+                row = make_row(
+                    "hb1", style="Perps XEMM", script="perp.py", note="bot program not started",
+                    trading={
+                        "state": "ok", "start": 1797135601000, "last_fill": 1797136963500,
+                        "pnl": Decimal("0.5"), "volume": Decimal("72"), "fills": 2, "excluded": 0,
+                    },
+                    balances=balances,
+                )
+
+                card = parse([row]).cards[0]
+
+                self.assertEqual(card["balances"]["note"], "Balances unavailable right now")
+                self.assertEqual(card["trade"]["nums"]["Fills"], "2")
+                self.assertEqual((card["title"], card["container"]), ("Perps XEMM", "hb1"))
+
+    def test_a_missing_password_file_skips_the_call(self):
+        bridge = FakeBridge()
+
+        balances = self.fetch(bridge, password=self.folder / "not-there")
+
+        self.assertEqual(balances, {"state": "unavailable"})
+        self.assertEqual(bridge.calls, [])
+
+    def test_the_password_travels_on_stdin_and_reaches_no_page_or_log(self):
+        secret = "s3cret-value-42"
+        self.password.write_text(secret + "\n", encoding="utf-8")
+        failing = FakeBridge(fail="exit")
+        working = FakeBridge()
+        with self.assertLogs("bot-page", level="WARNING") as captured:
+            unavailable = self.fetch(failing)
+            unavailable_page = server.page(
+                [make_row("hb1", style="Perps XEMM", script="perp.py", balances=unavailable)], ""
+            ).decode()
+        ok = self.fetch(working)
+        live_page = server.page(
+            [make_row("hb1", style="Perps XEMM", script="perp.py", balances=ok)], ""
+        ).decode()
+
+        self.assertEqual(unavailable, {"state": "unavailable"})
+        for call in failing.calls + working.calls:
+            self.assertEqual(call["input"], secret + "\n")
+            self.assertNotIn(secret, " ".join(call["argv"]))
+        for text in (unavailable_page, live_page, "\n".join(captured.output)):
+            self.assertNotIn(secret, text)
 
 
 if __name__ == "__main__":

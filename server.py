@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Private read-only list of Hummingbot containers.
 
-Listens on 127.0.0.1 only. Reads the API password in memory and never writes it.
+Listens on 127.0.0.1 only. Reads the API password and the bridge's client password in
+memory and never writes either.
 GET requests only. No start, stop, or trade actions.
 """
 
@@ -14,6 +15,8 @@ import logging
 import re
 import sqlite3
 import subprocess
+import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -49,6 +52,16 @@ SQLITE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.sqlite$")
 MANILA = timezone(timedelta(hours=8))
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 TRADING_CACHE: dict[str, tuple[int, int, dict]] = {}
+BRIDGE_PASSWORD = Path("/etc/hummingbot-bridge/password")
+BRIDGE_SCRIPT = "/home/hummingbot/hb_bridge.py"  # mounted into every bot container
+BRIDGE_TIMEOUT = 25
+BRIDGE_KILL_AFTER = 20  # ends the bridge inside the container before the client gives up
+BALANCE_TTL = 600.0
+CONTAINER_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+AMOUNT_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?$")
+BALANCE_CACHE: dict[str, tuple[float, dict]] = {}
+BALANCE_LOCKS: dict[str, threading.Lock] = {}
+BALANCE_GUARD = threading.Lock()
 logger = logging.getLogger("bot-page")
 
 
@@ -478,6 +491,164 @@ def money(value: Decimal, signed: bool = False) -> str:
     return "$" + digits
 
 
+class BridgeError(Exception):
+    """A bridge call that did not give usable per-asset totals."""
+
+
+def balance_amount(value: object) -> str:
+    """A bridge amount as a plain number, or nothing when it is zero or not a number.
+    The bridge prints Decimals as strings, which can arrive in exponent form."""
+    text = str(value).strip()
+    if not AMOUNT_RE.fullmatch(text):
+        return ""
+    amount = Decimal(text)
+    if amount == 0:
+        return ""
+    plain = format(amount, "f")
+    if "." in plain:
+        plain = plain.rstrip("0").rstrip(".")
+    return plain
+
+
+def bridge_password() -> str:
+    """The client password, read for each fetch and handed to the bridge on stdin only."""
+    return BRIDGE_PASSWORD.read_text(encoding="utf-8").strip("\r\n")
+
+
+def bridge_balances(container: str) -> dict:
+    """Every connector's asset totals the bridge reports for one container.
+
+    The bridge decrypts every connector with keys and asks every exchange whichever
+    command it is given, so one `balances` run serves every card for that container.
+    The password reaches the bridge through the process's stdin and nowhere else:
+    argv would be readable by every process on the host. The inner timeout ends the
+    bridge itself, because killing the docker client leaves it running with decrypted
+    keys and open exchange calls.
+    """
+    if not CONTAINER_RE.fullmatch(container):
+        raise BridgeError("name refused")
+    password = bridge_password()
+    result = subprocess.run(
+        [
+            DOCKER, "exec", "-i", container,
+            "timeout", "-s", "KILL", str(BRIDGE_KILL_AFTER),
+            "python3", BRIDGE_SCRIPT, "balances",
+        ],
+        input=password + "\n",
+        text=True,
+        capture_output=True,
+        timeout=BRIDGE_TIMEOUT,
+    )
+    if result.returncode != 0:
+        raise BridgeError("bridge failed")
+    try:
+        body = json.loads(result.stdout or "")
+    except json.JSONDecodeError:
+        raise BridgeError("bridge gave no JSON")
+    if not isinstance(body, dict) or body.get("ok") is not True or not isinstance(body.get("balances"), dict):
+        raise BridgeError("bridge reported an error")
+    return body["balances"]
+
+
+def fetch_balances(container: str, connectors: tuple[str, ...]) -> dict:
+    """The strategy venues' totals from that container's one bridge answer.
+
+    A strategy connector the answer leaves out was refused by its exchange, such as a
+    failed login or a rate limit, so it reads as unavailable instead of as an empty
+    wallet.
+    """
+    reported = cached_bridge_balances(container)
+    venues = []
+    for connector in connectors:
+        assets = reported.get(connector)
+        if not isinstance(assets, dict):
+            venues.append(
+                {"venue": venue_name(connector), "account": connector, "assets": [], "unavailable": True}
+            )
+            continue
+        clean = []
+        for symbol, value in assets.items():
+            amount = balance_amount(value)
+            if amount and isinstance(symbol, str) and symbol.strip():
+                clean.append((symbol.strip(), amount))
+        clean.sort(key=lambda item: item[0].upper())
+        venues.append({"venue": venue_name(connector), "account": connector, "assets": clean})
+    return {"state": "ok", "venues": venues}
+
+
+def cached_bridge_balances(container: str) -> dict:
+    """The container's whole bridge answer, reused for BALANCE_TTL, one fetch in flight.
+    A second page build waits for that fetch and reuses it, so a refresh never
+    multiplies the exchanges the bridge calls.
+    """
+    cached = BALANCE_CACHE.get(container)
+    if cached is not None and time.monotonic() - cached[0] < BALANCE_TTL:
+        return cached[1]
+    with BALANCE_GUARD:
+        lock = BALANCE_LOCKS.setdefault(container, threading.Lock())
+    with lock:
+        cached = BALANCE_CACHE.get(container)
+        if cached is not None and time.monotonic() - cached[0] < BALANCE_TTL:
+            return cached[1]
+        balances = bridge_balances(container)
+        BALANCE_CACHE[container] = (time.monotonic(), balances)
+        return balances
+
+
+def balances_for(container: str, connectors: list[str]) -> dict:
+    """The strip's state for one bot. A failure costs this strip, never the page, and
+    neither the password nor the bridge's own message reaches the page or the log."""
+    wanted = unique(connectors)
+    if not wanted:
+        return {"state": "empty"}
+    try:
+        return fetch_balances(container, tuple(wanted))
+    except Exception as exc:  # bridge, exchange, password or timeout: one strip, not the page
+        logger.warning("balances unavailable for %s: %s", container, type(exc).__name__)
+        return {"state": "unavailable"}
+
+
+def cache_caption() -> str:
+    minutes = int(BALANCE_TTL // 60)
+    return f"cached up to {minutes} minutes" if minutes else "not cached"
+
+
+def balances_strip(balances: dict | None) -> str:
+    """The card's account balances: exchange-reported totals and nothing secret."""
+    if not balances:
+        return ""
+    state = balances.get("state")
+    if state == "on-standby":
+        return ""
+    opening = '<section class="balances" aria-label="Account balances">'
+    if state == "empty":
+        return opening + '<h3>Balances</h3><p class="bal-asof">No strategy venue to ask</p></section>'
+    if state == "unavailable":
+        return opening + '<h3>Balances</h3><p class="bal-unavailable">Balances unavailable right now</p></section>'
+    venues = [
+        venue
+        for venue in (balances.get("venues") or [])
+        if venue.get("assets") or venue.get("unavailable")
+    ]
+    if not venues:
+        return opening + '<h3>Balances</h3><p class="bal-asof">No non-zero balances reported</p></section>'
+    rows = []
+    for venue in venues:
+        label = html.escape(venue.get("venue") or "Venue")
+        if venue.get("unavailable"):
+            rows.append(f'<div class="bal-row"><dt>{label}</dt><dd class="bal-none">Unavailable</dd></div>')
+            continue
+        assets = " &middot; ".join(
+            f"{html.escape(amount)} {html.escape(symbol)}" for symbol, amount in venue["assets"]
+        )
+        rows.append(f'<div class="bal-row"><dt>{label}</dt><dd>{assets}</dd></div>')
+    return (
+        opening
+        + f'<h3>Balances</h3><dl class="bal-nums">{"".join(rows)}</dl>'
+        + f'<p class="bal-asof">Reported by the exchanges &middot; {cache_caption()}</p></section>'
+    )
+
+
 def trading_strip(trading: dict | None) -> str:
     state = (trading or {}).get("state") or "empty"
     opening = '<section class="trading" aria-label="Trading numbers">'
@@ -648,6 +819,11 @@ def build_rows() -> tuple[list[dict], str]:
     for row in rows:
         if not row["wallet"]:
             row["wallet"] = wallet
+        row["balances"] = (
+            {"state": "on-standby"}
+            if on_standby(row)
+            else balances_for(row["bot"], [leg["account"] for leg in row["legs"] if leg["account"]])
+        )
     return rows, ""
 
 
@@ -724,6 +900,13 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .trade-nums dd.none { color: var(--muted); }
 .trade-asof { margin-top: 7px; font-size: 12px; color: var(--muted); }
 .trade-unavailable { border: 1px dashed var(--line); border-radius: 10px; padding: 9px 10px; }
+.bal-nums { display: grid; gap: 8px; margin: 0; }
+.bal-row { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 7px 9px 8px; }
+.bal-row dt { font: 600 10.5px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.bal-row dd { margin: 3px 0 0; font: 600 14px/1.35 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--ink); overflow-wrap: anywhere; }
+.bal-row dd.bal-none { font: 500 12.5px/1.4 system-ui, sans-serif; color: var(--muted); }
+.bal-asof { margin-top: 7px; font-size: 12px; color: var(--muted); }
+.bal-unavailable { border: 1px dashed var(--line); border-radius: 10px; padding: 9px 10px; }
 .unl { margin-top: 7px; text-align: center; font-size: 12px; color: var(--muted); }
 .markets table { width: 100%; border-collapse: separate; border-spacing: 0 8px; margin: -8px 0; }
 .markets th { padding: 8px 11px 0 0; text-align: left; vertical-align: bottom; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
@@ -806,6 +989,7 @@ def bot_card(row: dict) -> str:
         f'<div class="top"><h2{title_attr}>{html.escape(title)}</h2><div class="tags">',
         f'<span class="pill {pill_class}">{html.escape(pill_text)}</span></div></div>',
         trading_strip(row.get("trading")),
+        balances_strip(row.get("balances")),
         '<section class="phase"><h3>Phase</h3>',
         f'<ol class="track" data-at="{step}"><li>Connector test</li><li>Live run</li><li>Production</li></ol>',
     ]
