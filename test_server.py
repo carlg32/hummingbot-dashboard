@@ -17,6 +17,9 @@ Intents:
   Trading, one row per strategy venue with every non-zero asset the host bridge reads
   from the exchange, cached for ten minutes per container, with the bridge's password
   on stdin only and never on the page.
+- HUD-22: Phase sits above Trading, Balances sits below Venues, amounts show two
+  decimals, and only pair base/quote assets are listed (Spot XEMM: USOL, USDC, USDT,
+  SOL — not USD1 or WLFI).
 """
 
 import json
@@ -166,7 +169,7 @@ LIVE_ROWS = [
         balances={
             "state": "ok",
             "venues": [
-                {"venue": "GRVT", "account": "grvt_perpetual", "assets": [("BNB", "0.12"), ("USDT", "128.4")]},
+                {"venue": "GRVT", "account": "grvt_perpetual", "assets": [("BNB", "0.12"), ("USDT", "128.40")]},
                 {"venue": "Lighter", "account": "lighter_perpetual", "assets": [("USDC", "96.15")]},
             ],
         },
@@ -182,8 +185,8 @@ LIVE_ROWS = [
         balances={
             "state": "ok",
             "venues": [
-                {"venue": "Hyperliquid", "account": "hyperliquid", "assets": [("SOL", "1.85")]},
-                {"venue": "Binance", "account": "binance", "assets": [("SOL", "12.5"), ("USDT", "350")]},
+                {"venue": "Hyperliquid", "account": "hyperliquid", "assets": [("USOL", "1.85"), ("USDC", "40.00")]},
+                {"venue": "Binance", "account": "binance", "assets": [("SOL", "12.50"), ("USDT", "350.00")]},
             ],
         },
     ),
@@ -341,8 +344,8 @@ class TitleTest(unittest.TestCase):
         self.assertEqual(
             [(card["title"], card["container"], card["headings"]) for card in parser.cards],
             [
-                ("Perps XEMM", "hb1", ["Trading", "Balances", "Phase", "Script", "Container"]),
-                ("Spot XEMM", "hummingbot", ["Trading", "Balances", "Phase", "Script", "Container"]),
+                ("Perps XEMM", "hb1", ["Phase", "Trading", "Balances", "Script", "Container"]),
+                ("Spot XEMM", "hummingbot", ["Phase", "Trading", "Balances", "Script", "Container"]),
             ],
         )
 
@@ -355,7 +358,7 @@ class TitleTest(unittest.TestCase):
         card = parse([row]).cards[0]
         self.assertEqual(
             (card["title"], card["container"], card["headings"]),
-            ("Trade style not labeled", "hb1", ["Trading", "Phase", "Container"]),
+            ("Trade style not labeled", "hb1", ["Phase", "Trading", "Container"]),
         )
 
 
@@ -721,17 +724,20 @@ class FakeBridge:
 
 BRIDGE_TOTALS = {
     "hb1": {
-        "grvt_perpetual": {"BNB": "0.12", "USDT": "128.40", "USDC": "0"},
-        "lighter_perpetual": {"USDC": "96.15"},
+        "grvt_perpetual": {"BNB": "0.1234", "USDT": "128.4", "USDC": "0", "USD1": "9.99"},
+        "lighter_perpetual": {"USDC": "96.156", "WLFI": "100"},
         "binance_perpetual": {"USDT": "50.00"},
     },
     "hummingbot": {
-        "hyperliquid": {"SOL": "1.85"},
-        "binance": {"SOL": "12.5", "USDT": "350.00"},
+        "hyperliquid": {"USOL": "1.85", "USDC": "40.1", "USD1": "9.99", "WLFI": "100"},
+        "binance": {"SOL": "12.5", "USDT": "350", "BNB": "1.234"},
     },
 }
 
 HB1_LEGS = ("grvt_perpetual", "lighter_perpetual")
+HB1_PAIRS = ("BNB-USDT", "BNB-USDC")
+SPOT_LEGS = ("hyperliquid", "binance")
+SPOT_PAIRS = ("USOL-USDC", "SOL-USDT")
 
 
 class BalancesTest(unittest.TestCase):
@@ -746,11 +752,11 @@ class BalancesTest(unittest.TestCase):
         self.password = self.folder / "password"
         self.password.write_text("hunter2\n", encoding="utf-8")
 
-    def fetch(self, bridge, container="hb1", connectors=HB1_LEGS, password=None):
+    def fetch(self, bridge, container="hb1", connectors=HB1_LEGS, pairs=HB1_PAIRS, password=None):
         with mock.patch.object(server, "BRIDGE_PASSWORD", password or self.password), mock.patch.object(
             server.subprocess, "run", bridge
         ):
-            return server.balances_for(container, list(connectors))
+            return server.balances_for(container, list(connectors), list(pairs))
 
     def build(self, bridge, containers, roots, notes=None):
         def fake_api(path):
@@ -778,7 +784,8 @@ class BalancesTest(unittest.TestCase):
         )
         return root
 
-    def test_each_strategy_venue_shows_every_non_zero_asset(self):
+    def test_each_strategy_venue_shows_traded_assets_to_two_decimals(self):
+        # HUD-22: amounts trim to two decimals; only pair base/quote assets are kept.
         balances = self.fetch(FakeBridge())
 
         card = parse([make_row("hb1", style="Perps XEMM", script="perp.py", balances=balances)]).cards[0]
@@ -786,13 +793,54 @@ class BalancesTest(unittest.TestCase):
         self.assertEqual(card["balances"]["heading"], "Balances")
         self.assertEqual(
             card["balances"]["rows"],
-            [["GRVT", "0.12 BNB · 128.4 USDT"], ["Lighter", "96.15 USDC"]],
+            [["GRVT", "0.12 BNB · 128.40 USDT"], ["Lighter", "96.16 USDC"]],
         )
         self.assertEqual(card["balances"]["note"], "Reported by the exchanges · cached up to 10 minutes")
 
+    def test_spot_xemm_lists_only_pair_assets_not_wallet_dust(self):
+        # HUD-22: Spot XEMM pairs USOL-USDC and SOL-USDT keep USOL, USDC, USDT, SOL only.
+        balances = self.fetch(
+            FakeBridge(), container="hummingbot", connectors=SPOT_LEGS, pairs=SPOT_PAIRS
+        )
+
+        card = parse([
+            make_row(
+                "hummingbot",
+                style="Spot XEMM",
+                script="spot.py",
+                legs=[
+                    ("Hyperliquid", "hyperliquid", "USOL-USDC"),
+                    ("Binance", "binance", "SOL-USDT"),
+                ],
+                balances=balances,
+            )
+        ]).cards[0]
+
+        self.assertEqual(
+            card["balances"]["rows"],
+            [["Hyperliquid", "40.10 USDC · 1.85 USOL"], ["Binance", "12.50 SOL · 350.00 USDT"]],
+        )
+        shown = " ".join(row[1] for row in card["balances"]["rows"])
+        self.assertNotIn("USD1", shown)
+        self.assertNotIn("WLFI", shown)
+        self.assertNotIn("BNB", shown)
+
+    def test_a_traded_asset_with_zero_balance_is_left_out(self):
+        # HUD-22: zero balances stay hidden even when the asset is on a pair.
+        totals = {"hb1": {"grvt_perpetual": {"BNB": "0.000000", "USDT": "10"}}}
+        balances = self.fetch(
+            FakeBridge(totals=totals), connectors=("grvt_perpetual",), pairs=("BNB-USDT",)
+        )
+
+        card = parse([make_row("hb1", style="Perps XEMM", script="perp.py", balances=balances)]).cards[0]
+
+        self.assertEqual(card["balances"]["rows"], [["GRVT", "10.00 USDT"]])
+
     def test_a_venue_whose_balances_are_all_zero_shows_no_amounts(self):
         totals = {"hb1": {"grvt_perpetual": {"USDC": "0.000000"}}}
-        balances = self.fetch(FakeBridge(totals=totals), connectors=("grvt_perpetual",))
+        balances = self.fetch(
+            FakeBridge(totals=totals), connectors=("grvt_perpetual",), pairs=("BNB-USDC",)
+        )
 
         card = parse([make_row("hb1", style="Perps XEMM", script="perp.py", balances=balances)]).cards[0]
 
@@ -807,7 +855,7 @@ class BalancesTest(unittest.TestCase):
         card = parse([make_row("hb1", style="Perps XEMM", script="perp.py", balances=balances)]).cards[0]
         self.assertEqual(
             card["balances"]["rows"],
-            [["GRVT", "128.4 USDT"], ["Lighter", "Unavailable"]],
+            [["GRVT", "128.40 USDT"], ["Lighter", "Unavailable"]],
         )
 
     def test_a_card_with_no_strategy_venue_asks_no_exchange(self):
@@ -846,7 +894,11 @@ class BalancesTest(unittest.TestCase):
             server.subprocess, "run", bridge
         ):
             workers = [
-                threading.Thread(target=lambda: results.append(server.balances_for("hb1", list(HB1_LEGS))))
+                threading.Thread(
+                    target=lambda: results.append(
+                        server.balances_for("hb1", list(HB1_LEGS), list(HB1_PAIRS))
+                    )
+                )
                 for _ in range(2)
             ]
             for worker in workers:

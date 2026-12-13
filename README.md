@@ -1,4 +1,4 @@
-﻿# Hummingbot dashboard
+# Hummingbot dashboard
 
 A private page that lists running Hummingbot bots. It is read only. It cannot place, cancel, start, or stop a trade.
 
@@ -7,12 +7,12 @@ The page shows:
 - whether the container is running, and Bot has stopped when the bot program inside it is not running
 - phase: Initial Connector Test, Live Run Test, Production Run, or Unlabeled
 - trading style: Market making, XEMM, Spot XEMM, Perps XEMM, Arbitrage, Directional, or Unlabeled
-- venues and venue account names, each venue on the same row as its market pair
 - trading numbers: P&L, trading volume and fill count from the bot's strategy database
-- account balances: each strategy venue's asset totals, as the connected exchange reports them
+- venues and venue account names, each venue on the same row as its market pair
+- account balances: each strategy venue's totals for the assets its pairs trade, as the connected exchange reports them
 - the account name, and the wallet only when the wallet service is connected
 
-Each bot with data gets its own vertical card. The card's title is the bot's trading style, or Trade style not labeled when it has none, and its container name, such as hb1, sits at the bottom below the script. Bots on Standby lists, by container name only, the running bots whose script, venues, pairs, and venue accounts are all blank.
+Each bot with data gets its own vertical card. The card's title is the bot's trading style, or Trade style not labeled when it has none. On the card, Phase sits above Trading, Venues sit above Balances, and the container name, such as hb1, sits at the bottom below the script. Bots on Standby lists, by container name only, the running bots whose script, venues, pairs, and venue accounts are all blank.
 
 It listens on 127.0.0.1 port 8091. It is not meant to be opened on the public internet.
 
@@ -26,7 +26,7 @@ Venues and pairs come from the script settings of each bot's newest strategy run
 
 ## Trading numbers
 
-Each card with a strategy shows a Trading strip under its title: P&L, trading volume and fill count. They are worked out from the fills the strategy recorded since its first order, taken from the strategy's SQLite file and from later one-off runs, such as close-outs, whose settings name a `*_once.py` script.
+Each card with a strategy shows a Trading strip under Phase: P&L, trading volume and fill count. They are worked out from the fills the strategy recorded since its first order, taken from the strategy's SQLite file and from later one-off runs, such as close-outs, whose settings name a `*_once.py` script.
 
 P&L is sells minus buys, minus fees, plus funding payments, plus any base asset still held at its last fill price. Volume adds each fill's price times its amount. USDT, USDC, USD, FDUSD, USDE and DAI count as $1; fills in other quotes are left out and the card says how many. Hyperliquid's USOL, UBTC and UETH count as SOL, BTC and ETH. The numbers are as of the last fill, not a live price.
 
@@ -34,11 +34,11 @@ The page opens each file read-only, runs only reads, and closes it straight away
 
 ## Account balances
 
-Each card with a strategy shows its Balances under Trading: one row per venue in the strategy, listing every non-zero asset the exchange reports for that venue's account. Zero balances are left out. A venue whose exchange refused the request, such as a failed login or a rate limit, says Unavailable instead of showing an empty wallet, and a card with a script but no venue account says there is no strategy venue to ask.
+Each card with a strategy shows its Balances under Venues: one row per venue in the strategy, listing only the non-zero balances for assets named by the strategy pairs (each pair's base and quote). Amounts are trimmed to two decimal places. Other coins the account holds, and zero balances, are left out. A venue whose exchange refused the request, such as a failed login or a rate limit, says Unavailable instead of showing an empty wallet, and a card with a script but no venue account says there is no strategy venue to ask.
 
 They come from the host bridge mounted inside each bot's container, `hb_bridge.py balances`, which is the same code path as the Hummingbot client's `balance` command. The bridge decrypts every connector that has keys and asks each exchange, and the card then keeps only the strategy's venues. The page makes one bridge call per bot, whether or not the bot program is running, since the bridge needs the client password rather than a live strategy. Asking the bridge for just the strategy venues would take an edit to `hb_bridge.py` on the host, which this change does not make.
 
-The page service runs as root and reads the bridge's password file on the host for each fetch. The password is passed to the bridge on its standard input. It never appears on the page, in a query string, in a file, or in a log line. A result is reused for up to ten minutes for the same container, so opening the page again does not multiply the exchange calls. The amounts are as the exchanges report them, with no conversion between assets.
+The page service runs as root and reads the bridge's password file on the host for each fetch. The password is passed to the bridge on its standard input. It never appears on the page, in a query string, in a file, or in a log line. A result is reused for up to ten minutes for the same container, so opening the page again does not multiply the exchange calls. The amounts are as the exchanges report them, trimmed to two decimal places, with no conversion between assets.
 
 A missing password file, a bridge timeout, or a bridge error makes that card's Balances say the balances are unavailable, while the rest of the page still loads.
 
