@@ -60,6 +60,13 @@ SQLITE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.sqlite$")
 MANILA = timezone(timedelta(hours=8))
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 TRADING_CACHE: dict[str, tuple[int, int, dict]] = {}
+# One run-summary.json per reviewed run, written by the run review. Read only, never written.
+RUNS_ROOT = Path("/var/lib/openbot/hummingbot-strategies/runs")
+RUN_SUMMARY_GLOB = "*/06-review/run-summary.json"
+RUN_SUMMARY_MAX_BYTES = 64 * 1024
+RUN_SUMMARY_CACHE: dict[str, tuple[int, int, dict | None]] = {}
+SETTINGS_STEM_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
+QUOTE_NOTE = "USDT and USDC counted as $1"
 BRIDGE_PASSWORD = Path("/etc/hummingbot-bridge/password")
 BRIDGE_SCRIPT = "/home/hummingbot/hb_bridge.py"  # mounted into every bot container
 BRIDGE_TIMEOUT = 25
@@ -372,10 +379,21 @@ def read_trade_file(path: Path) -> dict:
             " COALESCE(trade_fee_in_quote, 0) FROM TradeFill ORDER BY timestamp"
         ).fetchall()
         funding = connection.execute("SELECT timestamp, amount FROM FundingPayment").fetchall()
-        first_order = connection.execute('SELECT MIN(creation_timestamp) FROM "Order"').fetchone()[0]
+        orders = [
+            row[0]
+            for row in connection.execute(
+                'SELECT creation_timestamp FROM "Order" WHERE creation_timestamp IS NOT NULL'
+                " ORDER BY creation_timestamp"
+            )
+        ]
     finally:
         connection.close()
-    return {"fills": fills, "funding": funding, "first_order": first_order}
+    return {
+        "fills": fills,
+        "funding": funding,
+        "first_order": orders[0] if orders else None,
+        "orders": orders,
+    }
 
 
 def cached_trade_file(path: Path) -> dict | None:
@@ -500,11 +518,214 @@ def trading_summary(root: Path | None, settings: str) -> dict:
     return {"state": "ok", "start": start, **summary}
 
 
+def settings_stem(settings: str) -> str:
+    """A settings file's name without folder or .yml, the form run summaries name it by."""
+    name = Path(settings or "").name
+    for suffix in (".yml", ".yaml"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    return name if SETTINGS_STEM_RE.fullmatch(name) else ""
+
+
+def utc_milliseconds(value: object, field: str) -> int | None:
+    """An ISO UTC time from a run summary in milliseconds, or None when it was not read."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field} is not a time")
+    text = value.strip()
+    # fromisoformat before Python 3.11 refuses the Z suffix.
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        raise ValueError(f"{field} is not a time") from None
+    if moment.tzinfo is None:
+        raise ValueError(f"{field} has no time zone")
+    try:
+        return round(moment.timestamp() * 1000)
+    except (OverflowError, OSError):
+        raise ValueError(f"{field} is out of range") from None
+
+
+def summary_number(body: dict, field: str) -> Decimal | None:
+    value = body.get(field)
+    if value is None:
+        return None
+    # bool is an int in Python, and a JSON true is not an amount.
+    if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
+        raise ValueError(f"{field} is not a number")
+    number = Decimal(value)
+    if not number.is_finite():
+        raise ValueError(f"{field} is not a number")
+    return number
+
+
+def summary_text(body: dict, field: str) -> str | None:
+    value = body.get(field)
+    if not isinstance(value, str):
+        return None
+    return short(value) or None
+
+
+def parse_run_summary(raw: bytes) -> dict:
+    """One schema 1 run-summary.json as a card uses it.
+
+    A null value stays None, so the card says "not read" instead of estimating it, and
+    numbers are kept exactly as written, corrected files included. A file the card
+    cannot place or trust raises ValueError with a short reason for the log.
+    """
+    try:
+        body = json.loads(raw.decode("utf-8"), parse_float=Decimal)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise ValueError("bad JSON") from None
+    if not isinstance(body, dict):
+        raise ValueError("bad JSON")
+    schema = body.get("schema")
+    if type(schema) is not int or schema != 1:
+        raise ValueError("unknown schema")
+    run = body.get("run_number")
+    if type(run) is not int or run < 1:
+        raise ValueError("run_number is not a run number")
+    container = body.get("container")
+    if not isinstance(container, str) or not CONTAINER_RE.fullmatch(container):
+        raise ValueError("container is not a container name")
+    settings = body.get("settings")
+    stem = settings_stem(settings) if isinstance(settings, str) else ""
+    if not stem:
+        raise ValueError("settings is not a settings file name")
+    fills = body.get("fills")
+    if fills is not None and (type(fills) is not int or fills < 0):
+        raise ValueError("fills is not a count")
+    return {
+        "run": run,
+        "container": container,
+        "settings": stem,
+        "start": utc_milliseconds(body.get("start_utc"), "start_utc"),
+        "end": utc_milliseconds(body.get("end_utc"), "end_utc"),
+        "pnl": summary_number(body, "net_pnl_usd"),
+        "volume": summary_number(body, "volume_usd"),
+        "fills": fills,
+        "result": summary_text(body, "result"),
+        "quote_note": summary_text(body, "quote_note"),
+    }
+
+
+def cached_run_summary(path: Path) -> tuple[dict | None, int]:
+    """A summary file's reading and modified time, reused until its size or modified
+    time changes, so a skipped file is logged once per version, not on every refresh."""
+    label = path.parent.parent.name[:80]
+    try:
+        stat = path.stat()
+        cached = RUN_SUMMARY_CACHE.get(str(path))
+        if cached is not None and cached[0] == stat.st_size and cached[1] == stat.st_mtime_ns:
+            return cached[2], stat.st_mtime_ns
+        raw = b"" if stat.st_size > RUN_SUMMARY_MAX_BYTES else path.read_bytes()
+    except OSError as exc:
+        logger.warning("run summary skipped (%s): %s", label, type(exc).__name__)
+        return None, 0
+    summary = None
+    try:
+        if stat.st_size > RUN_SUMMARY_MAX_BYTES:
+            raise ValueError("file is too large")
+        summary = parse_run_summary(raw)
+    except ValueError as exc:
+        logger.warning("run summary skipped (%s): %s", label, exc)
+    except Exception as exc:  # one odd file costs its own run, never the page build
+        logger.warning("run summary skipped (%s): %s", label, type(exc).__name__)
+    RUN_SUMMARY_CACHE[str(path)] = (stat.st_size, stat.st_mtime_ns, summary)
+    return summary, stat.st_mtime_ns
+
+
+def load_run_summaries() -> dict[tuple[str, str], list[dict]]:
+    """Reviewed runs grouped by container and settings file, newest run first.
+
+    Runs that share a settings file also share its trade file, so each run's numbers
+    come from its own summary rather than from recounting that file.
+    """
+    try:
+        paths = sorted(RUNS_ROOT.glob(RUN_SUMMARY_GLOB)) if RUNS_ROOT.is_dir() else []
+    except OSError as exc:
+        logger.warning("run summaries unavailable: %s", type(exc).__name__)
+        return {}
+    newest: dict[tuple[str, str, int], tuple[int, dict]] = {}
+    for path in paths:
+        summary, modified = cached_run_summary(path)
+        if summary is None:
+            continue
+        key = (summary["container"], summary["settings"], summary["run"])
+        kept = newest.get(key)
+        # Two files for one run (a rewritten copy) keep the later one, so a run never
+        # shows twice.
+        if kept is None or modified > kept[0]:
+            newest[key] = (modified, summary)
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for (container, stem, _run), (_modified, summary) in newest.items():
+        groups.setdefault((container, stem), []).append(summary)
+    for runs in groups.values():
+        runs.sort(key=lambda item: item["run"], reverse=True)
+    return groups
+
+
+def live_run(root: Path, end_ms: int) -> dict | None:
+    """Fills recorded after the newest reviewed run ended, or None when there are none.
+
+    Every trade file in the container's data folder counts, close-outs included, chosen
+    by time and not by whether its settings file is still in conf/scripts. end_utc is
+    written to the second, so a fill inside that second belongs to the reviewed run.
+    """
+    data = root / "data"
+    if not data.is_dir():
+        return None
+    boundary = (end_ms // 1000 + 1) * 1000
+    readings = []
+    for path in sorted(data.glob("*.sqlite")):
+        if not SQLITE_NAME_RE.fullmatch(path.name):
+            continue
+        reading = cached_trade_file(path)
+        if reading is not None:
+            readings.append(reading)
+    summary = summarize_trades(readings, boundary)
+    if not summary["fills"] and not summary["excluded"]:
+        return None
+    orders = [moment for reading in readings for moment in reading.get("orders", []) if moment >= boundary]
+    fill_times = [
+        int(row[0]) for reading in readings for row in reading["fills"] if row[0] is not None and row[0] >= boundary
+    ]
+    start = min(orders) if orders else min(fill_times, default=None)
+    return {"start": start, **summary}
+
+
+def run_trading(root: Path | None, container: str, settings: str, groups: dict) -> dict | None:
+    """The strip's numbers from the card's reviewed runs, or None when it has none."""
+    stem = settings_stem(settings)
+    runs = groups.get((container, stem)) if stem else None
+    if not runs:
+        return None
+    latest = runs[0]
+    if root is not None and latest["end"] is not None:
+        try:
+            live = live_run(root, latest["end"])
+        except Exception as exc:  # a locked or damaged file costs the live count, not the strip
+            logger.warning("live run fills unavailable for %s: %s", container, type(exc).__name__)
+            return {**latest, "state": "summary", "previous": runs[1:], "live_unavailable": True}
+        if live is not None:
+            return {**live, "state": "live", "run": latest["run"] + 1, "previous": runs}
+    return {**latest, "state": "summary", "previous": runs[1:]}
+
+
 def manila_time(milliseconds: int) -> str:
     moment = datetime.fromtimestamp(milliseconds / 1000, tz=MANILA)
     hour = moment.hour % 12 or 12
     half = "AM" if moment.hour < 12 else "PM"
     return f"{MONTHS[moment.month - 1]} {moment.day}, {hour}:{moment.minute:02d} {half}"
+
+
+def manila_date(milliseconds: int) -> str:
+    moment = datetime.fromtimestamp(milliseconds / 1000, tz=MANILA)
+    return f"{MONTHS[moment.month - 1]} {moment.day}"
 
 
 def money(value: Decimal, signed: bool = False) -> str:
@@ -982,45 +1203,129 @@ def balances_strip(balances: dict | None) -> str:
     )
 
 
+NOT_READ = "not read"
+
+
+def trade_tiles(pnl: Decimal | None, volume: Decimal | None, fills: int | None) -> str:
+    """P&L, Volume and Fills tiles. A value the run review did not read says so."""
+    unread = f'<dd class="none unread">{NOT_READ}</dd>'
+    if pnl is None:
+        pnl_cell = unread
+    else:
+        tone = "pos" if pnl > 0 else "neg" if pnl < 0 else "none"
+        pnl_cell = f'<dd class="{tone}">{money(pnl, signed=True)}</dd>'
+    volume_cell = unread if volume is None else f"<dd>{money(volume)}</dd>"
+    fills_cell = unread if fills is None else f"<dd>{fills}</dd>"
+    return (
+        '<dl class="trade-nums">'
+        f"<div><dt>P&amp;L</dt>{pnl_cell}</div>"
+        f"<div><dt>Volume</dt>{volume_cell}</div>"
+        f"<div><dt>Fills</dt>{fills_cell}</div></dl>"
+    )
+
+
+def run_label(trading: dict) -> str:
+    """The run the strip shows, such as "Run 2 · since Dec 13, 9:32 PM". A card whose
+    settings file no run summary names says Run # not set, so a number is never guessed."""
+    state = trading.get("state")
+    start = trading.get("start")
+    since = f" &middot; since {manila_time(start)}" if start else ""
+    if state == "summary":
+        if start is None:
+            since = f" &middot; start {NOT_READ}"
+        return f'<p class="run-label"><b>Run {trading["run"]}</b>{since}</p>'
+    if state == "live":
+        return (
+            f'<p class="run-label run-live"><b>Run {trading["run"]}</b>'
+            f" (live, not reviewed){since}</p>"
+        )
+    return f'<p class="run-label run-unset">Run # not set{since}</p>'
+
+
+def run_cell(value: str | None, tone: str = "") -> str:
+    if value is None:
+        return f'<td class="unread">{NOT_READ}</td>'
+    return f'<td class="{tone}">{value}</td>' if tone else f"<td>{value}</td>"
+
+
+def previous_runs(runs: list[dict]) -> str:
+    """Older reviewed runs, newest first, in a disclosure that opens without scripts.
+    Nothing shows when the card has no older run."""
+    if not runs:
+        return ""
+    rows = []
+    for run in runs:
+        when = run.get("start") if run.get("start") is not None else run.get("end")
+        date = manila_date(when) if when is not None else f"date {NOT_READ}"
+        result = html.escape(run["result"]) if run.get("result") else f"result {NOT_READ}"
+        pnl = run.get("pnl")
+        tone = "" if pnl is None else "pos" if pnl > 0 else "neg" if pnl < 0 else ""
+        rows.append(
+            f'<tr><th scope="row">Run {run["run"]}<small>{date} &middot; {result}</small></th>'
+            + run_cell(None if pnl is None else money(pnl, signed=True), tone)
+            + run_cell(None if run.get("volume") is None else money(run["volume"]))
+            + run_cell(None if run.get("fills") is None else str(run["fills"]))
+            + "</tr>"
+        )
+    return (
+        '<details class="prev-runs"><summary>Previous Runs</summary>'
+        '<table><thead><tr><th scope="col">Run</th><th scope="col">P&amp;L</th>'
+        '<th scope="col">Vol</th><th scope="col">Fills</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></details>'
+    )
+
+
 def trading_strip(trading: dict | None) -> str:
-    state = (trading or {}).get("state") or "empty"
-    opening = '<section class="trading" aria-label="Trading numbers">'
+    trading = trading or {}
+    state = trading.get("state") or "empty"
+    opening = (
+        '<section class="trading" aria-label="Trading numbers"><h3>Trading</h3>'
+        + run_label(trading)
+    )
     if state == "unavailable":
         return (
             opening
-            + '<h3>Trading</h3><p class="trade-asof trade-unavailable">'
+            + '<p class="trade-asof trade-unavailable">'
             "Trading numbers unavailable right now</p></section>"
         )
-    excluded = (trading or {}).get("excluded") or 0
+    excluded = trading.get("excluded") or 0
     excluded_note = ""
     if excluded:
         plural = "s" if excluded != 1 else ""
         excluded_note = f" &middot; {excluded} fill{plural} in another quote left out"
-    if state != "ok":
+    if state == "summary":
+        end = trading.get("end")
+        ended = f"ended {manila_time(end)}" if end is not None else f"end {NOT_READ}"
+        result = html.escape(trading["result"]) if trading.get("result") else NOT_READ
+        quote = html.escape(trading.get("quote_note") or QUOTE_NOTE)
+        note = f"Reviewed &middot; {ended} &middot; Result {result} &middot; {quote}"
+        if trading.get("live_unavailable"):
+            note += " &middot; Newer fills could not be read right now"
         return (
             opening
-            + "<h3>Trading</h3>"
-            '<dl class="trade-nums"><div><dt>P&amp;L</dt><dd class="none">&mdash;</dd></div>'
+            + trade_tiles(trading.get("pnl"), trading.get("volume"), trading.get("fills"))
+            + f'<p class="trade-asof">{note}</p>'
+            + previous_runs(trading.get("previous") or [])
+            + "</section>"
+        )
+    if state not in {"ok", "live"}:
+        return (
+            opening
+            + '<dl class="trade-nums"><div><dt>P&amp;L</dt><dd class="none">&mdash;</dd></div>'
             '<div><dt>Volume</dt><dd class="none">&mdash;</dd></div>'
             '<div><dt>Fills</dt><dd class="none">0</dd></div></dl>'
             f'<p class="trade-asof">No fills recorded since this strategy started{excluded_note}</p>'
             "</section>"
         )
-    start = trading.get("start")
-    heading = "Trading" + (f" &middot; since {manila_time(start)}" if start else "")
-    pnl = trading["pnl"]
-    tone = "pos" if pnl > 0 else "neg" if pnl < 0 else "none"
     last_fill = trading.get("last_fill")
     as_of = f"Last fill {manila_time(last_fill)}" if last_fill else "No fill recorded"
-    as_of += " &middot; USDT and USDC counted as $1"
+    as_of += f" &middot; {QUOTE_NOTE}"
     return (
         opening
-        + f"<h3>{heading}</h3>"
-        '<dl class="trade-nums">'
-        f'<div><dt>P&amp;L</dt><dd class="{tone}">{money(pnl, signed=True)}</dd></div>'
-        f'<div><dt>Volume</dt><dd>{money(trading["volume"])}</dd></div>'
-        f'<div><dt>Fills</dt><dd>{trading["fills"]}</dd></div></dl>'
-        f'<p class="trade-asof">{as_of}{excluded_note}</p></section>'
+        + trade_tiles(trading["pnl"], trading["volume"], trading["fills"])
+        + f'<p class="trade-asof">{as_of}{excluded_note}</p>'
+        + previous_runs(trading.get("previous") or [])
+        + "</section>"
     )
 
 
@@ -1116,6 +1421,7 @@ def build_rows() -> tuple[list[dict], str]:
         raise RuntimeError("The bot list is not available from the API.")
     labels = load_labels()
     wallet = wallet_text()
+    summaries = load_run_summaries()
     visible = []
     for item in containers:
         if not isinstance(item, dict):
@@ -1132,6 +1438,8 @@ def build_rows() -> tuple[list[dict], str]:
         root = instance_root(name)
         script, legs = active_script(root)
         note = strategy_note(name)
+        settings = settings_name(script)
+        trading = run_trading(root, name, settings, summaries) or trading_summary(root, settings)
         return {
             "bot": name,
             "running": short(item.get("status")) or "unknown",
@@ -1144,7 +1452,7 @@ def build_rows() -> tuple[list[dict], str]:
             "wallet": wallet,
             "script": script,
             "note": note,
-            "trading": trading_summary(root, settings_name(script)),
+            "trading": trading,
         }
 
     workers = min(8, max(1, len(visible)))
@@ -1353,8 +1661,27 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .trade-nums dd.pos { color: var(--ok); }
 .trade-nums dd.neg { color: var(--bad); }
 .trade-nums dd.none { color: var(--muted); }
+.trade-nums dd.unread { font-size: 13px; line-height: 22px; }
 .trade-asof { margin-top: 7px; font-size: 12px; color: var(--muted); }
 .trade-unavailable { border: 1px dashed var(--line); border-radius: 10px; padding: 9px 10px; }
+.run-label { margin: 0 0 8px; font-size: 13.5px; color: var(--soft); }
+.run-label b { color: var(--ink); font-weight: 650; }
+.run-label.run-live b { color: var(--wait); }
+.run-label.run-unset { color: var(--muted); font-style: italic; }
+.prev-runs { margin-top: 8px; }
+.prev-runs summary {
+  cursor: pointer; width: max-content; font-size: 12.5px; font-weight: 600; color: var(--acc);
+  text-decoration: underline; text-underline-offset: 3px;
+}
+.prev-runs table { width: 100%; margin-top: 6px; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.prev-runs th, .prev-runs td { padding: 5px 0 5px 8px; text-align: right; border-top: 1px solid var(--line); white-space: nowrap; color: var(--ink); }
+.prev-runs th:first-child { padding-left: 0; text-align: left; }
+.prev-runs thead th { border-top: none; font: 600 10.5px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.prev-runs tbody th { font-weight: 650; }
+.prev-runs small { display: block; font-size: 11px; font-weight: 500; color: var(--muted); }
+.prev-runs td.pos { color: var(--ok); }
+.prev-runs td.neg { color: var(--bad); }
+.prev-runs td.unread { color: var(--muted); }
 .bal-nums { display: grid; gap: 8px; margin: 0; }
 .bal-row { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 7px 9px 8px; }
 .bal-row dt { font: 600 10.5px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }

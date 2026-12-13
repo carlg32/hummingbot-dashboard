@@ -32,6 +32,14 @@ Intents:
 - HUD-27: page requests serve the last known Dashboard/Accounts snapshot at once with
   a background refresh and an age caption; a container whose bridge keeps failing is
   not retried until the backoff elapses, and last good balances are kept.
+- HUD-29: runs that share a settings file are no longer added together. Each card's
+  Trading strip shows its newest run from the run review's run-summary.json files,
+  grouped by container and settings, as "Run 2 · since Dec 13, 9:32 PM" with that
+  file's P&L, volume and fills; older runs sit in a Previous Runs disclosure, hidden
+  with one run; fills after the newest run ended show as "Run N+1 (live, not
+  reviewed)", counted from every trade file in the container's data folder by time;
+  a card with no summary keeps today's numbers and says "Run # not set"; a null value
+  reads "not read"; a bad JSON or unknown schema file is skipped and logged.
 """
 
 import json
@@ -50,6 +58,16 @@ from unittest import mock
 import server
 
 WALLET = "openbot. Wallet not connected."
+_RUNS_FOLDER = tempfile.TemporaryDirectory()
+
+
+def setUpModule():
+    # On the dashboard host the real cabinet holds hb1's run summaries; tests that build
+    # pages must never pick them up, so every test starts from an empty runs folder.
+    patcher = mock.patch.object(server, "RUNS_ROOT", Path(_RUNS_FOLDER.name) / "none")
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+    unittest.addModuleCleanup(_RUNS_FOLDER.cleanup)
 
 
 def make_row(name, phase="Unlabeled", style="Unlabeled", legs=(), script="", note="", trading=None, balances=None):
@@ -88,12 +106,16 @@ class PageParser(HTMLParser):
             self.cards.append({
                 "title": "", "container": "", "headings": [], "pill": "", "rows": [],
                 "style": attributes.get("data-style"),
-                "trade": {"heading": "", "nums": {}, "note": ""},
+                "trade": {"heading": "", "run": "", "nums": {}, "note": "", "previous_link": "", "previous": []},
                 "balances": {"heading": "", "rows": [], "note": ""},
             })
         card = self.cards[-1] if self.cards and self.inside("article") else None
         if card is not None and tag == "div" and "bal-row" in classes:
             card["balances"]["rows"].append(["", ""])
+        if card is not None and tag == "tr" and self.inside("tbody") and self.inside_class("details", "prev-runs"):
+            card["trade"]["previous"].append({"run": "", "meta": "", "cells": []})
+        if card is not None and tag == "td" and self.inside_class("details", "prev-runs"):
+            card["trade"]["previous"][-1]["cells"].append("")
         if card is not None and tag == "h2":
             self.text_target = (card, "title")
         elif card is not None and tag == "h3":
@@ -105,7 +127,7 @@ class PageParser(HTMLParser):
             self.text_target = (card, "container")
         elif card is not None and tag == "span" and "pill" in classes:
             self.text_target = (card, "pill")
-        elif card is not None and tag == "tr" and self.inside("tbody"):
+        elif card is not None and tag == "tr" and self.inside("tbody") and self.inside_class("section", "markets"):
             card["rows"].append(["", ""])
         if tag == "li" and self.inside_standby():
             self.standby_names.append("")
@@ -131,13 +153,24 @@ class PageParser(HTMLParser):
             trade = self.cards[-1]["trade"]
             if self.inside("h3"):
                 trade["heading"] += data.strip()
+            elif self.inside_class("details", "prev-runs"):
+                if self.inside("summary"):
+                    trade["previous_link"] += data.strip()
+                elif self.inside("tbody") and self.inside("small"):
+                    trade["previous"][-1]["meta"] += data.strip()
+                elif self.inside("tbody") and self.inside("th"):
+                    trade["previous"][-1]["run"] += data.strip()
+                elif self.inside("tbody") and self.inside("td"):
+                    trade["previous"][-1]["cells"][-1] += data.strip()
             elif self.inside("dt"):
                 self.dt_text += data.strip()
             elif self.inside("dd"):
                 trade["nums"][self.dt_label] = trade["nums"].get(self.dt_label, "") + data.strip()
+            elif self.inside_class("p", "run-label"):
+                trade["run"] = " ".join((trade["run"] + data).split())
             elif self.inside("p"):
                 trade["note"] += data.strip()
-        if self.cards and self.inside("article") and self.inside("tbody"):
+        if self.cards and self.inside("article") and self.inside_class("section", "markets") and self.inside("tbody"):
             row = self.cards[-1]["rows"][-1]
             if self.inside("b"):
                 row[0] += data.strip()
@@ -654,7 +687,8 @@ class TradingStripRenderTest(unittest.TestCase):
                 rows, _note = server.build_rows()
 
         card = parse(rows).cards[0]
-        self.assertEqual(card["trade"]["heading"], "Trading \u00b7 since Dec 13, 12:20 PM")
+        self.assertEqual(card["trade"]["heading"], "Trading")
+        self.assertEqual(card["trade"]["run"], "Run # not set \u00b7 since Dec 13, 12:20 PM")
         self.assertEqual(
             card["trade"]["nums"],
             {"P&L": "\u2212$0.0289", "Volume": "$72.83", "Fills": "4"},
@@ -697,6 +731,206 @@ class TradingStripRenderTest(unittest.TestCase):
 
         self.assertTrue(card["trade"]["note"].endswith("\u00b7 1 fill in another quote left out"))
         self.assertEqual(card["trade"]["nums"]["Fills"], "2")
+
+
+# hb1's run-summary.json files as the run review wrote them in the cabinet, by run folder.
+HB1_RUN_SUMMARIES = {
+    "perp-xemm-bnb-grvt-lighter": {
+        "schema": 1, "run_number": 1, "run_folder": "perp-xemm-bnb-grvt-lighter", "container": "hb1",
+        "settings": "conf_perp_xemm_bnb_grvt_lighter", "style": "Perps XEMM", "pair": "BNB",
+        "venues": ["GRVT", "Lighter"], "start_utc": "2026-12-13T04:19:55Z", "end_utc": "2026-12-13T08:03:00Z",
+        "net_pnl_usd": -0.029301, "volume_usd": 72.83, "fills": 4, "funding_usd": -0.000436,
+        "result": "Fail", "quote_note": "USDT and USDC counted as $1", "written_utc": "2026-12-13T15:37:40Z",
+    },
+    "perp-xemm-bnb-grvt-lighter-2": {
+        "schema": 1, "run_number": 2, "run_folder": "perp-xemm-bnb-grvt-lighter-2", "container": "hb1",
+        "settings": "conf_perp_xemm_bnb_grvt_lighter", "style": "Perps XEMM", "pair": "BNB",
+        "venues": ["GRVT", "Lighter"], "start_utc": "2026-12-13T13:32:40Z", "end_utc": "2026-12-13T13:46:18Z",
+        "net_pnl_usd": -0.031279, "volume_usd": 72.11, "fills": 4, "funding_usd": 0,
+        "result": "Fail", "quote_note": "USDT and USDC counted as $1", "written_utc": "2026-12-13T15:37:40Z",
+    },
+}
+# Run 2's fills and orders as hb1's strategy file recorded them, after run 1's. The last
+# two fills closed the hedge.
+HB1_RUN2_FILLS = [
+    ("grvt_perpetual", "BNB", "USDT", 1797168907000, "SELL", 450750000, 40000, -18),
+    ("lighter_perpetual", "BNB", "USDC", 1797168909000, "BUY", 450680900, 40000, 0),
+    ("grvt_perpetual", "BNB", "USDT", 1797168912000, "BUY", 450990000, 40000, 8117),
+    ("lighter_perpetual", "BNB", "USDC", 1797168912000, "SELL", 450341400, 40000, 0),
+]
+HB1_RUN2_ORDERS = [
+    (f"r2-{index}", moment)
+    for index, moment in enumerate(
+        (1797168801000, 1797168822000, 1797168840000, 1797168857000,
+         1797168895000, 1797168907000, 1797168911000, 1797168911000)
+    )
+]
+RUN1_ROW = {"run": "Run 1", "meta": "Dec 13 \u00b7 Fail", "cells": ["\u2212$0.0293", "$72.83", "4"]}
+
+
+class RunSummaryTest(unittest.TestCase):
+    """The hb1 data folder as it stands on the host: one strategy file that both runs
+    wrote to, and run 1's close-out files whose settings files are gone."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name)
+        self.runs = self.base / "runs"
+        self.runs.mkdir()
+        self.hb1 = self.base / "hb1"
+        self.write_bot(self.hb1, "conf_perp_xemm_bnb_grvt_lighter.yml", "perp_xemm_hl_binance.py")
+        self.hummingbot = self.base / "hummingbot"
+        self.write_bot(self.hummingbot, "conf_v2_with_controllers_spot_xemm.yml", "v2_with_controllers.py")
+        server.TRADING_CACHE.clear()
+        server.RUN_SUMMARY_CACHE.clear()
+
+    def write_bot(self, root, settings, script):
+        (root / "data").mkdir(parents=True)
+        (root / "conf" / "scripts").mkdir(parents=True)
+        (root / "logs").mkdir()
+        (root / "conf" / "scripts" / settings).write_text(f"script_file_name: {script}\n", encoding="utf-8")
+        (root / "logs" / f"logs_{settings[:-4]}.log").write_text("", encoding="utf-8")
+
+    def write_hb1_trades(self, run2_close_in_close_out_files=False):
+        strategy_fills = HB1_STRATEGY_FILLS + HB1_RUN2_FILLS
+        close_fills = {name: list(fills) for name, fills in HB1_CLOSE_FILLS.items()}
+        if run2_close_in_close_out_files:
+            strategy_fills = HB1_STRATEGY_FILLS + HB1_RUN2_FILLS[:2]
+            close_fills["conf_perp_close_both_grvt.sqlite"].append(HB1_RUN2_FILLS[2])
+            close_fills["conf_perp_close_both_lighter.sqlite"].append(HB1_RUN2_FILLS[3])
+        make_trading_db(
+            self.hb1 / "data" / "conf_perp_xemm_bnb_grvt_lighter.sqlite",
+            strategy_fills,
+            [("a", 1797135601000)] + HB1_RUN2_ORDERS,
+        )
+        for name, fills in close_fills.items():
+            make_trading_db(self.hb1 / "data" / name, fills, [(f"c{i}", row[3]) for i, row in enumerate(fills)])
+
+    def write_summary(self, folder, body):
+        path = self.runs / folder / "06-review" / "run-summary.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(body if isinstance(body, str) else json.dumps(body, indent=2), encoding="utf-8")
+
+    def cards(self):
+        roots = {"hb1": self.hb1, "hummingbot": self.hummingbot}
+
+        def fake_api(path):
+            return {
+                "/docker/active-containers": (
+                    200, [{"name": "hb1", "status": "running"}, {"name": "hummingbot", "status": "running"}]
+                ),
+                "/accounts/": (200, []),
+                "/accounts/gateway/wallets": (503, None),
+                "/bot-orchestration/bot-runs": (200, {}),
+            }.get(path, (404, None))
+
+        with mock.patch.object(server, "api_get", fake_api), mock.patch.object(
+            server, "instance_root", roots.get
+        ), mock.patch.object(server, "strategy_note", lambda name: ""), mock.patch.object(
+            server, "RUNS_ROOT", self.runs
+        ):
+            rows, _note = server.build_rows()
+        parser = PageParser()
+        parser.feed(server.page(rows, "").decode())
+        return {card["container"]: card["trade"] for card in parser.cards}
+
+    def test_runs_are_grouped_per_card_and_the_strip_shows_the_newest_with_its_own_numbers(self):
+        self.write_hb1_trades()
+        for folder, body in HB1_RUN_SUMMARIES.items():
+            self.write_summary(folder, body)
+        # A run of another settings file on the same bot belongs to another group.
+        self.write_summary(
+            "perp-xemm-sol-grvt",
+            {**HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter"], "run_number": 4, "settings": "conf_perp_xemm_sol_grvt"},
+        )
+
+        cards = self.cards()
+
+        hb1 = cards["hb1"]
+        self.assertEqual(hb1["run"], "Run 2 \u00b7 since Dec 13, 9:32 PM")
+        self.assertEqual(hb1["nums"], {"P&L": "\u2212$0.0313", "Volume": "$72.11", "Fills": "4"})
+        self.assertEqual(
+            hb1["note"], "Reviewed \u00b7 ended Dec 13, 9:46 PM \u00b7 Result Fail \u00b7 USDT and USDC counted as $1"
+        )
+        self.assertEqual(hb1["previous_link"], "Previous Runs")
+        self.assertEqual(hb1["previous"], [RUN1_ROW])
+        self.assertEqual(cards["hummingbot"]["run"], "Run # not set")
+
+    def test_previous_runs_is_hidden_when_the_card_has_one_run(self):
+        self.write_hb1_trades()
+        self.write_summary("perp-xemm-bnb-grvt-lighter-2", HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter-2"])
+
+        hb1 = self.cards()["hb1"]
+
+        self.assertEqual(hb1["run"], "Run 2 \u00b7 since Dec 13, 9:32 PM")
+        self.assertEqual((hb1["previous_link"], hb1["previous"]), ("", []))
+
+    def test_fills_after_the_last_summary_count_as_a_live_run_from_every_trade_file(self):
+        # Run 2 closed its hedge through the close-out files, which have no settings file
+        # and also hold run 1's close from before run 1 ended.
+        self.write_hb1_trades(run2_close_in_close_out_files=True)
+        self.write_summary("perp-xemm-bnb-grvt-lighter", HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter"])
+
+        hb1 = self.cards()["hb1"]
+
+        self.assertEqual(hb1["run"], "Run 2 (live, not reviewed) \u00b7 since Dec 13, 9:33 PM")
+        self.assertEqual(hb1["nums"], {"P&L": "\u2212$0.0313", "Volume": "$72.11", "Fills": "4"})
+        self.assertEqual(hb1["note"], "Last fill Dec 13, 9:35 PM \u00b7 USDT and USDC counted as $1")
+        self.assertEqual(hb1["previous"], [RUN1_ROW])
+
+    def test_a_new_summary_replaces_the_live_count(self):
+        self.write_hb1_trades(run2_close_in_close_out_files=True)
+        self.write_summary("perp-xemm-bnb-grvt-lighter", HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter"])
+        self.cards()
+        # Numbers unlike the live count (72.11 over 4 fills) show which one the card used.
+        self.write_summary(
+            "perp-xemm-bnb-grvt-lighter-2",
+            {**HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter-2"], "volume_usd": 72.12, "fills": 5},
+        )
+
+        hb1 = self.cards()["hb1"]
+
+        self.assertEqual(hb1["run"], "Run 2 \u00b7 since Dec 13, 9:32 PM")
+        self.assertEqual(hb1["nums"], {"P&L": "\u2212$0.0313", "Volume": "$72.12", "Fills": "5"})
+
+    def test_a_card_with_no_summary_files_keeps_todays_count_and_says_run_not_set(self):
+        self.write_hb1_trades()
+
+        hb1 = self.cards()["hb1"]
+
+        self.assertEqual(hb1["run"], "Run # not set \u00b7 since Dec 13, 12:20 PM")
+        # Both runs added together, as the live card showed them before run numbers.
+        self.assertEqual(hb1["nums"], {"P&L": "\u2212$0.0289", "Volume": "$108.41", "Fills": "6"})
+        self.assertEqual(hb1["previous"], [])
+
+    def test_a_bad_json_or_unknown_schema_file_is_skipped_and_logged(self):
+        self.write_hb1_trades()
+        for folder, body in HB1_RUN_SUMMARIES.items():
+            self.write_summary(folder, body)
+        whole = json.dumps({**HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter-2"], "run_number": 3}, indent=2)
+        self.write_summary("perp-xemm-bnb-grvt-lighter-3", whole[: len(whole) // 2])
+        self.write_summary("perp-xemm-bnb-grvt-lighter-4", {**HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter-2"], "schema": 2})
+
+        with self.assertLogs("bot-page", "WARNING") as logged:
+            cards = self.cards()
+
+        self.assertIn("run summary skipped (perp-xemm-bnb-grvt-lighter-3): bad JSON", "\n".join(logged.output))
+        self.assertIn("run summary skipped (perp-xemm-bnb-grvt-lighter-4): unknown schema", "\n".join(logged.output))
+        self.assertEqual(cards["hb1"]["run"], "Run 2 \u00b7 since Dec 13, 9:32 PM")
+        self.assertEqual(cards["hb1"]["previous"], [RUN1_ROW])
+        self.assertEqual(cards["hummingbot"]["run"], "Run # not set")
+
+    def test_a_value_the_review_did_not_read_says_not_read(self):
+        self.write_hb1_trades()
+        self.write_summary(
+            "perp-xemm-bnb-grvt-lighter-2",
+            {**HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter-2"], "net_pnl_usd": None, "fills": None},
+        )
+
+        hb1 = self.cards()["hb1"]
+
+        self.assertEqual(hb1["nums"], {"P&L": "not read", "Volume": "$72.11", "Fills": "not read"})
 
 
 class MoneyFormatTest(unittest.TestCase):
