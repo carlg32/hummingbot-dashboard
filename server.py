@@ -76,6 +76,11 @@ BALANCE_CACHE: dict[str, tuple[float, dict]] = {}
 BALANCE_LOCKS: dict[str, threading.Lock] = {}
 BALANCE_GUARD = threading.Lock()
 BRIDGE_FAIL_UNTIL: dict[str, float] = {}
+# One bridge at a time across every container. Each run decrypts every connector and
+# calls every exchange; on a 4-core host already running the bots, five at once all ran
+# past BRIDGE_KILL_AFTER and every card lost its balances. Only background rebuilds
+# wait here, never a page request.
+BRIDGE_SLOT = threading.Lock()
 API_CREDS_CACHE: tuple[float, str, str] | None = None
 API_CREDS_LOCK = threading.Lock()
 PAGE_CACHE_LOCK = threading.Lock()
@@ -750,17 +755,18 @@ def bridge_balances(container: str) -> dict:
     if not CONTAINER_RE.fullmatch(container):
         raise BridgeError("name refused")
     password = bridge_password()
-    result = subprocess.run(
-        [
-            DOCKER, "exec", "-i", container,
-            "timeout", "-s", "KILL", str(BRIDGE_KILL_AFTER),
-            "python3", BRIDGE_SCRIPT, "balances",
-        ],
-        input=password + "\n",
-        text=True,
-        capture_output=True,
-        timeout=BRIDGE_TIMEOUT,
-    )
+    with BRIDGE_SLOT:
+        result = subprocess.run(
+            [
+                DOCKER, "exec", "-i", container,
+                "timeout", "-s", "KILL", str(BRIDGE_KILL_AFTER),
+                "python3", BRIDGE_SCRIPT, "balances",
+            ],
+            input=password + "\n",
+            text=True,
+            capture_output=True,
+            timeout=BRIDGE_TIMEOUT,
+        )
     if result.returncode != 0:
         raise BridgeError("bridge failed")
     try:
@@ -1178,8 +1184,9 @@ def build_accounts() -> tuple[list[dict], str]:
     The bridge decrypts each connector that has keys, so the Accounts page lists those
     venues (Binance, Hyperliquid, GRVT, and the rest) rather than only strategy legs.
     Each row also carries a USDT valuation from stables at $1 and bot fill prices.
-    Bridge calls run in parallel across containers; each container still makes one call
-    and shares BALANCE_CACHE with the Dashboard path.
+    Containers are read in parallel, but their bridge runs take BRIDGE_SLOT one at a
+    time; each container still makes one call and shares BALANCE_CACHE with the
+    Dashboard path.
     """
     status, containers = api_get("/docker/active-containers")
     if status != 200 or not isinstance(containers, list):
