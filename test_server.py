@@ -10,11 +10,17 @@ Intents:
   Spot XEMM are trade styles, so each card is titled by its trade style and shows its
   container name at the bottom, below Script. A card with no style label is titled
   "Trade style not labeled" rather than reusing the container name.
+- HUD-12 plan, built as HUD-13: each card with a strategy shows P&L, volume and fills
+  in a Trading strip under its title, worked out from the strategy's recorded fills
+  (plus later one-off runs), since its first order, read-only and cached.
 """
 
 import os
+import sqlite3
 import tempfile
+import time
 import unittest
+from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import Path
 from unittest import mock
@@ -24,7 +30,7 @@ import server
 WALLET = "openbot. Wallet not connected."
 
 
-def make_row(name, phase="Unlabeled", style="Unlabeled", legs=(), script="", note=""):
+def make_row(name, phase="Unlabeled", style="Unlabeled", legs=(), script="", note="", trading=None):
     return {
         "bot": name,
         "running": "running",
@@ -34,6 +40,7 @@ def make_row(name, phase="Unlabeled", style="Unlabeled", legs=(), script="", not
         "wallet": WALLET,
         "script": script,
         "note": note,
+        "trading": trading,
     }
 
 
@@ -47,6 +54,8 @@ class PageParser(HTMLParser):
         self.standby_names = []
         self.stack = []
         self.text_target = None
+        self.dt_text = ""
+        self.dt_label = ""
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
@@ -56,6 +65,7 @@ class PageParser(HTMLParser):
             self.cards.append({
                 "title": "", "container": "", "headings": [], "pill": "", "rows": [],
                 "style": attributes.get("data-style"),
+                "trade": {"heading": "", "nums": {}, "note": ""},
             })
         card = self.cards[-1] if self.cards and self.inside("article") else None
         if card is not None and tag == "h2":
@@ -63,6 +73,8 @@ class PageParser(HTMLParser):
         elif card is not None and tag == "h3":
             card["headings"].append("")
             self.text_target = (card, "headings")
+        elif tag == "dt":
+            self.dt_text = ""
         elif card is not None and tag == "code" and self.inside_class("section", "ctr"):
             self.text_target = (card, "container")
         elif card is not None and tag == "span" and "pill" in classes:
@@ -79,6 +91,8 @@ class PageParser(HTMLParser):
                 break
         if tag in {"h2", "h3", "code", "span"}:
             self.text_target = None
+        if tag == "dt":
+            self.dt_label = self.dt_text.strip()
 
     def handle_data(self, data):
         if self.text_target:
@@ -87,6 +101,16 @@ class PageParser(HTMLParser):
                 card[key][-1] += data.strip()
             else:
                 card[key] += data.strip()
+        if self.cards and self.inside("article") and self.inside_class("section", "trading"):
+            trade = self.cards[-1]["trade"]
+            if self.inside("h3"):
+                trade["heading"] += data.strip()
+            elif self.inside("dt"):
+                self.dt_text += data.strip()
+            elif self.inside("dd"):
+                trade["nums"][self.dt_label] = trade["nums"].get(self.dt_label, "") + data.strip()
+            elif self.inside("p"):
+                trade["note"] += data.strip()
         if self.cards and self.inside("article") and self.inside("tbody"):
             row = self.cards[-1]["rows"][-1]
             if self.inside("b"):
@@ -282,8 +306,8 @@ class TitleTest(unittest.TestCase):
         self.assertEqual(
             [(card["title"], card["container"], card["headings"]) for card in parser.cards],
             [
-                ("Perps XEMM", "hb1", ["Phase", "Script", "Container"]),
-                ("Spot XEMM", "hummingbot", ["Phase", "Script", "Container"]),
+                ("Perps XEMM", "hb1", ["Trading", "Phase", "Script", "Container"]),
+                ("Spot XEMM", "hummingbot", ["Trading", "Phase", "Script", "Container"]),
             ],
         )
 
@@ -296,7 +320,7 @@ class TitleTest(unittest.TestCase):
         card = parse([row]).cards[0]
         self.assertEqual(
             (card["title"], card["container"], card["headings"]),
-            ("Trade style not labeled", "hb1", ["Phase", "Container"]),
+            ("Trade style not labeled", "hb1", ["Trading", "Phase", "Container"]),
         )
 
 
@@ -348,6 +372,289 @@ class ActiveSettingsTest(unittest.TestCase):
             shown, legs = server.active_script(root)
         self.assertEqual(shown, "v2_with_controllers.py (conf_v2_with_controllers_spot_xemm.yml)")
         self.assertEqual(legs, [("hyperliquid", "USOL-USDC"), ("binance", "SOL-USDT")])
+
+
+TRADE_SCHEMA = (
+    "CREATE TABLE TradeFill (config_file_path TEXT, strategy TEXT, market TEXT, symbol TEXT, base_asset TEXT,"
+    " quote_asset TEXT, timestamp BIGINT, order_id TEXT, trade_type TEXT, order_type TEXT, price BIGINT,"
+    " amount BIGINT, leverage INTEGER, trade_fee TEXT, trade_fee_in_quote BIGINT, exchange_trade_id TEXT, position TEXT)",
+    "CREATE TABLE FundingPayment (timestamp BIGINT, config_file_path TEXT, market TEXT, rate FLOAT, symbol TEXT, amount FLOAT)",
+    'CREATE TABLE "Order" (id TEXT, creation_timestamp BIGINT)',
+)
+
+# hb1's rows as recorded from the server read the plan is built on. The Lighter buy
+# price is derived from the executor's volume; the close-out files are the one-off runs
+# that closed the hedge at 4 PM.
+HB1_STRATEGY_FILLS = [
+    ("grvt_perpetual", "BNB", "USDT", 1797136963000, "SELL", 453820000, 40000, -18),
+    ("lighter_perpetual", "BNB", "USDC", 1797136963500, "BUY", 453760300, 40000, 0),
+]
+HB1_CLOSE_FILLS = {
+    "conf_perp_close_both_grvt.sqlite": [
+        ("grvt_perpetual", "BNB", "USDT", 1797148806000, "BUY", 456850000, 40000, 8223),
+    ],
+    "conf_perp_close_both_lighter.sqlite": [
+        ("lighter_perpetual", "BNB", "USDC", 1797148874000, "SELL", 456273800, 40000, 0),
+    ],
+}
+
+
+def make_trading_db(path, fills=(), orders=(), funding=()):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path)
+    for statement in TRADE_SCHEMA:
+        connection.execute(statement)
+    connection.executemany(
+        "INSERT INTO TradeFill (market, base_asset, quote_asset, timestamp, trade_type, price, amount,"
+        " trade_fee_in_quote) VALUES (?,?,?,?,?,?,?,?)",
+        fills,
+    )
+    connection.executemany('INSERT INTO "Order" (id, creation_timestamp) VALUES (?,?)', orders)
+    connection.executemany("INSERT INTO FundingPayment (timestamp, amount) VALUES (?,?)", funding)
+    connection.commit()
+    connection.close()
+    return path
+
+
+class TradingNumbersTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.root = Path(self.folder.name) / "hb1"
+        (self.root / "data").mkdir(parents=True)
+        (self.root / "conf" / "scripts").mkdir(parents=True)
+        server.TRADING_CACHE.clear()
+
+    def settings_file(self, name, script):
+        path = self.root / "conf" / "scripts" / name
+        path.write_text(f"script_file_name: {script}\n", encoding="utf-8")
+        return path
+
+    def database(self, name, fills=(), orders=(), funding=()):
+        return make_trading_db(self.root / "data" / name, fills, orders, funding)
+
+    def write_hb1(self):
+        self.settings_file("conf_perp_xemm_bnb_grvt_lighter.yml", "perp_xemm_hl_binance.py")
+        self.database(
+            "conf_perp_xemm_bnb_grvt_lighter.sqlite", HB1_STRATEGY_FILLS, [("a", 1797135601000)]
+        )
+        for name, fills in HB1_CLOSE_FILLS.items():
+            self.settings_file(name.replace(".sqlite", ".yml"), "perp_close_once.py")
+            self.database(name, fills)
+
+    def test_the_strategy_file_matches_hummingbots_own_figure(self):
+        self.settings_file("conf_perp_xemm_bnb_grvt_lighter.yml", "perp_xemm_hl_binance.py")
+        self.database("conf_perp_xemm_bnb_grvt_lighter.sqlite", HB1_STRATEGY_FILLS, [("a", 1797135601000)])
+
+        result = server.trading_summary(self.root, "conf_perp_xemm_bnb_grvt_lighter.yml")
+
+        self.assertEqual(result["state"], "ok")
+        self.assertEqual(result["fills"], 2)
+        self.assertEqual(result["volume"], Decimal("36.303212"))
+        self.assertEqual(result["pnl"], Decimal("0.002406"))
+        self.assertEqual(result["start"], 1797135601000)
+        self.assertEqual(result["last_fill"], 1797136963500)
+
+    def test_a_card_whose_own_script_is_a_one_off_counts_its_fills_once(self):
+        self.settings_file("conf_perp_state_lighter.yml", "perp_state_once.py")
+        self.database(
+            "conf_perp_state_lighter.sqlite",
+            [("lighter_perpetual", "BNB", "USDC", 1797000000000, "BUY", 10_000_000, 1_000_000, 0)],
+        )
+
+        result = server.trading_summary(self.root, "conf_perp_state_lighter.yml")
+
+        self.assertEqual(result["fills"], 1)
+        self.assertEqual(result["volume"], Decimal("10"))
+
+    def test_later_one_off_runs_count_their_close_out_fills(self):
+        self.write_hb1()
+
+        result = server.trading_summary(self.root, "conf_perp_xemm_bnb_grvt_lighter.yml")
+
+        self.assertEqual(result["fills"], 4)
+        self.assertEqual(result["volume"], Decimal("72.828164"))
+        self.assertEqual(result["pnl"], Decimal("-0.028865"))
+        self.assertEqual(result["last_fill"], 1797148874000)
+
+    def test_a_funding_payment_moves_pnl(self):
+        self.settings_file("conf_perp_xemm_bnb_grvt_lighter.yml", "perp_xemm_hl_binance.py")
+        self.database(
+            "conf_perp_xemm_bnb_grvt_lighter.sqlite",
+            HB1_STRATEGY_FILLS,
+            [("a", 1797135601000)],
+            [(1797138000000, -0.000218)],
+        )
+
+        result = server.trading_summary(self.root, "conf_perp_xemm_bnb_grvt_lighter.yml")
+
+        self.assertEqual(result["pnl"], Decimal("0.002406") + Decimal("-0.000218"))
+
+    def test_open_holdings_are_marked_at_the_last_fill_price(self):
+        self.settings_file("conf_hold.yml", "hold.py")
+        self.database(
+            "conf_hold.sqlite",
+            [
+                ("binance", "SOL", "USDT", 1797000000000, "BUY", 100_000_000, 1_000_000, 0),
+                ("binance", "SOL", "USDT", 1797000001000, "BUY", 120_000_000, 1_000_000, 0),
+            ],
+        )
+
+        result = server.trading_summary(self.root, "conf_hold.yml")
+
+        self.assertEqual(result["pnl"], Decimal("20"))
+        self.assertEqual(result["volume"], Decimal("220"))
+
+    def test_usol_and_sol_holdings_net_together(self):
+        self.settings_file("conf_spot.yml", "spot.py")
+        self.database(
+            "conf_spot.sqlite",
+            [
+                ("binance", "SOL", "USDT", 1797000000000, "BUY", 10_000_000, 1_000_000, 0),
+                ("hyperliquid", "USOL", "USDC", 1797000001000, "BUY", 20_000_000, 1_000_000, 0),
+            ],
+        )
+
+        result = server.trading_summary(self.root, "conf_spot.yml")
+
+        # Two SOL are held and marked at the later USOL price, not at each name's own price.
+        self.assertEqual(result["pnl"], Decimal("10"))
+        self.assertEqual(result["volume"], Decimal("30"))
+
+    def test_a_fill_in_another_quote_stays_out_and_is_counted(self):
+        self.settings_file("conf_quote.yml", "quote.py")
+        self.database(
+            "conf_quote.sqlite",
+            [
+                ("binance", "SOL", "USDT", 1797000000000, "BUY", 10_000_000, 1_000_000, 0),
+                ("binance", "SOL", "BNB", 1797000001000, "BUY", 10_000_000, 1_000_000, 0),
+            ],
+        )
+
+        result = server.trading_summary(self.root, "conf_quote.yml")
+
+        self.assertEqual(result["fills"], 1)
+        self.assertEqual(result["excluded"], 1)
+        self.assertEqual(result["volume"], Decimal("10"))
+
+    def test_a_read_leaves_the_file_unchanged(self):
+        self.settings_file("conf_perp_xemm_bnb_grvt_lighter.yml", "perp_xemm_hl_binance.py")
+        path = self.database(
+            "conf_perp_xemm_bnb_grvt_lighter.sqlite", HB1_STRATEGY_FILLS, [("a", 1797135601000)]
+        )
+        before = (path.read_bytes(), path.stat().st_mtime_ns)
+
+        server.trading_summary(self.root, "conf_perp_xemm_bnb_grvt_lighter.yml")
+
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+
+    def test_a_file_held_by_a_writer_reads_as_unavailable_within_a_second(self):
+        self.settings_file("conf_perp_xemm_bnb_grvt_lighter.yml", "perp_xemm_hl_binance.py")
+        path = self.database(
+            "conf_perp_xemm_bnb_grvt_lighter.sqlite", HB1_STRATEGY_FILLS, [("a", 1797135601000)]
+        )
+        writer = sqlite3.connect(path)
+        writer.execute("BEGIN EXCLUSIVE")
+        try:
+            started = time.monotonic()
+            result = server.trading_summary(self.root, "conf_perp_xemm_bnb_grvt_lighter.yml")
+            elapsed = time.monotonic() - started
+        finally:
+            writer.rollback()
+            writer.close()
+
+        self.assertEqual(result["state"], "unavailable")
+        self.assertLess(elapsed, 5)
+
+
+class TradingStripRenderTest(unittest.TestCase):
+    def test_the_card_shows_the_numbers_built_from_its_strategy_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "hb1"
+            (root / "data").mkdir(parents=True)
+            (root / "conf" / "scripts").mkdir(parents=True)
+            (root / "logs").mkdir()
+            (root / "conf" / "scripts" / "conf_perp_xemm_bnb_grvt_lighter.yml").write_text(
+                "script_file_name: perp_xemm_hl_binance.py\n", encoding="utf-8"
+            )
+            (root / "logs" / "logs_conf_perp_xemm_bnb_grvt_lighter.log").write_text("", encoding="utf-8")
+            make_trading_db(
+                root / "data" / "conf_perp_xemm_bnb_grvt_lighter.sqlite",
+                HB1_STRATEGY_FILLS,
+                [("a", 1797135601000)],
+            )
+            for name, fills in HB1_CLOSE_FILLS.items():
+                (root / "conf" / "scripts" / name.replace(".sqlite", ".yml")).write_text(
+                    "script_file_name: perp_close_once.py\n", encoding="utf-8"
+                )
+                make_trading_db(root / "data" / name, fills)
+            server.TRADING_CACHE.clear()
+
+            def fake_api(path):
+                return {
+                    "/docker/active-containers": (200, [{"name": "hb1", "status": "running"}]),
+                    "/accounts/": (200, []),
+                    "/accounts/gateway/wallets": (503, None),
+                    "/bot-orchestration/bot-runs": (200, {}),
+                }.get(path, (404, None))
+
+            with mock.patch.object(server, "api_get", fake_api), mock.patch.object(
+                server, "instance_root", lambda name: root
+            ), mock.patch.object(server, "strategy_note", lambda name: ""):
+                rows, _note = server.build_rows()
+
+        card = parse(rows).cards[0]
+        self.assertEqual(card["trade"]["heading"], "Trading \u00b7 since Dec 13, 12:20 PM")
+        self.assertEqual(
+            card["trade"]["nums"],
+            {"P&L": "\u2212$0.0289", "Volume": "$72.83", "Fills": "4"},
+        )
+        self.assertEqual(
+            card["trade"]["note"],
+            "Last fill Dec 13, 4:01 PM \u00b7 USDT and USDC counted as $1",
+        )
+
+    def test_a_card_with_no_fills_shows_dashes_and_zero(self):
+        row = make_row("hb2", script="perp_state_once.py (conf_perp_state.yml)")
+
+        card = parse([row]).cards[0]
+
+        self.assertEqual(card["trade"]["nums"], {"P&L": "\u2014", "Volume": "\u2014", "Fills": "0"})
+        self.assertEqual(card["trade"]["note"], "No fills recorded since this strategy started")
+
+    def test_an_unreadable_file_keeps_the_rest_of_the_card(self):
+        row = make_row("hb1", style="Perps XEMM", script="perp_xemm_hl_binance.py (conf_perp_xemm.yml)")
+        row["trading"] = {"state": "unavailable", "excluded": 0}
+
+        card = parse([row]).cards[0]
+
+        self.assertEqual(card["trade"]["note"], "Trading numbers unavailable right now")
+        self.assertEqual((card["title"], card["container"]), ("Perps XEMM", "hb1"))
+
+    def test_fills_in_another_quote_are_named_on_the_muted_line(self):
+        row = make_row("hb1", script="perp_xemm_hl_binance.py (conf_perp_xemm.yml)")
+        row["trading"] = {
+            "state": "ok",
+            "start": 1797135601000,
+            "last_fill": 1797136963500,
+            "pnl": Decimal("0.002406"),
+            "volume": Decimal("36.303212"),
+            "fills": 2,
+            "excluded": 1,
+        }
+
+        card = parse([row]).cards[0]
+
+        self.assertTrue(card["trade"]["note"].endswith("\u00b7 1 fill in another quote left out"))
+        self.assertEqual(card["trade"]["nums"]["Fills"], "2")
+
+
+class MoneyFormatTest(unittest.TestCase):
+    def test_money_follows_the_plans_decimals(self):
+        self.assertEqual(server.money(Decimal("0.002406"), signed=True), "+$0.0024")
+        self.assertEqual(server.money(Decimal("-0.028865"), signed=True), "\u2212$0.0289")
+        self.assertEqual(server.money(Decimal("72.828164")), "$72.83")
+        self.assertEqual(server.money(Decimal("12345.6")), "$12,346")
 
 
 if __name__ == "__main__":
