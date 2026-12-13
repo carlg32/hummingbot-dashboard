@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -64,11 +65,24 @@ BRIDGE_SCRIPT = "/home/hummingbot/hb_bridge.py"  # mounted into every bot contai
 BRIDGE_TIMEOUT = 25
 BRIDGE_KILL_AFTER = 20  # ends the bridge inside the container before the client gives up
 BALANCE_TTL = 600.0
+# After a bridge failure, skip that container until this elapses (and keep last good data).
+BRIDGE_FAIL_BACKOFF = 600.0
+# Page snapshots refresh in the background; requests never wait on bridge/SQLite/Docker.
+PAGE_REFRESH_TTL = 30.0
+API_CREDS_TTL = 60.0
 CONTAINER_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
 AMOUNT_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?$")
 BALANCE_CACHE: dict[str, tuple[float, dict]] = {}
 BALANCE_LOCKS: dict[str, threading.Lock] = {}
 BALANCE_GUARD = threading.Lock()
+BRIDGE_FAIL_UNTIL: dict[str, float] = {}
+API_CREDS_CACHE: tuple[float, str, str] | None = None
+API_CREDS_LOCK = threading.Lock()
+PAGE_CACHE_LOCK = threading.Lock()
+PAGE_STATE: dict[str, dict] = {
+    "dashboard": {"rows": None, "problem": "", "built_at": None, "building": False},
+    "accounts": {"accounts": None, "problem": "", "built_at": None, "building": False},
+}
 logger = logging.getLogger("bot-page")
 
 
@@ -87,29 +101,40 @@ def clean_value(value: str) -> str:
 
 
 def api_credentials() -> tuple[str, str]:
-    result = subprocess.run(
-        [
-            DOCKER,
-            "inspect",
-            "hummingbot-api",
-            "--format",
-            "{{range .Config.Env}}{{println .}}{{end}}",
-        ],
-        text=True,
-        capture_output=True,
-        timeout=15,
-        check=True,
-    )
-    found = {}
-    for line in result.stdout.splitlines():
-        if "=" not in line:
-            continue
-        name, value = line.split("=", 1)
-        if name in {"USERNAME", "PASSWORD"}:
-            found[name] = value
-    if "USERNAME" not in found or "PASSWORD" not in found:
-        raise RuntimeError("API login is not available from the container environment.")
-    return found["USERNAME"], found["PASSWORD"]
+    """Username and password from the API container env, reused for API_CREDS_TTL."""
+    global API_CREDS_CACHE
+    now = time.monotonic()
+    cached = API_CREDS_CACHE
+    if cached is not None and now - cached[0] < API_CREDS_TTL:
+        return cached[1], cached[2]
+    with API_CREDS_LOCK:
+        cached = API_CREDS_CACHE
+        if cached is not None and time.monotonic() - cached[0] < API_CREDS_TTL:
+            return cached[1], cached[2]
+        result = subprocess.run(
+            [
+                DOCKER,
+                "inspect",
+                "hummingbot-api",
+                "--format",
+                "{{range .Config.Env}}{{println .}}{{end}}",
+            ],
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=True,
+        )
+        found = {}
+        for line in result.stdout.splitlines():
+            if "=" not in line:
+                continue
+            name, value = line.split("=", 1)
+            if name in {"USERNAME", "PASSWORD"}:
+                found[name] = value
+        if "USERNAME" not in found or "PASSWORD" not in found:
+            raise RuntimeError("API login is not available from the container environment.")
+        API_CREDS_CACHE = (time.monotonic(), found["USERNAME"], found["PASSWORD"])
+        return found["USERNAME"], found["PASSWORD"]
 
 
 def api_get(path: str) -> tuple[int, object]:
@@ -772,6 +797,7 @@ def fetch_balances(
     limit, so it reads as unavailable instead of as an empty wallet.
     """
     reported = cached_bridge_balances(container)
+    fetched_at = (BALANCE_CACHE.get(container) or (None, None))[0]
     traded = pair_assets(pairs)
     venues = []
     for connector in connectors:
@@ -784,10 +810,10 @@ def fetch_balances(
         if traded:
             clean = [(symbol, amount) for symbol, amount in clean if symbol.upper() in traded]
         venues.append({"venue": venue_name(connector), "account": connector, "assets": clean})
-    return {"state": "ok", "venues": venues}
+    return {"state": "ok", "venues": venues, "fetched_at": fetched_at}
 
 
-def accounts_from_reported(reported: dict, bot: str) -> list[dict]:
+def accounts_from_reported(reported: dict, bot: str, fetched_at: float | None = None) -> list[dict]:
     """Every connector the bridge decrypted for one container, with all non-zero assets.
 
     The Accounts page lists connected Hummingbot venue accounts, so dust is kept and the
@@ -805,6 +831,7 @@ def accounts_from_reported(reported: dict, bot: str) -> list[dict]:
                 "assets": clean,
                 "unavailable": unavailable,
                 "bots": [bot],
+                "fetched_at": fetched_at,
             }
         )
     return rows
@@ -823,6 +850,7 @@ def merge_account_rows(rows: list[dict]) -> list[dict]:
                 "assets": list(row["assets"]),
                 "unavailable": bool(row.get("unavailable")),
                 "bots": list(row.get("bots") or []),
+                "fetched_at": row.get("fetched_at"),
             }
             continue
         for bot in row.get("bots") or []:
@@ -831,26 +859,48 @@ def merge_account_rows(rows: list[dict]) -> list[dict]:
         if existing.get("unavailable") and not row.get("unavailable"):
             existing["assets"] = list(row["assets"])
             existing["unavailable"] = False
+            if row.get("fetched_at") is not None:
+                existing["fetched_at"] = row.get("fetched_at")
         elif not existing.get("unavailable") and not row.get("unavailable") and not existing["assets"] and row["assets"]:
             existing["assets"] = list(row["assets"])
+            if row.get("fetched_at") is not None:
+                existing["fetched_at"] = row.get("fetched_at")
+        if row.get("fetched_at") is not None and existing.get("fetched_at") is None:
+            existing["fetched_at"] = row.get("fetched_at")
     return sorted(by_key.values(), key=lambda item: (item["venue"].lower(), item["account"]))
 
 
 def cached_bridge_balances(container: str) -> dict:
     """The container's whole bridge answer, reused for BALANCE_TTL, one fetch in flight.
+
     A second page build waits for that fetch and reuses it, so a refresh never
-    multiplies the exchanges the bridge calls.
+    multiplies the exchanges the bridge calls. After a failure, the container is
+    skipped until BRIDGE_FAIL_BACKOFF elapses; any last good answer is kept so a
+    standby that keeps erroring does not blank the strip or block every rebuild.
     """
+    now = time.monotonic()
     cached = BALANCE_CACHE.get(container)
-    if cached is not None and time.monotonic() - cached[0] < BALANCE_TTL:
+    if cached is not None and now - cached[0] < BALANCE_TTL:
         return cached[1]
     with BALANCE_GUARD:
         lock = BALANCE_LOCKS.setdefault(container, threading.Lock())
     with lock:
+        now = time.monotonic()
         cached = BALANCE_CACHE.get(container)
-        if cached is not None and time.monotonic() - cached[0] < BALANCE_TTL:
+        if cached is not None and now - cached[0] < BALANCE_TTL:
             return cached[1]
-        balances = bridge_balances(container)
+        if now < BRIDGE_FAIL_UNTIL.get(container, 0.0):
+            if cached is not None:
+                return cached[1]
+            raise BridgeError("bridge failing")
+        try:
+            balances = bridge_balances(container)
+        except Exception:
+            BRIDGE_FAIL_UNTIL[container] = time.monotonic() + BRIDGE_FAIL_BACKOFF
+            if cached is not None:
+                return cached[1]
+            raise
+        BRIDGE_FAIL_UNTIL.pop(container, None)
         BALANCE_CACHE[container] = (time.monotonic(), balances)
         return balances
 
@@ -868,9 +918,31 @@ def balances_for(container: str, connectors: list[str], pairs: list[str] | None 
         return {"state": "unavailable"}
 
 
-def cache_caption() -> str:
+def format_age(seconds: float) -> str:
+    """A short age label for captions, never a clock time."""
+    age = max(0, int(seconds))
+    if age < 5:
+        return "just now"
+    if age < 60:
+        return f"{age}s ago"
+    minutes = age // 60
+    if minutes < 60:
+        return "1 min ago" if minutes == 1 else f"{minutes} min ago"
+    hours = minutes // 60
+    return "1h ago" if hours == 1 else f"{hours}h ago"
+
+
+def cache_caption(fetched_at: float | None = None) -> str:
+    if fetched_at is not None:
+        return f"as of {format_age(time.monotonic() - fetched_at)}"
     minutes = int(BALANCE_TTL // 60)
     return f"cached up to {minutes} minutes" if minutes else "not cached"
+
+
+def data_age_caption(built_at: float | None) -> str:
+    if built_at is None:
+        return ""
+    return f"Updated {format_age(time.monotonic() - built_at)}"
 
 
 def balances_strip(balances: dict | None) -> str:
@@ -902,10 +974,11 @@ def balances_strip(balances: dict | None) -> str:
             f"{html.escape(amount)} {html.escape(symbol)}" for symbol, amount in venue["assets"]
         )
         rows.append(f'<div class="bal-row"><dt>{label}</dt><dd>{assets}</dd></div>')
+    age = cache_caption(balances.get("fetched_at"))
     return (
         opening
         + f'<h3>Balances</h3><dl class="bal-nums">{"".join(rows)}</dl>'
-        + f'<p class="bal-asof">Reported by the exchanges &middot; {cache_caption()}</p></section>'
+        + f'<p class="bal-asof">Reported by the exchanges &middot; {age}</p></section>'
     )
 
 
@@ -1043,7 +1116,6 @@ def build_rows() -> tuple[list[dict], str]:
         raise RuntimeError("The bot list is not available from the API.")
     labels = load_labels()
     wallet = wallet_text()
-    rows = []
     visible = []
     for item in containers:
         if not isinstance(item, dict):
@@ -1053,30 +1125,34 @@ def build_rows() -> tuple[list[dict], str]:
             continue
         visible.append(item)
     visible.sort(key=lambda item: (0, ORDER.index(item["name"])) if item.get("name") in ORDER else (1, item.get("name") or ""))
-    for item in visible:
+
+    def one_row(item: dict) -> dict:
         name = short(item.get("name"))
         phase, style = label_for(name, labels)
         root = instance_root(name)
         script, legs = active_script(root)
         note = strategy_note(name)
-        rows.append(
-            {
-                "bot": name,
-                "running": short(item.get("status")) or "unknown",
-                "phase": phase,
-                "style": style,
-                "legs": [
-                    {"venue": venue_name(connector) if connector else "", "account": connector, "pair": pair}
-                    for connector, pair in legs
-                ],
-                "wallet": wallet,
-                "script": script,
-                "note": note,
-                "trading": trading_summary(root, settings_name(script)),
-            }
-        )
+        return {
+            "bot": name,
+            "running": short(item.get("status")) or "unknown",
+            "phase": phase,
+            "style": style,
+            "legs": [
+                {"venue": venue_name(connector) if connector else "", "account": connector, "pair": pair}
+                for connector, pair in legs
+            ],
+            "wallet": wallet,
+            "script": script,
+            "note": note,
+            "trading": trading_summary(root, settings_name(script)),
+        }
+
+    workers = min(8, max(1, len(visible)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        rows = list(pool.map(one_row, visible))
     rows.extend(extra_bot_runs({row["bot"] for row in rows}))
-    for row in rows:
+
+    def attach_balances(row: dict) -> dict:
         if not row["wallet"]:
             row["wallet"] = wallet
         legs = row["legs"]
@@ -1089,6 +1165,10 @@ def build_rows() -> tuple[list[dict], str]:
                 [leg["pair"] for leg in legs if leg.get("pair")],
             )
         )
+        return row
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        rows = list(pool.map(attach_balances, rows))
     return rows, ""
 
 
@@ -1098,11 +1178,12 @@ def build_accounts() -> tuple[list[dict], str]:
     The bridge decrypts each connector that has keys, so the Accounts page lists those
     venues (Binance, Hyperliquid, GRVT, and the rest) rather than only strategy legs.
     Each row also carries a USDT valuation from stables at $1 and bot fill prices.
+    Bridge calls run in parallel across containers; each container still makes one call
+    and shares BALANCE_CACHE with the Dashboard path.
     """
     status, containers = api_get("/docker/active-containers")
     if status != 200 or not isinstance(containers, list):
         raise RuntimeError("The bot list is not available from the API.")
-    collected: list[dict] = []
     names: list[str] = []
     for item in containers:
         if not isinstance(item, dict):
@@ -1111,11 +1192,21 @@ def build_accounts() -> tuple[list[dict], str]:
         if not name or name in HIDE:
             continue
         names.append(name)
+
+    def one_container(name: str) -> list[dict]:
         try:
             reported = cached_bridge_balances(name)
-            collected.extend(accounts_from_reported(reported, name))
+            fetched_at = (BALANCE_CACHE.get(name) or (None, None))[0]
+            return accounts_from_reported(reported, name, fetched_at=fetched_at)
         except Exception as exc:  # one container's bridge failure never blanks the whole page
             logger.warning("accounts balances unavailable for %s: %s", name, type(exc).__name__)
+            return []
+
+    collected: list[dict] = []
+    workers = min(8, max(1, len(names)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for part in pool.map(one_container, names):
+            collected.extend(part)
     fill_prices = collect_fill_prices(names)
     rows = merge_account_rows(collected)
     for row in rows:
@@ -1471,12 +1562,15 @@ def document(title: str, current: str, main: str) -> bytes:
     return page.encode()
 
 
-def dashboard_body(rows: list[dict], problem: str) -> str:
+def dashboard_body(rows: list[dict], problem: str, built_at: float | None = None) -> str:
     cards = [row for row in rows if not on_standby(row)]
     standby = [row for row in rows if on_standby(row)]
     wallet = next((row.get("wallet") or "" for row in rows if row.get("wallet")), "")
     body = ['<header class="head"><div><h1>Hummingbot bots</h1>']
     body.append("<p>Read only. This page cannot trade, start, or stop a bot. It refreshes every 10 minutes.</p>")
+    age = data_age_caption(built_at)
+    if age:
+        body.append(f'<p class="acct">{html.escape(age)}</p>')
     if rows and wallet:
         body.append(f'<p class="acct">{html.escape(wallet)}</p>')
     body.append("</div>")
@@ -1501,9 +1595,9 @@ def dashboard_body(rows: list[dict], problem: str) -> str:
     return "".join(body)
 
 
-def page(rows: list[dict], problem: str) -> bytes:
+def page(rows: list[dict], problem: str, built_at: float | None = None) -> bytes:
     """Dashboard (default): today's bot cards inside the shared shell and left rail."""
-    return document("Hummingbot bots", "dashboard", dashboard_body(rows, problem))
+    return document("Hummingbot bots", "dashboard", dashboard_body(rows, problem, built_at=built_at))
 
 
 def account_valuation(row: dict) -> dict:
@@ -1552,7 +1646,10 @@ def account_card(row: dict) -> str:
             parts.append(
                 '<p class="pie-empty">No balances with a known USDT price to chart.</p>'
             )
-        notes = [f"Reported by the exchanges &middot; {cache_caption()}"]
+        notes = [
+            f"Reported by the exchanges &middot; {cache_caption(row.get('fetched_at'))}"
+        ]
+
         if dust:
             notes.append(
                 f"{len(dust)} under $1 included in the total, hidden from the chart"
@@ -1568,12 +1665,15 @@ def account_card(row: dict) -> str:
     return "".join(parts)
 
 
-def accounts_body(accounts: list[dict], problem: str) -> str:
+def accounts_body(accounts: list[dict], problem: str, built_at: float | None = None) -> str:
     body = [
         '<header class="head"><div><h1>Accounts</h1>',
         "<p>Read only. Connected Hummingbot venue accounts and the balances each exchange reports.</p>",
-        "</div>",
     ]
+    age = data_age_caption(built_at)
+    if age:
+        body.append(f'<p class="acct">{html.escape(age)}</p>')
+    body.append("</div>")
     if accounts:
         body.append(
             f'<dl class="stats"><div class="s-ok"><dt>Connected</dt><dd>{len(accounts)}</dd></div></dl>'
@@ -1610,30 +1710,150 @@ def accounts_body(accounts: list[dict], problem: str) -> str:
     return "".join(body)
 
 
-def accounts_page(accounts: list[dict], problem: str) -> bytes:
-    return document("Accounts · Hummingbot", "accounts", accounts_body(accounts, problem))
+def accounts_page(accounts: list[dict], problem: str, built_at: float | None = None) -> bytes:
+    return document("Accounts · Hummingbot", "accounts", accounts_body(accounts, problem, built_at=built_at))
+
+
+def reset_page_cache() -> None:
+    """Clear page snapshots and in-flight flags (tests)."""
+    with PAGE_CACHE_LOCK:
+        for kind in PAGE_STATE:
+            PAGE_STATE[kind] = {
+                "rows": None,
+                "accounts": None,
+                "problem": "",
+                "built_at": None,
+                "building": False,
+            }
+
+
+def _run_page_refresh(kind: str) -> None:
+    """Rebuild one page snapshot off the request path."""
+    try:
+        if kind == "dashboard":
+            try:
+                rows, _note = build_rows()
+                problem = ""
+            except Exception as exc:
+                logger.warning("dashboard refresh failed: %s", type(exc).__name__)
+                with PAGE_CACHE_LOCK:
+                    if PAGE_STATE["dashboard"]["rows"] is not None:
+                        return
+                rows, problem = [], "The list could not be loaded."
+            with PAGE_CACHE_LOCK:
+                PAGE_STATE["dashboard"]["rows"] = rows
+                PAGE_STATE["dashboard"]["problem"] = problem
+                PAGE_STATE["dashboard"]["built_at"] = time.monotonic()
+            return
+        try:
+            accounts, _note = build_accounts()
+            problem = ""
+        except Exception as exc:
+            logger.warning("accounts refresh failed: %s", type(exc).__name__)
+            with PAGE_CACHE_LOCK:
+                if PAGE_STATE["accounts"]["accounts"] is not None:
+                    return
+            accounts, problem = [], "The accounts list could not be loaded."
+        with PAGE_CACHE_LOCK:
+            PAGE_STATE["accounts"]["accounts"] = accounts
+            PAGE_STATE["accounts"]["problem"] = problem
+            PAGE_STATE["accounts"]["built_at"] = time.monotonic()
+    finally:
+        with PAGE_CACHE_LOCK:
+            PAGE_STATE[kind]["building"] = False
+
+
+def schedule_page_refresh(kind: str, force: bool = False) -> None:
+    """Start a background rebuild when the snapshot is missing or older than PAGE_REFRESH_TTL."""
+    with PAGE_CACHE_LOCK:
+        state = PAGE_STATE[kind]
+        if state["building"]:
+            return
+        built_at = state["built_at"]
+        if (
+            not force
+            and built_at is not None
+            and time.monotonic() - built_at < PAGE_REFRESH_TTL
+        ):
+            return
+        state["building"] = True
+    threading.Thread(
+        target=_run_page_refresh,
+        args=(kind,),
+        daemon=True,
+        name=f"page-refresh-{kind}",
+    ).start()
+
+
+def loading_page(current: str, title: str, heading: str, message: str) -> bytes:
+    """Immediate shell while the first background snapshot is still building."""
+    main = (
+        f'<header class="head"><div><h1>{html.escape(heading)}</h1>'
+        f"<p>{html.escape(message)}</p></div></header>"
+    )
+    # Short refresh so the first visit picks up the snapshot without a full wait.
+    body = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="refresh" content="2">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(title)}</title>
+<style>{PAGE_STYLE}</style>
+</head>
+<body class="shell">
+{rail_nav(current)}
+<main class="main">
+{main}
+</main>
+</body>
+</html>
+"""
+    return body.encode()
+
+
+def serve_dashboard() -> bytes:
+    """Last known Dashboard HTML at once; bridge/SQLite/Docker work stays in the background."""
+    schedule_page_refresh("dashboard")
+    with PAGE_CACHE_LOCK:
+        rows = PAGE_STATE["dashboard"]["rows"]
+        problem = PAGE_STATE["dashboard"]["problem"]
+        built_at = PAGE_STATE["dashboard"]["built_at"]
+    if rows is None and not problem:
+        return loading_page(
+            "dashboard",
+            "Hummingbot bots",
+            "Hummingbot bots",
+            "Loading bot data…",
+        )
+    return page(rows or [], problem, built_at=built_at)
+
+
+def serve_accounts() -> bytes:
+    """Last known Accounts HTML at once; bridge work stays in the background."""
+    schedule_page_refresh("accounts")
+    with PAGE_CACHE_LOCK:
+        accounts = PAGE_STATE["accounts"]["accounts"]
+        problem = PAGE_STATE["accounts"]["problem"]
+        built_at = PAGE_STATE["accounts"]["built_at"]
+    if accounts is None and not problem:
+        return loading_page(
+            "accounts",
+            "Accounts · Hummingbot",
+            "Accounts",
+            "Loading account balances…",
+        )
+    return accounts_page(accounts or [], problem, built_at=built_at)
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path in {"/", "/index.html", "/dashboard"}:
-            try:
-                rows, _note = build_rows()
-                payload = page(rows, "")
-            except Exception as exc:
-                payload = page([], "The list could not be loaded.")
-                self.log_error("list failed: %s", type(exc).__name__)
-            self._send_html(payload)
+            self._send_html(serve_dashboard())
             return
         if path == "/accounts":
-            try:
-                accounts, _note = build_accounts()
-                payload = accounts_page(accounts, "")
-            except Exception as exc:
-                payload = accounts_page([], "The accounts list could not be loaded.")
-                self.log_error("accounts failed: %s", type(exc).__name__)
-            self._send_html(payload)
+            self._send_html(serve_accounts())
             return
         self.send_error(404)
 
@@ -1670,6 +1890,9 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     if HOST != "127.0.0.1":
         raise SystemExit("This page must stay on localhost.")
+    # Warm both snapshots so the first browser hit is already served from memory.
+    schedule_page_refresh("dashboard", force=True)
+    schedule_page_refresh("accounts", force=True)
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"listening http://{HOST}:{PORT}", flush=True)
     server.serve_forever()
