@@ -10,7 +10,7 @@ The page shows:
 - venues and venue account names, each venue on the same row as its market pair
 - the account name, and the wallet only when the wallet service is connected
 
-Each bot with data gets its own vertical card. Bots on Standby lists, by name only, the running bots whose script, venues, pairs, and venue accounts are all blank.
+Each bot with data gets its own vertical card. The card's title is the bot's trading style, or Trade style not labeled when it has none, and its container name, such as hb1, sits at the bottom below the script. Bots on Standby lists, by container name only, the running bots whose script, venues, pairs, and venue accounts are all blank.
 
 It listens on 127.0.0.1 port 8091. It is not meant to be opened on the public internet.
 
