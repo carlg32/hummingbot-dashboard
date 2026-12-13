@@ -1786,8 +1786,9 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
   .trade-nums dt { font-size: 10.5px; }
   .trade-nums dd { font-size: 17px; }
   .trade-nums div:last-child dd { font-size: 15px; }
-  .all-runs table { min-width: 0; font-size: 11px; }
-  .all-runs th, .all-runs td { padding: 4px 0 4px 4px; }
+  .all-runs table { min-width: 0; width: 100%; table-layout: fixed; font-size: 11px; }
+  .all-runs th, .all-runs td { padding: 4px 2px; overflow: hidden; text-overflow: ellipsis; }
+  .all-runs th:first-child, .all-runs td:first-child { width: 28%; }
   .all-runs small { font-size: 10px; }
 }
 """
