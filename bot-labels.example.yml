@@ -4,4 +4,7 @@
 
 hb1:
   phase: Live Run Test
-  style: XEMM
+  style: Perps XEMM
+hummingbot:
+  phase: Live Run Test
+  style: Spot XEMM
