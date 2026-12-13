@@ -12,6 +12,7 @@ import base64
 import html
 import json
 import logging
+import math
 import re
 import sqlite3
 import subprocess
@@ -48,6 +49,12 @@ SECRET_WORDS = ("password", "secret", "api_key", "private", "token", "credential
 SCALE = Decimal(1_000_000)  # TradeFill price, amount and trade_fee_in_quote are stored x 10^6
 PAR_QUOTES = {"USDT", "USDC", "USD", "FDUSD", "USDE", "DAI"}
 BASE_ALIASES = {"USOL": "SOL", "UBTC": "BTC", "UETH": "ETH"}  # Hyperliquid spot names
+# Pie and legend hide slices under this USDT equivalent; the card total still counts them.
+DUST_USDT = Decimal("1")
+PIE_COLORS = (
+    "#3fb8ae", "#8d9cf2", "#e3a04a", "#ec7a90", "#4cc38a",
+    "#c084fc", "#38bdf8", "#f472b6", "#a3e635", "#fb923c",
+)
 SQLITE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.sqlite$")
 MANILA = timezone(timedelta(hours=8))
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
@@ -491,6 +498,181 @@ def money(value: Decimal, signed: bool = False) -> str:
     return "$" + digits
 
 
+def normalize_asset(symbol: str) -> str:
+    """Uppercase symbol with Hyperliquid spot aliases folded to the underlying name."""
+    key = (symbol or "").strip().upper()
+    return BASE_ALIASES.get(key, key)
+
+
+def unit_price_usdt(symbol: str, fill_prices: dict[str, Decimal]) -> Decimal | None:
+    """USDT price of one unit: stables at $1, otherwise the latest bot fill in a $1 quote.
+
+    No live ticker or outside network call is used. An asset the bots never filled in a
+    stable quote has no price here and is left out of USDT totals and the pie.
+    """
+    key = normalize_asset(symbol)
+    if not key:
+        return None
+    if key in PAR_QUOTES:
+        return Decimal(1)
+    return fill_prices.get(key)
+
+
+def collect_fill_prices(container_names: list[str]) -> dict[str, Decimal]:
+    """Latest fill price per base asset across every bot's strategy SQLite files.
+
+    Only fills whose quote is treated as $1 (PAR_QUOTES) count, matching the Trading
+    strip. The newest timestamp wins when several bots traded the same asset.
+    """
+    latest: dict[str, tuple[int, Decimal]] = {}
+    for name in container_names:
+        root = instance_root(name)
+        if root is None:
+            continue
+        data = root / "data"
+        if not data.is_dir():
+            continue
+        for path in sorted(data.glob("*.sqlite")):
+            if not SQLITE_NAME_RE.fullmatch(path.name):
+                continue
+            try:
+                reading = cached_trade_file(path)
+            except Exception as exc:  # one damaged file never blanks the Accounts page
+                logger.warning("fill prices unavailable in %s: %s", path.name, type(exc).__name__)
+                continue
+            if reading is None:
+                continue
+            for row in reading["fills"]:
+                timestamp, _market, base, quote, _side, price, _quantity, _fee = row
+                if (quote or "").upper() not in PAR_QUOTES:
+                    continue
+                asset = normalize_asset(base or "")
+                if not asset or asset in PAR_QUOTES:
+                    continue
+                try:
+                    price_decimal = Decimal(str(price)) / SCALE
+                except Exception:
+                    continue
+                if price_decimal <= 0:
+                    continue
+                moment = int(timestamp) if timestamp is not None else 0
+                known = latest.get(asset)
+                if known is None or moment >= known[0]:
+                    latest[asset] = (moment, price_decimal)
+    return {asset: pair[1] for asset, pair in latest.items()}
+
+
+def value_account_assets(
+    assets: list[tuple[str, str]], fill_prices: dict[str, Decimal]
+) -> dict:
+    """USDT values for one account's non-zero balances.
+
+    The card total sums every priced asset, including those under $1. The pie and legend
+    keep only slices of at least DUST_USDT. Unpriced assets are counted but left out of
+    both the total and the chart.
+    """
+    priced: list[dict] = []
+    unpriced: list[tuple[str, str]] = []
+    for symbol, amount_text in assets:
+        try:
+            amount = Decimal(amount_text)
+        except Exception:
+            unpriced.append((symbol, amount_text))
+            continue
+        unit = unit_price_usdt(symbol, fill_prices)
+        if unit is None:
+            unpriced.append((symbol, amount_text))
+            continue
+        usdt = amount * unit
+        priced.append(
+            {
+                "symbol": symbol,
+                "amount": amount_text,
+                "usdt": usdt,
+                "unit": unit,
+            }
+        )
+    priced.sort(key=lambda item: (-item["usdt"], item["symbol"].upper()))
+    slices = [item for item in priced if item["usdt"] >= DUST_USDT]
+    dust = [item for item in priced if item["usdt"] < DUST_USDT]
+    total = sum((item["usdt"] for item in priced), Decimal(0))
+    return {
+        "total": total,
+        "slices": slices,
+        "dust": dust,
+        "unpriced": unpriced,
+        "priced_count": len(priced),
+    }
+
+
+def pie_svg(slices: list[dict]) -> str:
+    """Inline SVG pie for slices already filtered to at least DUST_USDT. No JavaScript."""
+    if not slices:
+        return ""
+    total = sum((item["usdt"] for item in slices), Decimal(0))
+    if total <= 0:
+        return ""
+    cx = cy = 60.0
+    radius = 48.0
+    # One full slice cannot use an arc of 360 degrees (SVG treats that as zero), so draw a circle.
+    if len(slices) == 1:
+        color = PIE_COLORS[0]
+        label = html.escape(slices[0]["symbol"])
+        return (
+            f'<svg class="pie" viewBox="0 0 120 120" width="120" height="120" '
+            f'role="img" aria-label="Balance share for {label}">'
+            f'<circle cx="{cx}" cy="{cy}" r="{radius}" fill="{color}"/>'
+            f"</svg>"
+        )
+    parts = [
+        '<svg class="pie" viewBox="0 0 120 120" width="120" height="120" '
+        'role="img" aria-label="Balance shares by asset">'
+    ]
+    angle = -math.pi / 2  # start at 12 o'clock
+    for index, item in enumerate(slices):
+        share = float(item["usdt"] / total)
+        sweep = share * 2 * math.pi
+        # Keep a tiny residual slice drawable instead of collapsing to a point.
+        if sweep < 0.0001:
+            angle += sweep
+            continue
+        x1 = cx + radius * math.cos(angle)
+        y1 = cy + radius * math.sin(angle)
+        angle += sweep
+        x2 = cx + radius * math.cos(angle)
+        y2 = cy + radius * math.sin(angle)
+        large = 1 if sweep > math.pi else 0
+        color = PIE_COLORS[index % len(PIE_COLORS)]
+        parts.append(
+            f'<path d="M {cx:.3f} {cy:.3f} L {x1:.3f} {y1:.3f} '
+            f'A {radius:.3f} {radius:.3f} 0 {large} 1 {x2:.3f} {y2:.3f} Z" '
+            f'fill="{color}"/>'
+        )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def pie_legend(slices: list[dict]) -> str:
+    """Color key for the pie: symbol, amount, and USDT equivalent."""
+    if not slices:
+        return ""
+    rows = []
+    for index, item in enumerate(slices):
+        color = PIE_COLORS[index % len(PIE_COLORS)]
+        symbol = html.escape(item["symbol"])
+        amount = html.escape(item["amount"])
+        usdt = html.escape(money(item["usdt"]))
+        rows.append(
+            "<li>"
+            f'<span class="swatch" style="background:{color}" aria-hidden="true"></span>'
+            f'<span class="leg-sym">{symbol}</span>'
+            f'<span class="leg-amt">{amount}</span>'
+            f'<span class="leg-usd">{usdt}</span>'
+            "</li>"
+        )
+    return '<ul class="pie-legend">' + "".join(rows) + "</ul>"
+
+
 class BridgeError(Exception):
     """A bridge call that did not give usable per-asset totals."""
 
@@ -915,23 +1097,30 @@ def build_accounts() -> tuple[list[dict], str]:
 
     The bridge decrypts each connector that has keys, so the Accounts page lists those
     venues (Binance, Hyperliquid, GRVT, and the rest) rather than only strategy legs.
+    Each row also carries a USDT valuation from stables at $1 and bot fill prices.
     """
     status, containers = api_get("/docker/active-containers")
     if status != 200 or not isinstance(containers, list):
         raise RuntimeError("The bot list is not available from the API.")
     collected: list[dict] = []
+    names: list[str] = []
     for item in containers:
         if not isinstance(item, dict):
             continue
         name = short(item.get("name"))
         if not name or name in HIDE:
             continue
+        names.append(name)
         try:
             reported = cached_bridge_balances(name)
             collected.extend(accounts_from_reported(reported, name))
         except Exception as exc:  # one container's bridge failure never blanks the whole page
             logger.warning("accounts balances unavailable for %s: %s", name, type(exc).__name__)
-    return merge_account_rows(collected), ""
+    fill_prices = collect_fill_prices(names)
+    rows = merge_account_rows(collected)
+    for row in rows:
+        row["valuation"] = value_account_assets(row.get("assets") or [], fill_prices)
+    return rows, ""
 
 
 STYLE_CLASS = {
@@ -955,14 +1144,19 @@ body {
 }
 body.shell { display: flex; min-height: 100vh; align-items: stretch; }
 .rail {
-  flex: 0 0 200px; display: flex; flex-direction: column; gap: 6px;
-  padding: 28px 14px; border-right: 1px solid var(--line);
+  flex: 0 0 76px; display: flex; flex-direction: column; gap: 10px; align-items: center;
+  padding: 24px 12px; border-right: 1px solid var(--line);
   background: color-mix(in srgb, var(--card) 82%, var(--bg));
   position: sticky; top: 0; align-self: flex-start; min-height: 100vh;
 }
 .rail a {
-  display: block; padding: 10px 14px; border-radius: 10px; color: var(--soft);
-  text-decoration: none; font-weight: 600; font-size: 14px; border: 1px solid transparent;
+  display: flex; align-items: center; justify-content: center;
+  width: 52px; height: 52px; padding: 0; border-radius: 14px; color: var(--soft);
+  text-decoration: none; border: 1px solid transparent;
+}
+.rail a svg {
+  width: 26px; height: 26px; fill: none; stroke: currentColor; stroke-width: 1.85;
+  stroke-linecap: round; stroke-linejoin: round;
 }
 .rail a:hover { color: var(--ink); background: color-mix(in srgb, var(--card) 70%, transparent); }
 .rail a[aria-current="page"] {
@@ -983,6 +1177,45 @@ p { margin: 0; color: var(--soft); font-size: 14px; }
 .acct-id { margin-top: 6px; }
 .acct-id code { font: 12px/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--muted); }
 .acct { margin-top: 7px; color: var(--muted); font-size: 13px; }
+.total-balance {
+  margin: 0 0 22px; padding: 16px 20px 18px; background: var(--card);
+  border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow);
+  max-width: 420px;
+}
+.total-balance .tb-label {
+  margin: 0; font: 600 12px/1.2 system-ui, sans-serif; letter-spacing: .08em;
+  text-transform: uppercase; color: var(--muted);
+}
+.total-balance .tb-value {
+  margin: 6px 0 0; font: 600 34px/1.1 system-ui, sans-serif; font-variant-numeric: tabular-nums;
+  color: var(--ink); letter-spacing: -0.02em;
+}
+.total-balance .tb-note { margin: 8px 0 0; font-size: 12.5px; color: var(--muted); }
+.acct-total {
+  margin: 0; font: 600 28px/1.1 system-ui, sans-serif; font-variant-numeric: tabular-nums;
+  color: var(--ink); letter-spacing: -0.02em;
+}
+.acct-total span { display: block; margin-top: 4px; font: 600 11px/1.2 system-ui, sans-serif;
+  letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.pie-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 18px; margin-top: 4px; }
+.pie { flex: 0 0 auto; display: block; }
+.pie-legend {
+  list-style: none; margin: 0; padding: 0; display: grid; gap: 7px; min-width: min(180px, 100%);
+}
+.pie-legend li {
+  display: grid; grid-template-columns: 12px minmax(0, 1fr) auto auto; gap: 8px; align-items: center;
+  font-size: 13px; color: var(--ink);
+}
+.pie-legend .swatch {
+  width: 12px; height: 12px; border-radius: 3px; display: inline-block;
+}
+.pie-legend .leg-sym { font-weight: 650; overflow-wrap: anywhere; }
+.pie-legend .leg-amt, .pie-legend .leg-usd {
+  font: 600 12.5px/1.3 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--soft);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.pie-legend .leg-usd { color: var(--ink); }
+.pie-empty { margin: 0; font-size: 13px; color: var(--muted); }
 .stats { display: flex; flex-wrap: wrap; gap: 10px; margin: 0; }
 .stats div { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 9px 16px 10px; min-width: 96px; box-shadow: var(--shadow); }
 .stats dt { font: 11px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
@@ -1060,19 +1293,22 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 @media (max-width: 720px) {
   body.shell { flex-direction: column; }
   .rail {
-    flex: none; flex-direction: row; flex-wrap: nowrap; gap: 8px;
+    flex: none; flex-direction: row; flex-wrap: nowrap; gap: 10px; align-items: center;
     width: 100%; min-height: 0; position: sticky; top: 0; z-index: 2;
-    padding: 12px; border-right: none; border-bottom: 1px solid var(--line);
+    padding: 10px 12px; border-right: none; border-bottom: 1px solid var(--line);
     overflow-x: auto; -webkit-overflow-scrolling: touch;
   }
-  .rail a { white-space: nowrap; flex: 0 0 auto; }
+  .rail a { flex: 0 0 auto; }
   .main { padding: 20px 16px 32px; max-width: none; }
+  .total-balance { max-width: none; }
 }
 @media (max-width: 520px) {
   h1 { font-size: 25px; }
   .head { margin-bottom: 18px; }
   .stats div { min-width: 84px; padding: 8px 12px 9px; }
   .stats dd { font-size: 25px; }
+  .total-balance .tb-value { font-size: 30px; }
+  .acct-total { font-size: 24px; }
   .card, .acct-card { min-height: 0; }
   .standby { padding: 16px; }
 }
@@ -1178,13 +1414,39 @@ def standby_card(rows: list[dict]) -> str:
     )
 
 
+def rail_icon(kind: str) -> str:
+    """Inline SVG for the left rail. Labels stay on the link via aria-label and title."""
+    if kind == "dashboard":
+        # Four-tile grid: the usual dashboard mark.
+        return (
+            '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
+            '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/>'
+            '<rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/>'
+            '<rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/>'
+            '<rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>'
+            "</svg>"
+        )
+    # Wallet mark for Accounts.
+    return (
+        '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="6.5" width="18" height="12" rx="2.5"/>'
+        '<path d="M3 10h18"/>'
+        '<circle cx="16.5" cy="14.5" r="1.2" fill="currentColor" stroke="none"/>'
+        "</svg>"
+    )
+
+
 def rail_nav(current: str) -> str:
-    """Left rail (top bar on a phone) with Dashboard and Accounts."""
+    """Left rail (top bar on a phone) with Dashboard and Accounts as large icons."""
     items = (("dashboard", "/", "Dashboard"), ("accounts", "/accounts", "Accounts"))
     links = []
     for key, href, label in items:
         current_attr = ' aria-current="page"' if key == current else ""
-        links.append(f'<a href="{href}"{current_attr}>{label}</a>')
+        safe = html.escape(label)
+        links.append(
+            f'<a href="{href}" aria-label="{safe}" title="{safe}"{current_attr}>'
+            f"{rail_icon(key)}</a>"
+        )
     return f'<nav class="rail" aria-label="Main">{"".join(links)}</nav>'
 
 
@@ -1244,10 +1506,17 @@ def page(rows: list[dict], problem: str) -> bytes:
     return document("Hummingbot bots", "dashboard", dashboard_body(rows, problem))
 
 
+def account_valuation(row: dict) -> dict:
+    """Valuation already attached by build_accounts, or stables-only when fixtures omit prices."""
+    existing = row.get("valuation")
+    if isinstance(existing, dict) and "total" in existing:
+        return existing
+    return value_account_assets(row.get("assets") or [], {})
+
+
 def account_card(row: dict) -> str:
     venue = html.escape(row.get("venue") or "Venue")
     account = html.escape(row.get("account") or "")
-    bots = "".join(f"<code>{html.escape(name)}</code>" for name in (row.get("bots") or []))
     parts = [
         f'<article class="acct-card" data-account="{account}">',
         f'<div class="top"><h2>{venue}</h2>',
@@ -1260,19 +1529,41 @@ def account_card(row: dict) -> str:
     elif not row.get("assets"):
         parts.append('<p class="bal-asof">No non-zero balances reported</p>')
     else:
-        assets = " &middot; ".join(
-            f"{html.escape(amount)} {html.escape(symbol)}" for symbol, amount in row["assets"]
-        )
+        valuation = account_valuation(row)
+        total = valuation.get("total") or Decimal(0)
+        slices = valuation.get("slices") or []
+        dust = valuation.get("dust") or []
+        unpriced = valuation.get("unpriced") or []
         parts.append(
-            '<section class="balances" aria-label="Account balances">'
-            f'<h3>Balances</h3><dl class="bal-nums"><div class="bal-row"><dt>Totals</dt>'
-            f"<dd>{assets}</dd></div></dl>"
-            f'<p class="bal-asof">Reported by the exchanges &middot; {cache_caption()}</p></section>'
+            f'<p class="acct-total">{html.escape(money(total))}'
+            "<span>USDT equivalent</span></p>"
         )
-    if bots:
-        parts.append(
-            f'<footer class="foot"><section class="ctr"><h3>From</h3>{bots}</section></footer>'
-        )
+        parts.append('<section class="balances" aria-label="Account balances">')
+        if slices:
+            parts.append('<div class="pie-wrap">')
+            parts.append(pie_svg(slices))
+            parts.append(pie_legend(slices))
+            parts.append("</div>")
+        elif valuation.get("priced_count"):
+            parts.append(
+                '<p class="pie-empty">Priced balances are under $1 each, so the chart is empty.</p>'
+            )
+        else:
+            parts.append(
+                '<p class="pie-empty">No balances with a known USDT price to chart.</p>'
+            )
+        notes = [f"Reported by the exchanges &middot; {cache_caption()}"]
+        if dust:
+            notes.append(
+                f"{len(dust)} under $1 included in the total, hidden from the chart"
+            )
+        if unpriced:
+            names = ", ".join(symbol for symbol, _amount in unpriced[:6])
+            more = "" if len(unpriced) <= 6 else f" +{len(unpriced) - 6} more"
+            notes.append(
+                f"{len(unpriced)} without a fill price left out of the total ({html.escape(names)}{more})"
+            )
+        parts.append(f'<p class="bal-asof">{" &middot; ".join(notes)}</p></section>')
     parts.append("</article>")
     return "".join(parts)
 
@@ -1288,6 +1579,24 @@ def accounts_body(accounts: list[dict], problem: str) -> str:
             f'<dl class="stats"><div class="s-ok"><dt>Connected</dt><dd>{len(accounts)}</dd></div></dl>'
         )
     body.append("</header>")
+    if accounts:
+        grand = sum(
+            (
+                account_valuation(row).get("total") or Decimal(0)
+                for row in accounts
+                if not row.get("unavailable")
+            ),
+            Decimal(0),
+        )
+        body.append(
+            '<section class="total-balance" aria-label="Total balance">'
+            '<p class="tb-label">Total Balance</p>'
+            f'<p class="tb-value">{html.escape(money(grand))}</p>'
+            '<p class="tb-note">USDT equivalent across connected accounts. '
+            "Stables count as $1; other assets use each bot's latest fill price in a stable quote. "
+            "Amounts under $1 stay in the total and stay off each pie.</p>"
+            "</section>"
+        )
     if problem:
         body.append(f"<p class='problem'>{html.escape(problem)}</p>")
     if not accounts and not problem:

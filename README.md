@@ -2,10 +2,10 @@
 
 A private page that lists running Hummingbot bots and connected venue accounts. It is read only. It cannot place, cancel, start, or stop a trade.
 
-A left rail (a top bar on a phone) switches between two pages:
+A left rail of large icons (a top bar on a phone) switches between two pages:
 
 - **Dashboard** (the default at `/`): today's bot cards
-- **Accounts** at `/accounts`: every connector Hummingbot has keys for, such as Binance, Hyperliquid, Evedex, GRVT, Lighter, dYdX and Derive, with the balances each exchange reports
+- **Accounts** at `/accounts`: every connector Hummingbot has keys for, such as Binance, Hyperliquid, Evedex, GRVT, Lighter, dYdX and Derive, with the balances each exchange reports as a USDT total and a pie chart
 
 The Dashboard page shows:
 
@@ -41,7 +41,7 @@ The page opens each file read-only, runs only reads, and closes it straight away
 
 Each Dashboard card with a strategy shows its Balances under Venues: one row per venue in the strategy, listing only the non-zero balances for assets named by the strategy pairs (each pair's base and quote). Amounts are trimmed to two decimal places. Other coins the account holds, and zero balances, are left out. A venue whose exchange refused the request, such as a failed login or a rate limit, says Unavailable instead of showing an empty wallet, and a card with a script but no venue account says there is no strategy venue to ask.
 
-The Accounts page lists every connector the bridge decrypted across the running bot containers. Each card is titled by the venue name, shows the connector id, and lists every non-zero balance that exchange reported (not only pair assets). The same ten-minute cache and bridge call serve both pages, so opening Accounts after Dashboard does not multiply exchange requests for a container that was already fetched.
+The Accounts page lists every connector the bridge decrypted across the running bot containers. A Total Balance at the top sums every card's USDT equivalent. Each card is titled by the venue name, shows the connector id, a prominent USDT total, and a colorful pie chart with a legend for balances worth at least $1. Dust under $1 stays in the card total and off the chart. Stables (USDT, USDC, USD, FDUSD, USDE, DAI) count as $1; other assets use the latest bot fill price in one of those quotes from the strategy SQLite files. Assets with no known fill price are left out of the USDT total and the pie, and the card says so. The same ten-minute cache and bridge call serve both pages, so opening Accounts after Dashboard does not multiply exchange requests for a container that was already fetched.
 
 They come from the host bridge mounted inside each bot's container, `hb_bridge.py balances`, which is the same code path as the Hummingbot client's `balance` command. The bridge decrypts every connector that has keys and asks each exchange, and the Dashboard card then keeps only the strategy's venues. The page makes one bridge call per bot, whether or not the bot program is running, since the bridge needs the client password rather than a live strategy. Asking the bridge for just the strategy venues would take an edit to `hb_bridge.py` on the host, which this change does not make.
 

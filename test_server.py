@@ -24,6 +24,11 @@ Intents:
   bot cards unchanged; Accounts lists every connector the bridge decrypted (Binance,
   Hyperliquid, GRVT, Lighter, and the rest) with all non-zero balances, not only pair
   assets; on a narrow viewport the rail is a top bar.
+- HUD-26: Accounts drops each card's From section, charts balances as an inline SVG pie
+  with a legend that hides under-$1 USDT equivalents, shows a prominent USDT total per
+  card and a Total Balance at the top, prices stables at $1 and other assets at the
+  latest bot fill in a stable quote, and turns the left rail's Dashboard and Accounts
+  labels into larger icon links that keep accessible names.
 """
 
 import json
@@ -1022,13 +1027,15 @@ class BalancesTest(unittest.TestCase):
 
 
 class ShellParser(HTMLParser):
-    """Reads the left rail links and account cards on the shared shell."""
+    """Reads the left rail links, total balance, and account cards on the shared shell."""
 
     def __init__(self):
         super().__init__()
         self.nav = []
         self.accounts = []
         self.title = ""
+        self.total_label = ""
+        self.total_value = ""
         self.stack = []
         self.text_target = None
         self.in_title = False
@@ -1043,31 +1050,46 @@ class ShellParser(HTMLParser):
             self.nav.append(
                 {
                     "href": attributes.get("href") or "",
-                    "label": "",
+                    "label": attributes.get("aria-label") or attributes.get("title") or "",
+                    "title": attributes.get("title") or "",
                     "current": attributes.get("aria-current") == "page",
+                    "has_svg": False,
                 }
             )
-            self.text_target = ("nav",)
+        if tag == "svg" and self.nav and self.inside_rail():
+            self.nav[-1]["has_svg"] = True
+        if tag == "section" and "total-balance" in classes:
+            self.text_target = None
         if tag == "article" and "acct-card" in classes:
             self.accounts.append(
                 {
                     "title": "",
                     "account": attributes.get("data-account") or "",
-                    "balances": "",
+                    "total": "",
+                    "legend": [],
+                    "has_pie": False,
                     "from": [],
                     "note": "",
                 }
             )
         card = self.accounts[-1] if self.accounts and self.inside_class("article", "acct-card") else None
-        if card is not None and tag == "h2":
+        if tag == "p" and "tb-label" in classes and self.inside_class("section", "total-balance"):
+            self.text_target = ("total-label",)
+        elif tag == "p" and "tb-value" in classes and self.inside_class("section", "total-balance"):
+            self.text_target = ("total-value",)
+        elif card is not None and tag == "h2":
             self.text_target = ("account-title",)
-        elif card is not None and tag == "dd":
-            self.text_target = ("account-balances",)
-        elif card is not None and tag == "code" and self.inside_class("section", "ctr"):
-            card["from"].append("")
-            self.text_target = ("account-from",)
+        elif card is not None and tag == "p" and "acct-total" in classes:
+            self.text_target = ("account-total",)
+        elif card is not None and tag == "svg" and "pie" in classes:
+            card["has_pie"] = True
+        elif card is not None and tag == "li" and self.inside_class("ul", "pie-legend"):
+            card["legend"].append("")
+            self.text_target = ("account-legend",)
+        elif card is not None and tag == "h3":
+            self.text_target = ("account-heading",)
         elif card is not None and tag == "p" and (
-            "bal-asof" in classes or "bal-unavailable" in classes
+            "bal-asof" in classes or "bal-unavailable" in classes or "pie-empty" in classes
         ):
             self.text_target = ("account-note",)
 
@@ -1076,7 +1098,7 @@ class ShellParser(HTMLParser):
             open_tag = self.stack.pop()[0]
             if open_tag == tag:
                 break
-        if tag in {"a", "h2", "dd", "code", "p", "title"}:
+        if tag in {"a", "h2", "h3", "dd", "code", "p", "title", "li"}:
             self.text_target = None
             self.in_title = False
 
@@ -1087,14 +1109,19 @@ class ShellParser(HTMLParser):
         if not self.text_target or not text:
             return
         kind = self.text_target[0]
-        if kind == "nav":
-            self.nav[-1]["label"] += text
+        if kind == "total-label":
+            self.total_label += text
+        elif kind == "total-value":
+            self.total_value += text
         elif kind == "account-title":
             self.accounts[-1]["title"] += text
-        elif kind == "account-balances":
-            self.accounts[-1]["balances"] += text
-        elif kind == "account-from":
-            self.accounts[-1]["from"][-1] += text
+        elif kind == "account-total":
+            self.accounts[-1]["total"] += text
+        elif kind == "account-legend":
+            self.accounts[-1]["legend"][-1] += (" " + text if self.accounts[-1]["legend"][-1] else text)
+        elif kind == "account-heading":
+            if text == "From":
+                self.accounts[-1]["from"].append("From")
         elif kind == "account-note":
             self.accounts[-1]["note"] += text
 
@@ -1112,13 +1139,15 @@ def parse_shell(html_bytes):
 
 
 class RailAndAccountsTest(unittest.TestCase):
-    """HUD-24: left rail with Dashboard and Accounts; Accounts lists connected venues."""
+    """HUD-24 and HUD-26: icon rail, Accounts pies, USDT totals."""
 
     def setUp(self):
         server.BALANCE_CACHE.clear()
         server.BALANCE_LOCKS.clear()
+        server.TRADING_CACHE.clear()
         self.addCleanup(server.BALANCE_CACHE.clear)
         self.addCleanup(server.BALANCE_LOCKS.clear)
+        self.addCleanup(server.TRADING_CACHE.clear)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
@@ -1126,15 +1155,16 @@ class RailAndAccountsTest(unittest.TestCase):
         self.password.write_text("hunter2\n", encoding="utf-8")
 
     def test_dashboard_default_keeps_bot_cards_and_marks_dashboard_current(self):
-        # HUD-24: `/` opens Dashboard; rail labels Dashboard and Accounts; bot cards stay.
+        # HUD-24/26: `/` opens Dashboard; rail icons name Dashboard and Accounts; bot cards stay.
         html = server.page(LIVE_ROWS, "").decode()
         shell = parse_shell(html)
         cards = parse(LIVE_ROWS)
 
         self.assertEqual(
-            [(item["href"], item["label"], item["current"]) for item in shell.nav],
-            [("/", "Dashboard", True), ("/accounts", "Accounts", False)],
+            [(item["href"], item["label"], item["current"], item["has_svg"]) for item in shell.nav],
+            [("/", "Dashboard", True, True), ("/accounts", "Accounts", False, True)],
         )
+        self.assertTrue(all(item["title"] for item in shell.nav))
         self.assertIn('class="shell"', html)
         self.assertIn("@media (max-width: 720px)", html)
         self.assertEqual([card["container"] for card in cards.cards], ["hb1", "hummingbot"])
@@ -1144,8 +1174,8 @@ class RailAndAccountsTest(unittest.TestCase):
         shell = parse_shell(server.accounts_page([], ""))
 
         self.assertEqual(
-            [(item["href"], item["label"], item["current"]) for item in shell.nav],
-            [("/", "Dashboard", False), ("/accounts", "Accounts", True)],
+            [(item["href"], item["label"], item["current"], item["has_svg"]) for item in shell.nav],
+            [("/", "Dashboard", False, True), ("/accounts", "Accounts", True, True)],
         )
         self.assertIn("Accounts", shell.title)
 
@@ -1163,7 +1193,9 @@ class RailAndAccountsTest(unittest.TestCase):
 
         with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
             server, "api_get", fake_api
-        ), mock.patch.object(server.subprocess, "run", bridge):
+        ), mock.patch.object(server.subprocess, "run", bridge), mock.patch.object(
+            server, "instance_root", lambda name: None
+        ):
             accounts, _note = server.build_accounts()
         shell = parse_shell(server.accounts_page(accounts, ""))
 
@@ -1251,6 +1283,94 @@ class RailAndAccountsTest(unittest.TestCase):
         self.assertFalse(shell.nav[0]["current"])
         self.assertTrue(shell.nav[1]["current"])
         self.assertEqual(shell.accounts[0]["title"], "Binance")
+
+    def test_accounts_page_shows_pie_totals_and_hides_from_and_dust(self):
+        # HUD-26: pie + legend for slices >= $1, card and page USDT totals, no From section.
+        prices = {"SOL": Decimal("100"), "BNB": Decimal("450")}
+        accounts = [
+            {
+                "venue": "Binance",
+                "account": "binance",
+                "assets": [
+                    ("USDT", "350.00"),
+                    ("SOL", "12.50"),
+                    ("BNB", "0.001"),  # $0.45 dust: in total, off pie
+                    ("WLFI", "100.00"),  # no price: left out of total
+                ],
+                "unavailable": False,
+                "bots": ["hummingbot"],
+                "valuation": server.value_account_assets(
+                    [("USDT", "350.00"), ("SOL", "12.50"), ("BNB", "0.001"), ("WLFI", "100.00")],
+                    prices,
+                ),
+            },
+            {
+                "venue": "GRVT",
+                "account": "grvt_perpetual",
+                "assets": [("USDT", "50.00")],
+                "unavailable": False,
+                "bots": ["hb1"],
+                "valuation": server.value_account_assets([("USDT", "50.00")], prices),
+            },
+        ]
+        html = server.accounts_page(accounts, "").decode()
+        shell = parse_shell(html)
+
+        self.assertEqual(shell.total_label, "Total Balance")
+        # 350 + 12.50*100 + 0.001*450 + 50 = 350 + 1250 + 0.45 + 50 = 1650.45
+        self.assertEqual(shell.total_value, "$1,650.45")
+        self.assertEqual(shell.accounts[0]["total"], "$1,600.45USDT equivalent")
+        self.assertTrue(shell.accounts[0]["has_pie"])
+        legend_text = " ".join(shell.accounts[0]["legend"])
+        self.assertIn("SOL", legend_text)
+        self.assertIn("USDT", legend_text)
+        self.assertNotIn("BNB", legend_text)  # under $1 off the legend
+        self.assertNotIn("WLFI", legend_text)  # unpriced off the legend
+        self.assertIn("under $1 included in the total", shell.accounts[0]["note"])
+        self.assertIn("without a fill price left out of the total", shell.accounts[0]["note"])
+        self.assertEqual(shell.accounts[0]["from"], [])
+        self.assertNotIn(">From<", html)
+        self.assertIn("<svg class=\"pie\"", html)
+        self.assertTrue(shell.accounts[1]["has_pie"])
+        self.assertEqual(shell.accounts[1]["total"], "$50.00USDT equivalent")
+
+    def test_fill_prices_come_from_bot_sqlite_and_value_assets(self):
+        # HUD-26: stables at $1; fill prices mark other bases; unpriced stay out of USDT total.
+        root = self.folder / "hb1"
+        (root / "data").mkdir(parents=True)
+        make_trading_db(
+            root / "data" / "conf_spot.sqlite",
+            fills=[
+                ("binance", "SOL", "USDT", 1797000000000, "BUY", 100_000_000, 1_000_000, 0),
+                ("binance", "BNB", "USDT", 1797000001000, "BUY", 450_000_000, 1_000_000, 0),
+            ],
+        )
+        with mock.patch.object(server, "instance_root", lambda name: root if name == "hb1" else None):
+            prices = server.collect_fill_prices(["hb1"])
+        self.assertEqual(prices["SOL"], Decimal("100"))
+        self.assertEqual(prices["BNB"], Decimal("450"))
+
+        valuation = server.value_account_assets(
+            [("USOL", "2.00"), ("USDT", "10.00"), ("WLFI", "5.00"), ("BNB", "0.001")],
+            prices,
+        )
+        # USOL aliases to SOL at $100 -> $200; USDT $10; BNB dust $0.45; WLFI unpriced.
+        self.assertEqual(valuation["total"], Decimal("210.45"))
+        self.assertEqual([item["symbol"] for item in valuation["slices"]], ["USOL", "USDT"])
+        self.assertEqual([item["symbol"] for item in valuation["dust"]], ["BNB"])
+        self.assertEqual(valuation["unpriced"], [("WLFI", "5.00")])
+
+        # A pie with one slice is a full circle, not a 360-degree arc (SVG would draw nothing).
+        single = server.pie_svg([{"symbol": "USDT", "amount": "10.00", "usdt": Decimal("10")}])
+        self.assertIn("<circle ", single)
+        multi = server.pie_svg(
+            [
+                {"symbol": "USDT", "amount": "10.00", "usdt": Decimal("10")},
+                {"symbol": "SOL", "amount": "1.00", "usdt": Decimal("100")},
+            ]
+        )
+        self.assertIn("<path ", multi)
+        self.assertNotIn("<script", multi.lower())
 
 
 if __name__ == "__main__":
