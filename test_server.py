@@ -32,18 +32,20 @@ Intents:
 - HUD-27: page requests serve the last known Dashboard/Accounts snapshot at once with
   a background refresh and an age caption; a container whose bridge keeps failing is
   not retried until the backoff elapses, and last good balances are kept.
-- HUD-29: runs that share a settings file are no longer added together. Each card's
-  Trading strip shows its newest run from the run review's run-summary.json files,
-  grouped by container and settings, as "Run 2 · since Dec 13, 9:32 PM" with that
-  file's P&L, volume and fills; older runs sit in a Previous Runs disclosure, hidden
-  with one run; fills after the newest run ended show as "Run N+1 (live, not
-  reviewed)", counted from every trade file in the container's data folder by time;
+- HUD-29 / HUD-33: runs that share a settings file are no longer added together. Each
+  card's Trading strip shows its newest run from the run review's run-summary.json
+  files, grouped by container and settings, as "Run 2 · since Dec 13, 9:32 PM" with
+  that file's P&L, volume, fills and duration text; every finished run sits in an All
+  Runs disclosure (latest included), shown whenever the card has at least one summary;
+  fills after the newest run ended show as "Run N+1 (live, not reviewed)" with blank
+  duration, counted from every trade file in the container's data folder by time; a
+  card with no summary keeps today's numbers and says "Run # not set" with no All Runs
+  link; a null P&L/volume/fills reads "not read"; a null or missing duration is blank;
+  a bad JSON or unknown schema file is skipped and logged.
 - HUD-31: FundingPayment timestamps stored as milliseconds / 1e6 (hb1) still count
   inside the trading window, so a perps card with no run summary matches the review
   net P&L; millisecond rows stay as written, and payments before the first order stay
   out in each unit.
-  a card with no summary keeps today's numbers and says "Run # not set"; a null value
-  reads "not read"; a bad JSON or unknown schema file is skipped and logged.
 """
 
 import json
@@ -110,16 +112,16 @@ class PageParser(HTMLParser):
             self.cards.append({
                 "title": "", "container": "", "headings": [], "pill": "", "rows": [],
                 "style": attributes.get("data-style"),
-                "trade": {"heading": "", "run": "", "nums": {}, "note": "", "previous_link": "", "previous": []},
+                "trade": {"heading": "", "run": "", "nums": {}, "note": "", "all_runs_link": "", "all_runs": []},
                 "balances": {"heading": "", "rows": [], "note": ""},
             })
         card = self.cards[-1] if self.cards and self.inside("article") else None
         if card is not None and tag == "div" and "bal-row" in classes:
             card["balances"]["rows"].append(["", ""])
-        if card is not None and tag == "tr" and self.inside("tbody") and self.inside_class("details", "prev-runs"):
-            card["trade"]["previous"].append({"run": "", "meta": "", "cells": []})
-        if card is not None and tag == "td" and self.inside_class("details", "prev-runs"):
-            card["trade"]["previous"][-1]["cells"].append("")
+        if card is not None and tag == "tr" and self.inside("tbody") and self.inside_class("details", "all-runs"):
+            card["trade"]["all_runs"].append({"run": "", "meta": "", "cells": []})
+        if card is not None and tag == "td" and self.inside_class("details", "all-runs"):
+            card["trade"]["all_runs"][-1]["cells"].append("")
         if card is not None and tag == "h2":
             self.text_target = (card, "title")
         elif card is not None and tag == "h3":
@@ -145,6 +147,16 @@ class PageParser(HTMLParser):
             self.text_target = None
         if tag == "dt":
             self.dt_label = self.dt_text.strip()
+        # A blank Duration (or other empty dd) still needs a key so tests can assert "".
+        if (
+            tag == "dd"
+            and self.cards
+            and self.inside("article")
+            and self.inside_class("section", "trading")
+            and self.dt_label
+            and self.dt_label not in self.cards[-1]["trade"]["nums"]
+        ):
+            self.cards[-1]["trade"]["nums"][self.dt_label] = ""
 
     def handle_data(self, data):
         if self.text_target:
@@ -157,15 +169,15 @@ class PageParser(HTMLParser):
             trade = self.cards[-1]["trade"]
             if self.inside("h3"):
                 trade["heading"] += data.strip()
-            elif self.inside_class("details", "prev-runs"):
+            elif self.inside_class("details", "all-runs"):
                 if self.inside("summary"):
-                    trade["previous_link"] += data.strip()
+                    trade["all_runs_link"] += data.strip()
                 elif self.inside("tbody") and self.inside("small"):
-                    trade["previous"][-1]["meta"] += data.strip()
+                    trade["all_runs"][-1]["meta"] += data.strip()
                 elif self.inside("tbody") and self.inside("th"):
-                    trade["previous"][-1]["run"] += data.strip()
+                    trade["all_runs"][-1]["run"] += data.strip()
                 elif self.inside("tbody") and self.inside("td"):
-                    trade["previous"][-1]["cells"][-1] += data.strip()
+                    trade["all_runs"][-1]["cells"][-1] += data.strip()
             elif self.inside("dt"):
                 self.dt_text += data.strip()
             elif self.inside("dd"):
@@ -733,7 +745,7 @@ class TradingStripRenderTest(unittest.TestCase):
         self.assertEqual(card["trade"]["run"], "Run # not set \u00b7 since Dec 13, 12:20 PM")
         self.assertEqual(
             card["trade"]["nums"],
-            {"P&L": "\u2212$0.0289", "Volume": "$72.83", "Fills": "4"},
+            {"P&L": "\u2212$0.0289", "Volume": "$72.83", "Fills": "4", "Duration": ""},
         )
         self.assertEqual(
             card["trade"]["note"],
@@ -745,7 +757,10 @@ class TradingStripRenderTest(unittest.TestCase):
 
         card = parse([row]).cards[0]
 
-        self.assertEqual(card["trade"]["nums"], {"P&L": "\u2014", "Volume": "\u2014", "Fills": "0"})
+        self.assertEqual(
+            card["trade"]["nums"],
+            {"P&L": "\u2014", "Volume": "\u2014", "Fills": "0", "Duration": ""},
+        )
         self.assertEqual(card["trade"]["note"], "No fills recorded since this strategy started")
 
     def test_an_unreadable_file_keeps_the_rest_of_the_card(self):
@@ -781,6 +796,7 @@ HB1_RUN_SUMMARIES = {
         "schema": 1, "run_number": 1, "run_folder": "perp-xemm-bnb-grvt-lighter", "container": "hb1",
         "settings": "conf_perp_xemm_bnb_grvt_lighter", "style": "Perps XEMM", "pair": "BNB",
         "venues": ["GRVT", "Lighter"], "start_utc": "2026-12-13T04:19:55Z", "end_utc": "2026-12-13T08:03:00Z",
+        "duration": "3 h 43 min",
         "net_pnl_usd": -0.029301, "volume_usd": 72.83, "fills": 4, "funding_usd": -0.000436,
         "result": "Fail", "quote_note": "USDT and USDC counted as $1", "written_utc": "2026-12-13T15:37:40Z",
     },
@@ -788,6 +804,7 @@ HB1_RUN_SUMMARIES = {
         "schema": 1, "run_number": 2, "run_folder": "perp-xemm-bnb-grvt-lighter-2", "container": "hb1",
         "settings": "conf_perp_xemm_bnb_grvt_lighter", "style": "Perps XEMM", "pair": "BNB",
         "venues": ["GRVT", "Lighter"], "start_utc": "2026-12-13T13:32:40Z", "end_utc": "2026-12-13T13:46:18Z",
+        "duration": "13 min",
         "net_pnl_usd": -0.031279, "volume_usd": 72.11, "fills": 4, "funding_usd": 0,
         "result": "Fail", "quote_note": "USDT and USDC counted as $1", "written_utc": "2026-12-13T15:37:40Z",
     },
@@ -807,7 +824,8 @@ HB1_RUN2_ORDERS = [
          1797168895000, 1797168907000, 1797168911000, 1797168911000)
     )
 ]
-RUN1_ROW = {"run": "Run 1", "meta": "Dec 13 \u00b7 Fail", "cells": ["\u2212$0.0293", "$72.83", "4"]}
+RUN2_ROW = {"run": "Run 2", "meta": "Dec 13 · Fail · 13 min", "cells": ["−$0.0313", "$72.11", "4", "13 min"]}
+RUN1_ROW = {"run": "Run 1", "meta": "Dec 13 · Fail · 3 h 43 min", "cells": ["−$0.0293", "$72.83", "4", "3 h 43 min"]}
 
 
 class RunSummaryTest(unittest.TestCase):
@@ -891,22 +909,27 @@ class RunSummaryTest(unittest.TestCase):
 
         hb1 = cards["hb1"]
         self.assertEqual(hb1["run"], "Run 2 \u00b7 since Dec 13, 9:32 PM")
-        self.assertEqual(hb1["nums"], {"P&L": "\u2212$0.0313", "Volume": "$72.11", "Fills": "4"})
+        self.assertEqual(
+            hb1["nums"],
+            {"P&L": "\u2212$0.0313", "Volume": "$72.11", "Fills": "4", "Duration": "13 min"},
+        )
         self.assertEqual(
             hb1["note"], "Reviewed \u00b7 ended Dec 13, 9:46 PM \u00b7 Result Fail \u00b7 USDT and USDC counted as $1"
         )
-        self.assertEqual(hb1["previous_link"], "Previous Runs")
-        self.assertEqual(hb1["previous"], [RUN1_ROW])
+        self.assertEqual(hb1["all_runs_link"], "All Runs")
+        self.assertEqual(hb1["all_runs"], [RUN2_ROW, RUN1_ROW])
         self.assertEqual(cards["hummingbot"]["run"], "Run # not set")
 
-    def test_previous_runs_is_hidden_when_the_card_has_one_run(self):
+    def test_all_runs_lists_the_only_finished_run_when_the_card_has_one(self):
+        # HUD-33: one finished run still gets the All Runs link with that one row.
         self.write_hb1_trades()
         self.write_summary("perp-xemm-bnb-grvt-lighter-2", HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter-2"])
 
         hb1 = self.cards()["hb1"]
 
         self.assertEqual(hb1["run"], "Run 2 \u00b7 since Dec 13, 9:32 PM")
-        self.assertEqual((hb1["previous_link"], hb1["previous"]), ("", []))
+        self.assertEqual(hb1["all_runs_link"], "All Runs")
+        self.assertEqual(hb1["all_runs"], [RUN2_ROW])
 
     def test_fills_after_the_last_summary_count_as_a_live_run_from_every_trade_file(self):
         # Run 2 closed its hedge through the close-out files, which have no settings file
@@ -917,9 +940,13 @@ class RunSummaryTest(unittest.TestCase):
         hb1 = self.cards()["hb1"]
 
         self.assertEqual(hb1["run"], "Run 2 (live, not reviewed) \u00b7 since Dec 13, 9:33 PM")
-        self.assertEqual(hb1["nums"], {"P&L": "\u2212$0.0313", "Volume": "$72.11", "Fills": "4"})
+        self.assertEqual(
+            hb1["nums"],
+            {"P&L": "\u2212$0.0313", "Volume": "$72.11", "Fills": "4", "Duration": ""},
+        )
         self.assertEqual(hb1["note"], "Last fill Dec 13, 9:35 PM \u00b7 USDT and USDC counted as $1")
-        self.assertEqual(hb1["previous"], [RUN1_ROW])
+        self.assertEqual(hb1["all_runs_link"], "All Runs")
+        self.assertEqual(hb1["all_runs"], [RUN1_ROW])
 
     def test_a_new_summary_replaces_the_live_count(self):
         self.write_hb1_trades(run2_close_in_close_out_files=True)
@@ -934,7 +961,10 @@ class RunSummaryTest(unittest.TestCase):
         hb1 = self.cards()["hb1"]
 
         self.assertEqual(hb1["run"], "Run 2 \u00b7 since Dec 13, 9:32 PM")
-        self.assertEqual(hb1["nums"], {"P&L": "\u2212$0.0313", "Volume": "$72.12", "Fills": "5"})
+        self.assertEqual(
+            hb1["nums"],
+            {"P&L": "\u2212$0.0313", "Volume": "$72.12", "Fills": "5", "Duration": "13 min"},
+        )
 
     def test_a_card_with_no_summary_files_keeps_todays_count_and_says_run_not_set(self):
         self.write_hb1_trades()
@@ -943,8 +973,11 @@ class RunSummaryTest(unittest.TestCase):
 
         self.assertEqual(hb1["run"], "Run # not set \u00b7 since Dec 13, 12:20 PM")
         # Both runs added together, as the live card showed them before run numbers.
-        self.assertEqual(hb1["nums"], {"P&L": "\u2212$0.0289", "Volume": "$108.41", "Fills": "6"})
-        self.assertEqual(hb1["previous"], [])
+        self.assertEqual(
+            hb1["nums"],
+            {"P&L": "\u2212$0.0289", "Volume": "$108.41", "Fills": "6", "Duration": ""},
+        )
+        self.assertEqual((hb1["all_runs_link"], hb1["all_runs"]), ("", []))
 
     def test_a_bad_json_or_unknown_schema_file_is_skipped_and_logged(self):
         self.write_hb1_trades()
@@ -960,7 +993,7 @@ class RunSummaryTest(unittest.TestCase):
         self.assertIn("run summary skipped (perp-xemm-bnb-grvt-lighter-3): bad JSON", "\n".join(logged.output))
         self.assertIn("run summary skipped (perp-xemm-bnb-grvt-lighter-4): unknown schema", "\n".join(logged.output))
         self.assertEqual(cards["hb1"]["run"], "Run 2 \u00b7 since Dec 13, 9:32 PM")
-        self.assertEqual(cards["hb1"]["previous"], [RUN1_ROW])
+        self.assertEqual(cards["hb1"]["all_runs"], [RUN2_ROW, RUN1_ROW])
         self.assertEqual(cards["hummingbot"]["run"], "Run # not set")
 
     def test_a_value_the_review_did_not_read_says_not_read(self):
@@ -972,7 +1005,40 @@ class RunSummaryTest(unittest.TestCase):
 
         hb1 = self.cards()["hb1"]
 
-        self.assertEqual(hb1["nums"], {"P&L": "not read", "Volume": "$72.11", "Fills": "not read"})
+        self.assertEqual(
+            hb1["nums"],
+            {"P&L": "not read", "Volume": "$72.11", "Fills": "not read", "Duration": "13 min"},
+        )
+
+    def test_duration_text_is_printed_as_written_from_the_summary(self):
+        # HUD-33: duration is the file's text, never worked out from start/end.
+        self.write_hb1_trades()
+        self.write_summary(
+            "perp-xemm-bnb-grvt-lighter-2",
+            {**HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter-2"], "duration": "13 min"},
+        )
+
+        hb1 = self.cards()["hb1"]
+
+        self.assertEqual(hb1["nums"]["Duration"], "13 min")
+        self.assertEqual(hb1["all_runs"][0]["cells"][3], "13 min")
+
+    def test_a_missing_or_null_duration_is_blank(self):
+        # HUD-33: null or missing duration stays blank, never estimated.
+        self.write_hb1_trades()
+        body = {**HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter-2"]}
+        del body["duration"]
+        self.write_summary("perp-xemm-bnb-grvt-lighter-2", body)
+        self.write_summary(
+            "perp-xemm-bnb-grvt-lighter",
+            {**HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter"], "duration": None},
+        )
+
+        hb1 = self.cards()["hb1"]
+
+        self.assertEqual(hb1["nums"]["Duration"], "")
+        self.assertEqual(hb1["all_runs"][0]["cells"][3], "")
+        self.assertEqual(hb1["all_runs"][1]["cells"][3], "")
 
 
 class MoneyFormatTest(unittest.TestCase):

@@ -12,7 +12,7 @@ The Dashboard page shows:
 - whether the container is running, and Bot has stopped when the bot program inside it is not running
 - phase: Initial Connector Test, Live Run Test, Production Run, or Unlabeled
 - trading style: Market making, XEMM, Spot XEMM, Perps XEMM, Arbitrage, Directional, or Unlabeled
-- trading numbers: the run number, with P&L, trading volume and fill count from that run's review summary or, before a review, from the bot's strategy database, and a Previous Runs list of older runs
+- trading numbers: the run number, with P&L, trading volume, fill count and duration from that run's review summary or, before a review, from the bot's strategy database, and an All Runs list of every finished run
 - venues and venue account names, each venue on the same row as its market pair
 - account balances: each strategy venue's totals for the assets its pairs trade, as the connected exchange reports them
 - the account name, and the wallet only when the wallet service is connected
@@ -31,7 +31,7 @@ Venues and pairs come from the script settings of each bot's newest strategy run
 
 ## Trading numbers
 
-Each card with a strategy shows a Trading strip under Phase: P&L, trading volume and fill count. A reviewed run takes them from its run summary (see Run numbers below). Otherwise they are worked out from the fills the strategy recorded since its first order, taken from the strategy's SQLite file and from later one-off runs, such as close-outs, whose settings name a `*_once.py` script.
+Each card with a strategy shows a Trading strip under Phase: P&L, trading volume, fill count and duration. A reviewed run takes them from its run summary (see Run numbers below), including the summary's own duration text. Otherwise P&L, volume and fills are worked out from the fills the strategy recorded since its first order, taken from the strategy's SQLite file and from later one-off runs, such as close-outs, whose settings name a `*_once.py` script, and duration stays blank until a summary exists.
 
 P&L is sells minus buys, minus fees, plus funding payments, plus any base asset still held at its last fill price. Volume adds each fill's price times its amount. USDT, USDC, USD, FDUSD, USDE and DAI count as $1; fills in other quotes are left out and the card says how many. Hyperliquid's USOL, UBTC and UETH count as SOL, BTC and ETH. The numbers are as of the last fill, not a live price. FundingPayment timestamps may be milliseconds (as TradeFill), whole seconds, or milliseconds / 1e6; the page tells those units apart so a payment inside the run window is counted either way.
 
@@ -45,11 +45,11 @@ Two runs that use the same settings file write to the same SQLite file, so count
 /var/lib/openbot/hummingbot-strategies/runs/*/06-review/run-summary.json
 ```
 
-The page reads these files and never writes to that folder. It groups them by container and settings file, and the card's Trading strip shows the highest run number, such as Run 2 · since Dec 13, 9:32 PM, with P&L, volume and fills exactly as the summary gives them, corrected files included. A value the summary leaves null reads not read, never an estimate. Times are in Asia/Manila.
+The page reads these files and never writes to that folder. It groups them by container and settings file, and the card's Trading strip shows the highest run number, such as Run 2 · since Dec 13, 9:32 PM, with P&L, volume, fills and duration exactly as the summary gives them, corrected files included. A null P&L, volume or fills reads not read; a null or missing duration is blank; neither is estimated. Times are in Asia/Manila.
 
-- **Previous Runs**: under the strip, a Previous Runs link opens a table of the older runs, newest first: run number, P&L, volume and fills, with each run's date and result. It needs no script, and it is hidden when the card has only one run.
-- **Live run**: when the bot has fills after the newest summary's end time, the strip shows Run N+1 (live, not reviewed). It counts every trade file in the container's data folder inside that window, close-out files included, whether or not their settings file is still in `conf/scripts`, with the same maths as above. When that run's summary appears, its numbers replace the live count.
-- **No summary**: a card whose container and settings file no summary names keeps the count described above and says Run # not set. The page never guesses a run number.
+- **All Runs**: under the strip, an All Runs link opens a table of every finished run for that card, newest first, the run on the strip included: run number, P&L, volume, fills and duration, with each run's date and result. It needs no script. One finished run still gets one row. The link is hidden only when the card has no summary files.
+- **Live run**: when the bot has fills after the newest summary's end time, the strip shows Run N+1 (live, not reviewed) with duration blank. It counts every trade file in the container's data folder inside that window, close-out files included, whether or not their settings file is still in `conf/scripts`, with the same maths as above. All Runs still lists only finished summaries. When that run's summary appears, its numbers replace the live count and the new row joins All Runs.
+- **No summary**: a card whose container and settings file no summary names keeps the count described above and says Run # not set, with no All Runs link. The page never guesses a run number.
 - **Bad file**: a summary that is not valid JSON, has a schema other than 1, or does not name a run number, container and settings file is skipped and logged once per version of the file. The rest of the page still loads.
 
 ## Account balances

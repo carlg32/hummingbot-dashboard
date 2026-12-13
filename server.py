@@ -623,12 +623,14 @@ def parse_run_summary(raw: bytes) -> dict:
     fills = body.get("fills")
     if fills is not None and (type(fills) is not int or fills < 0):
         raise ValueError("fills is not a count")
+    # Duration is the review's own text ("13 min"); null or missing stays blank, never estimated.
     return {
         "run": run,
         "container": container,
         "settings": stem,
         "start": utc_milliseconds(body.get("start_utc"), "start_utc"),
         "end": utc_milliseconds(body.get("end_utc"), "end_utc"),
+        "duration": summary_text(body, "duration"),
         "pnl": summary_number(body, "net_pnl_usd"),
         "volume": summary_number(body, "volume_usd"),
         "fills": fills,
@@ -734,10 +736,18 @@ def run_trading(root: Path | None, container: str, settings: str, groups: dict) 
             live = live_run(root, latest["end"])
         except Exception as exc:  # a locked or damaged file costs the live count, not the strip
             logger.warning("live run fills unavailable for %s: %s", container, type(exc).__name__)
-            return {**latest, "state": "summary", "previous": runs[1:], "live_unavailable": True}
+            return {**latest, "state": "summary", "previous": runs, "live_unavailable": True}
         if live is not None:
-            return {**live, "state": "live", "run": latest["run"] + 1, "previous": runs}
-    return {**latest, "state": "summary", "previous": runs[1:]}
+            # Live length is unknown until its summary appears; All Runs lists finished only.
+            return {
+                **live,
+                "state": "live",
+                "run": latest["run"] + 1,
+                "duration": None,
+                "previous": runs,
+            }
+    # All Runs includes the run on the strip, newest first.
+    return {**latest, "state": "summary", "previous": runs}
 
 
 def manila_time(milliseconds: int) -> str:
@@ -1231,8 +1241,14 @@ def balances_strip(balances: dict | None) -> str:
 NOT_READ = "not read"
 
 
-def trade_tiles(pnl: Decimal | None, volume: Decimal | None, fills: int | None) -> str:
-    """P&L, Volume and Fills tiles. A value the run review did not read says so."""
+def trade_tiles(
+    pnl: Decimal | None,
+    volume: Decimal | None,
+    fills: int | None,
+    duration: str | None = None,
+) -> str:
+    """P&L, Volume, Fills and Duration tiles. A null P&L/volume/fills says not read;
+    duration is the summary's own text, or blank when missing, null, or a live run."""
     unread = f'<dd class="none unread">{NOT_READ}</dd>'
     if pnl is None:
         pnl_cell = unread
@@ -1241,11 +1257,14 @@ def trade_tiles(pnl: Decimal | None, volume: Decimal | None, fills: int | None) 
         pnl_cell = f'<dd class="{tone}">{money(pnl, signed=True)}</dd>'
     volume_cell = unread if volume is None else f"<dd>{money(volume)}</dd>"
     fills_cell = unread if fills is None else f"<dd>{fills}</dd>"
+    # Blank, never an estimate or "not read", so a missing length is not confused with a value.
+    duration_cell = f"<dd>{html.escape(duration)}</dd>" if duration else "<dd></dd>"
     return (
         '<dl class="trade-nums">'
         f"<div><dt>P&amp;L</dt>{pnl_cell}</div>"
         f"<div><dt>Volume</dt>{volume_cell}</div>"
-        f"<div><dt>Fills</dt>{fills_cell}</div></dl>"
+        f"<div><dt>Fills</dt>{fills_cell}</div>"
+        f"<div><dt>Duration</dt>{duration_cell}</div></dl>"
     )
 
 
@@ -1273,9 +1292,9 @@ def run_cell(value: str | None, tone: str = "") -> str:
     return f'<td class="{tone}">{value}</td>' if tone else f"<td>{value}</td>"
 
 
-def previous_runs(runs: list[dict]) -> str:
-    """Older reviewed runs, newest first, in a disclosure that opens without scripts.
-    Nothing shows when the card has no older run."""
+def all_runs(runs: list[dict]) -> str:
+    """Every finished run for the card, newest first, including the run on the strip.
+    Opens without scripts. Hidden only when the card has no summary files."""
     if not runs:
         return ""
     rows = []
@@ -1285,17 +1304,24 @@ def previous_runs(runs: list[dict]) -> str:
         result = html.escape(run["result"]) if run.get("result") else f"result {NOT_READ}"
         pnl = run.get("pnl")
         tone = "" if pnl is None else "pos" if pnl > 0 else "neg" if pnl < 0 else ""
+        duration = run.get("duration")
+        duration_cell = f"<td>{html.escape(duration)}</td>" if duration else "<td></td>"
+        # Duration also sits under the run label so a narrow card still shows it when the
+        # Duration column is folded away under 520px.
+        dur_note = f" &middot; {html.escape(duration)}" if duration else ""
         rows.append(
-            f'<tr><th scope="row">Run {run["run"]}<small>{date} &middot; {result}</small></th>'
+            f'<tr><th scope="row">Run {run["run"]}<small>{date} &middot; {result}{dur_note}</small></th>'
             + run_cell(None if pnl is None else money(pnl, signed=True), tone)
             + run_cell(None if run.get("volume") is None else money(run["volume"]))
             + run_cell(None if run.get("fills") is None else str(run["fills"]))
+            + duration_cell
             + "</tr>"
         )
     return (
-        '<details class="prev-runs"><summary>Previous Runs</summary>'
+        '<details class="all-runs"><summary>All Runs</summary>'
         '<table><thead><tr><th scope="col">Run</th><th scope="col">P&amp;L</th>'
-        '<th scope="col">Vol</th><th scope="col">Fills</th></tr></thead>'
+        '<th scope="col">Vol</th><th scope="col">Fills</th>'
+        '<th scope="col">Duration</th></tr></thead>'
         f'<tbody>{"".join(rows)}</tbody></table></details>'
     )
 
@@ -1328,9 +1354,9 @@ def trading_strip(trading: dict | None) -> str:
             note += " &middot; Newer fills could not be read right now"
         return (
             opening
-            + trade_tiles(trading.get("pnl"), trading.get("volume"), trading.get("fills"))
+            + trade_tiles(trading.get("pnl"), trading.get("volume"), trading.get("fills"), trading.get("duration"))
             + f'<p class="trade-asof">{note}</p>'
-            + previous_runs(trading.get("previous") or [])
+            + all_runs(trading.get("previous") or [])
             + "</section>"
         )
     if state not in {"ok", "live"}:
@@ -1338,7 +1364,8 @@ def trading_strip(trading: dict | None) -> str:
             opening
             + '<dl class="trade-nums"><div><dt>P&amp;L</dt><dd class="none">&mdash;</dd></div>'
             '<div><dt>Volume</dt><dd class="none">&mdash;</dd></div>'
-            '<div><dt>Fills</dt><dd class="none">0</dd></div></dl>'
+            '<div><dt>Fills</dt><dd class="none">0</dd></div>'
+            '<div><dt>Duration</dt><dd></dd></div></dl>'
             f'<p class="trade-asof">No fills recorded since this strategy started{excluded_note}</p>'
             "</section>"
         )
@@ -1347,9 +1374,9 @@ def trading_strip(trading: dict | None) -> str:
     as_of += f" &middot; {QUOTE_NOTE}"
     return (
         opening
-        + trade_tiles(trading["pnl"], trading["volume"], trading["fills"])
+        + trade_tiles(trading["pnl"], trading["volume"], trading["fills"], trading.get("duration"))
         + f'<p class="trade-asof">{as_of}{excluded_note}</p>'
-        + previous_runs(trading.get("previous") or [])
+        + all_runs(trading.get("previous") or [])
         + "</section>"
     )
 
@@ -1680,10 +1707,11 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .track[data-at="3"]::after { width: 66.8%; }
 .track[data-at="0"]::before { height: 0; background: none; border-top: 2px dashed var(--line); }
 .track[data-at="0"] li::before { border-style: dashed; }
-.trade-nums { display: grid; grid-template-columns: 1.25fr 1fr .7fr; gap: 8px; margin: 0; }
-.trade-nums div { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 7px 9px 8px; }
-.trade-nums dt { font: 600 10.5px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
-.trade-nums dd { margin: 3px 0 0; font: 600 19px/1.15 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); white-space: nowrap; }
+.trade-nums { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; margin: 0; }
+.trade-nums div { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 6px 6px 7px; min-width: 0; }
+.trade-nums dt { font: 600 10px/1.2 system-ui, sans-serif; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trade-nums dd { margin: 3px 0 0; font: 600 15px/1.2 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trade-nums div:last-child dd { font-size: 13.5px; line-height: 1.25; min-height: 1.25em; }
 .trade-nums dd.pos { color: var(--ok); }
 .trade-nums dd.neg { color: var(--bad); }
 .trade-nums dd.none { color: var(--muted); }
@@ -1694,20 +1722,20 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .run-label b { color: var(--ink); font-weight: 650; }
 .run-label.run-live b { color: var(--wait); }
 .run-label.run-unset { color: var(--muted); font-style: italic; }
-.prev-runs { margin-top: 8px; }
-.prev-runs summary {
+.all-runs { margin-top: 8px; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.all-runs summary {
   cursor: pointer; width: max-content; font-size: 12.5px; font-weight: 600; color: var(--acc);
   text-decoration: underline; text-underline-offset: 3px;
 }
-.prev-runs table { width: 100%; margin-top: 6px; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
-.prev-runs th, .prev-runs td { padding: 5px 0 5px 8px; text-align: right; border-top: 1px solid var(--line); white-space: nowrap; color: var(--ink); }
-.prev-runs th:first-child { padding-left: 0; text-align: left; }
-.prev-runs thead th { border-top: none; font: 600 10.5px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
-.prev-runs tbody th { font-weight: 650; }
-.prev-runs small { display: block; font-size: 11px; font-weight: 500; color: var(--muted); }
-.prev-runs td.pos { color: var(--ok); }
-.prev-runs td.neg { color: var(--bad); }
-.prev-runs td.unread { color: var(--muted); }
+.all-runs table { width: 100%; min-width: 300px; margin-top: 6px; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.all-runs th, .all-runs td { padding: 5px 0 5px 6px; text-align: right; border-top: 1px solid var(--line); white-space: nowrap; color: var(--ink); }
+.all-runs th:first-child { padding-left: 0; text-align: left; }
+.all-runs thead th { border-top: none; font: 600 10.5px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.all-runs tbody th { font-weight: 650; }
+.all-runs small { display: block; font-size: 11px; font-weight: 500; color: var(--muted); }
+.all-runs td.pos { color: var(--ok); }
+.all-runs td.neg { color: var(--bad); }
+.all-runs td.unread { color: var(--muted); }
 .bal-nums { display: grid; gap: 8px; margin: 0; }
 .bal-row { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 7px 9px 8px; }
 .bal-row dt { font: 600 10.5px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
@@ -1755,6 +1783,17 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
   .acct-total { font-size: 24px; }
   .card, .acct-card { min-height: 0; }
   .standby { padding: 16px; }
+  /* Four tiles stay readable on a single-column card; Duration is not clipped. */
+  .trade-nums { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .trade-nums div { padding: 7px 9px 8px; }
+  .trade-nums dt { font-size: 10.5px; }
+  .trade-nums dd { font-size: 17px; }
+  .trade-nums div:last-child dd { font-size: 15px; }
+  .all-runs table { min-width: 0; width: 100%; font-size: 11.5px; }
+  .all-runs th, .all-runs td { padding: 5px 0 5px 6px; }
+  .all-runs small { font-size: 10.5px; }
+  /* Duration stays under the run label; the fifth column needs more width than a phone card. */
+  .all-runs th:nth-child(5), .all-runs td:nth-child(5) { display: none; }
 }
 """
 
