@@ -1,8 +1,13 @@
 # Hummingbot dashboard
 
-A private page that lists running Hummingbot bots. It is read only. It cannot place, cancel, start, or stop a trade.
+A private page that lists running Hummingbot bots and connected venue accounts. It is read only. It cannot place, cancel, start, or stop a trade.
 
-The page shows:
+A left rail (a top bar on a phone) switches between two pages:
+
+- **Dashboard** (the default at `/`): today's bot cards
+- **Accounts** at `/accounts`: every connector Hummingbot has keys for, such as Binance, Hyperliquid, Evedex, GRVT, Lighter, dYdX and Derive, with the balances each exchange reports
+
+The Dashboard page shows:
 
 - whether the container is running, and Bot has stopped when the bot program inside it is not running
 - phase: Initial Connector Test, Live Run Test, Production Run, or Unlabeled
@@ -34,9 +39,11 @@ The page opens each file read-only, runs only reads, and closes it straight away
 
 ## Account balances
 
-Each card with a strategy shows its Balances under Venues: one row per venue in the strategy, listing only the non-zero balances for assets named by the strategy pairs (each pair's base and quote). Amounts are trimmed to two decimal places. Other coins the account holds, and zero balances, are left out. A venue whose exchange refused the request, such as a failed login or a rate limit, says Unavailable instead of showing an empty wallet, and a card with a script but no venue account says there is no strategy venue to ask.
+Each Dashboard card with a strategy shows its Balances under Venues: one row per venue in the strategy, listing only the non-zero balances for assets named by the strategy pairs (each pair's base and quote). Amounts are trimmed to two decimal places. Other coins the account holds, and zero balances, are left out. A venue whose exchange refused the request, such as a failed login or a rate limit, says Unavailable instead of showing an empty wallet, and a card with a script but no venue account says there is no strategy venue to ask.
 
-They come from the host bridge mounted inside each bot's container, `hb_bridge.py balances`, which is the same code path as the Hummingbot client's `balance` command. The bridge decrypts every connector that has keys and asks each exchange, and the card then keeps only the strategy's venues. The page makes one bridge call per bot, whether or not the bot program is running, since the bridge needs the client password rather than a live strategy. Asking the bridge for just the strategy venues would take an edit to `hb_bridge.py` on the host, which this change does not make.
+The Accounts page lists every connector the bridge decrypted across the running bot containers. Each card is titled by the venue name, shows the connector id, and lists every non-zero balance that exchange reported (not only pair assets). The same ten-minute cache and bridge call serve both pages, so opening Accounts after Dashboard does not multiply exchange requests for a container that was already fetched.
+
+They come from the host bridge mounted inside each bot's container, `hb_bridge.py balances`, which is the same code path as the Hummingbot client's `balance` command. The bridge decrypts every connector that has keys and asks each exchange, and the Dashboard card then keeps only the strategy's venues. The page makes one bridge call per bot, whether or not the bot program is running, since the bridge needs the client password rather than a live strategy. Asking the bridge for just the strategy venues would take an edit to `hb_bridge.py` on the host, which this change does not make.
 
 The page service runs as root and reads the bridge's password file on the host for each fetch. The password is passed to the bridge on its standard input. It never appears on the page, in a query string, in a file, or in a log line. A result is reused for up to ten minutes for the same container, so opening the page again does not multiply the exchange calls. The amounts are as the exchanges report them, trimmed to two decimal places, with no conversion between assets.
 

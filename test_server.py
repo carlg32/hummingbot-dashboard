@@ -20,6 +20,10 @@ Intents:
 - HUD-22: Phase sits above Trading, Balances sits below Venues, amounts show two
   decimals, and only pair base/quote assets are listed (Spot XEMM: USOL, USDC, USDT,
   SOL — not USD1 or WLFI).
+- HUD-24: a left rail labels Dashboard and Accounts; `/` opens Dashboard with today's
+  bot cards unchanged; Accounts lists every connector the bridge decrypted (Binance,
+  Hyperliquid, GRVT, Lighter, and the rest) with all non-zero balances, not only pair
+  assets; on a narrow viewport the rail is a top bar.
 """
 
 import json
@@ -1015,6 +1019,238 @@ class BalancesTest(unittest.TestCase):
             self.assertNotIn(secret, " ".join(call["argv"]))
         for text in (unavailable_page, live_page, "\n".join(captured.output)):
             self.assertNotIn(secret, text)
+
+
+class ShellParser(HTMLParser):
+    """Reads the left rail links and account cards on the shared shell."""
+
+    def __init__(self):
+        super().__init__()
+        self.nav = []
+        self.accounts = []
+        self.title = ""
+        self.stack = []
+        self.text_target = None
+        self.in_title = False
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        classes = (attributes.get("class") or "").split()
+        self.stack.append((tag, classes, attributes))
+        if tag == "title":
+            self.in_title = True
+        if tag == "a" and self.inside_rail():
+            self.nav.append(
+                {
+                    "href": attributes.get("href") or "",
+                    "label": "",
+                    "current": attributes.get("aria-current") == "page",
+                }
+            )
+            self.text_target = ("nav",)
+        if tag == "article" and "acct-card" in classes:
+            self.accounts.append(
+                {
+                    "title": "",
+                    "account": attributes.get("data-account") or "",
+                    "balances": "",
+                    "from": [],
+                    "note": "",
+                }
+            )
+        card = self.accounts[-1] if self.accounts and self.inside_class("article", "acct-card") else None
+        if card is not None and tag == "h2":
+            self.text_target = ("account-title",)
+        elif card is not None and tag == "dd":
+            self.text_target = ("account-balances",)
+        elif card is not None and tag == "code" and self.inside_class("section", "ctr"):
+            card["from"].append("")
+            self.text_target = ("account-from",)
+        elif card is not None and tag == "p" and (
+            "bal-asof" in classes or "bal-unavailable" in classes
+        ):
+            self.text_target = ("account-note",)
+
+    def handle_endtag(self, tag):
+        while self.stack:
+            open_tag = self.stack.pop()[0]
+            if open_tag == tag:
+                break
+        if tag in {"a", "h2", "dd", "code", "p", "title"}:
+            self.text_target = None
+            self.in_title = False
+
+    def handle_data(self, data):
+        text = data.strip()
+        if self.in_title:
+            self.title += data
+        if not self.text_target or not text:
+            return
+        kind = self.text_target[0]
+        if kind == "nav":
+            self.nav[-1]["label"] += text
+        elif kind == "account-title":
+            self.accounts[-1]["title"] += text
+        elif kind == "account-balances":
+            self.accounts[-1]["balances"] += text
+        elif kind == "account-from":
+            self.accounts[-1]["from"][-1] += text
+        elif kind == "account-note":
+            self.accounts[-1]["note"] += text
+
+    def inside_rail(self):
+        return any(item[0] == "nav" and "rail" in item[1] for item in self.stack)
+
+    def inside_class(self, tag, name):
+        return any(item[0] == tag and name in item[1] for item in self.stack)
+
+
+def parse_shell(html_bytes):
+    parser = ShellParser()
+    parser.feed(html_bytes.decode() if isinstance(html_bytes, bytes) else html_bytes)
+    return parser
+
+
+class RailAndAccountsTest(unittest.TestCase):
+    """HUD-24: left rail with Dashboard and Accounts; Accounts lists connected venues."""
+
+    def setUp(self):
+        server.BALANCE_CACHE.clear()
+        server.BALANCE_LOCKS.clear()
+        self.addCleanup(server.BALANCE_CACHE.clear)
+        self.addCleanup(server.BALANCE_LOCKS.clear)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.password = self.folder / "password"
+        self.password.write_text("hunter2\n", encoding="utf-8")
+
+    def test_dashboard_default_keeps_bot_cards_and_marks_dashboard_current(self):
+        # HUD-24: `/` opens Dashboard; rail labels Dashboard and Accounts; bot cards stay.
+        html = server.page(LIVE_ROWS, "").decode()
+        shell = parse_shell(html)
+        cards = parse(LIVE_ROWS)
+
+        self.assertEqual(
+            [(item["href"], item["label"], item["current"]) for item in shell.nav],
+            [("/", "Dashboard", True), ("/accounts", "Accounts", False)],
+        )
+        self.assertIn('class="shell"', html)
+        self.assertIn("@media (max-width: 720px)", html)
+        self.assertEqual([card["container"] for card in cards.cards], ["hb1", "hummingbot"])
+        self.assertEqual(cards.standby_names, ["hb2", "hb3", "hb4"])
+
+    def test_accounts_page_marks_accounts_current(self):
+        shell = parse_shell(server.accounts_page([], ""))
+
+        self.assertEqual(
+            [(item["href"], item["label"], item["current"]) for item in shell.nav],
+            [("/", "Dashboard", False), ("/accounts", "Accounts", True)],
+        )
+        self.assertIn("Accounts", shell.title)
+
+    def test_accounts_lists_every_connected_venue_with_all_non_zero_balances(self):
+        # HUD-24: Accounts keeps dust the Dashboard card filters out, and names each venue.
+        bridge = FakeBridge()
+
+        def fake_api(path):
+            return {
+                "/docker/active-containers": (
+                    200,
+                    [{"name": "hb1", "status": "running"}, {"name": "hummingbot", "status": "running"}],
+                ),
+            }.get(path, (404, None))
+
+        with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server, "api_get", fake_api
+        ), mock.patch.object(server.subprocess, "run", bridge):
+            accounts, _note = server.build_accounts()
+        shell = parse_shell(server.accounts_page(accounts, ""))
+
+        self.assertEqual(
+            [(row["venue"], row["account"]) for row in accounts],
+            [
+                ("Binance", "binance"),
+                ("Binance", "binance_perpetual"),
+                ("GRVT", "grvt_perpetual"),
+                ("Hyperliquid", "hyperliquid"),
+                ("Lighter", "lighter_perpetual"),
+            ],
+        )
+        by_account = {row["account"]: row for row in accounts}
+        self.assertEqual(
+            by_account["binance"]["assets"],
+            [("BNB", "1.23"), ("SOL", "12.50"), ("USDT", "350.00")],
+        )
+        # Dust filtered on Dashboard bot cards still appears on Accounts.
+        self.assertIn(("USD1", "9.99"), by_account["hyperliquid"]["assets"])
+        self.assertIn(("WLFI", "100.00"), by_account["lighter_perpetual"]["assets"])
+        self.assertEqual(
+            [card["title"] for card in shell.accounts],
+            ["Binance", "Binance", "GRVT", "Hyperliquid", "Lighter"],
+        )
+        self.assertEqual(len(bridge.calls), 2)
+
+    def test_accounts_reuses_the_dashboard_bridge_cache(self):
+        bridge = FakeBridge()
+
+        def fake_api(path):
+            return {
+                "/docker/active-containers": (200, [{"name": "hb1", "status": "running"}]),
+                "/accounts/": (200, []),
+                "/accounts/gateway/wallets": (503, None),
+                "/bot-orchestration/bot-runs": (200, {}),
+            }.get(path, (404, None))
+
+        root = self.folder / "hb1"
+        write_instance(
+            root,
+            {"conf_perp_xemm_bnb_grvt_lighter.yml": HB1_PERP_XEMM},
+            {},
+            [("logs_conf_perp_xemm_bnb_grvt_lighter.log", 0)],
+        )
+        with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server, "api_get", fake_api
+        ), mock.patch.object(server, "instance_root", lambda name: root if name == "hb1" else None), mock.patch.object(
+            server, "strategy_note", lambda name: "bot program not started"
+        ), mock.patch.object(server.subprocess, "run", bridge):
+            server.build_rows()
+            server.build_accounts()
+
+        self.assertEqual(len(bridge.calls), 1)
+
+    def test_handler_serves_dashboard_by_default_and_accounts_at_its_path(self):
+        handler = server.Handler.__new__(server.Handler)
+        seen = []
+
+        def fake_send(payload):
+            seen.append(payload.decode())
+
+        handler.path = "/"
+        handler._send_html = fake_send
+        handler.log_error = lambda *args: None
+        with mock.patch.object(server, "build_rows", return_value=(LIVE_ROWS, "")):
+            handler.do_GET()
+        dash = parse_shell(seen[-1])
+        self.assertTrue(dash.nav[0]["current"])
+        self.assertFalse(dash.nav[1]["current"])
+
+        handler.path = "/accounts"
+        accounts = [
+            {
+                "venue": "Binance",
+                "account": "binance",
+                "assets": [("USDT", "10.00")],
+                "unavailable": False,
+                "bots": ["hummingbot"],
+            }
+        ]
+        with mock.patch.object(server, "build_accounts", return_value=(accounts, "")):
+            handler.do_GET()
+        shell = parse_shell(seen[-1])
+        self.assertFalse(shell.nav[0]["current"])
+        self.assertTrue(shell.nav[1]["current"])
+        self.assertEqual(shell.accounts[0]["title"], "Binance")
 
 
 if __name__ == "__main__":
