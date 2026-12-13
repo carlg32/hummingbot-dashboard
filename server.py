@@ -565,6 +565,20 @@ def bridge_balances(container: str) -> dict:
     return body["balances"]
 
 
+def connector_assets(assets: object) -> tuple[list[tuple[str, str]], bool]:
+    """Non-zero asset totals from one bridge connector map, or unavailable when missing."""
+    if not isinstance(assets, dict):
+        return [], True
+    clean = []
+    for symbol, value in assets.items():
+        amount = balance_amount(value)
+        if not amount or not isinstance(symbol, str) or not symbol.strip():
+            continue
+        clean.append((symbol.strip(), amount))
+    clean.sort(key=lambda item: item[0].upper())
+    return clean, False
+
+
 def fetch_balances(
     container: str, connectors: tuple[str, ...], pairs: tuple[str, ...] = ()
 ) -> dict:
@@ -579,24 +593,65 @@ def fetch_balances(
     traded = pair_assets(pairs)
     venues = []
     for connector in connectors:
-        assets = reported.get(connector)
-        if not isinstance(assets, dict):
+        clean, unavailable = connector_assets(reported.get(connector))
+        if unavailable:
             venues.append(
                 {"venue": venue_name(connector), "account": connector, "assets": [], "unavailable": True}
             )
             continue
-        clean = []
-        for symbol, value in assets.items():
-            amount = balance_amount(value)
-            if not amount or not isinstance(symbol, str) or not symbol.strip():
-                continue
-            name = symbol.strip()
-            if name.upper() not in traded:
-                continue
-            clean.append((name, amount))
-        clean.sort(key=lambda item: item[0].upper())
+        if traded:
+            clean = [(symbol, amount) for symbol, amount in clean if symbol.upper() in traded]
         venues.append({"venue": venue_name(connector), "account": connector, "assets": clean})
     return {"state": "ok", "venues": venues}
+
+
+def accounts_from_reported(reported: dict, bot: str) -> list[dict]:
+    """Every connector the bridge decrypted for one container, with all non-zero assets.
+
+    The Accounts page lists connected Hummingbot venue accounts, so dust is kept and the
+    pair filter used on bot cards is not applied here.
+    """
+    rows = []
+    for connector, assets in reported.items():
+        if not isinstance(connector, str) or not CONNECTOR_RE.fullmatch(connector):
+            continue
+        clean, unavailable = connector_assets(assets)
+        rows.append(
+            {
+                "venue": venue_name(connector),
+                "account": connector,
+                "assets": clean,
+                "unavailable": unavailable,
+                "bots": [bot],
+            }
+        )
+    return rows
+
+
+def merge_account_rows(rows: list[dict]) -> list[dict]:
+    """One row per connector name across containers, keeping a usable balance when any bot has it."""
+    by_key: dict[str, dict] = {}
+    for row in rows:
+        key = row["account"]
+        existing = by_key.get(key)
+        if existing is None:
+            by_key[key] = {
+                "venue": row["venue"],
+                "account": row["account"],
+                "assets": list(row["assets"]),
+                "unavailable": bool(row.get("unavailable")),
+                "bots": list(row.get("bots") or []),
+            }
+            continue
+        for bot in row.get("bots") or []:
+            if bot not in existing["bots"]:
+                existing["bots"].append(bot)
+        if existing.get("unavailable") and not row.get("unavailable"):
+            existing["assets"] = list(row["assets"])
+            existing["unavailable"] = False
+        elif not existing.get("unavailable") and not row.get("unavailable") and not existing["assets"] and row["assets"]:
+            existing["assets"] = list(row["assets"])
+    return sorted(by_key.values(), key=lambda item: (item["venue"].lower(), item["account"]))
 
 
 def cached_bridge_balances(container: str) -> dict:
@@ -855,6 +910,30 @@ def build_rows() -> tuple[list[dict], str]:
     return rows, ""
 
 
+def build_accounts() -> tuple[list[dict], str]:
+    """Connected venue accounts from every bot container's bridge answer.
+
+    The bridge decrypts each connector that has keys, so the Accounts page lists those
+    venues (Binance, Hyperliquid, GRVT, and the rest) rather than only strategy legs.
+    """
+    status, containers = api_get("/docker/active-containers")
+    if status != 200 or not isinstance(containers, list):
+        raise RuntimeError("The bot list is not available from the API.")
+    collected: list[dict] = []
+    for item in containers:
+        if not isinstance(item, dict):
+            continue
+        name = short(item.get("name"))
+        if not name or name in HIDE:
+            continue
+        try:
+            reported = cached_bridge_balances(name)
+            collected.extend(accounts_from_reported(reported, name))
+        except Exception as exc:  # one container's bridge failure never blanks the whole page
+            logger.warning("accounts balances unavailable for %s: %s", name, type(exc).__name__)
+    return merge_account_rows(collected), ""
+
+
 STYLE_CLASS = {
     "XEMM": "xemm", "Spot XEMM": "xemm", "Perps XEMM": "xemm",
     "Market making": "mm", "Arbitrage": "arb", "Directional": "dir",
@@ -871,14 +950,38 @@ PAGE_STYLE = """
 * { box-sizing: border-box; }
 html { background: var(--bg); }
 body {
-  margin: 0 auto; padding: 32px 28px 44px; max-width: 1180px;
-  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   color: var(--ink); background: var(--bg);
 }
+body.shell { display: flex; min-height: 100vh; align-items: stretch; }
+.rail {
+  flex: 0 0 200px; display: flex; flex-direction: column; gap: 6px;
+  padding: 28px 14px; border-right: 1px solid var(--line);
+  background: color-mix(in srgb, var(--card) 82%, var(--bg));
+  position: sticky; top: 0; align-self: flex-start; min-height: 100vh;
+}
+.rail a {
+  display: block; padding: 10px 14px; border-radius: 10px; color: var(--soft);
+  text-decoration: none; font-weight: 600; font-size: 14px; border: 1px solid transparent;
+}
+.rail a:hover { color: var(--ink); background: color-mix(in srgb, var(--card) 70%, transparent); }
+.rail a[aria-current="page"] {
+  color: var(--ink); background: var(--card); border-color: var(--line); box-shadow: var(--shadow);
+}
+.main { flex: 1; min-width: 0; width: 100%; margin: 0 auto; padding: 32px 28px 44px; max-width: 1180px; }
 h1 { font: 30px/1.1 Georgia, "Times New Roman", serif; margin: 0 0 8px; }
 p { margin: 0; color: var(--soft); font-size: 14px; }
 .problem { color: #ec7a90; margin-bottom: 18px; }
 .head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 18px; margin-bottom: 24px; }
+.acct-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); gap: 16px; align-items: stretch; }
+.acct-card {
+  display: flex; flex-direction: column; gap: 12px; min-height: 180px;
+  padding: 16px 16px 14px; background: var(--card); border: 1px solid var(--line);
+  border-radius: 14px; box-shadow: var(--shadow);
+}
+.acct-card h2 { margin: 0; font: 24px/1.1 Georgia, serif; overflow-wrap: anywhere; }
+.acct-id { margin-top: 6px; }
+.acct-id code { font: 12px/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--muted); }
 .acct { margin-top: 7px; color: var(--muted); font-size: 13px; }
 .stats { display: flex; flex-wrap: wrap; gap: 10px; margin: 0; }
 .stats div { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 9px 16px 10px; min-width: 96px; box-shadow: var(--shadow); }
@@ -954,13 +1057,23 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .standby p { margin-bottom: 14px; }
 .standby ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px 18px; margin: 0; padding: 0; list-style: none; }
 .standby li { padding: 6px 0; border-bottom: 1px dashed var(--line); color: var(--ink); font-size: 14px; overflow-wrap: anywhere; }
+@media (max-width: 720px) {
+  body.shell { flex-direction: column; }
+  .rail {
+    flex: none; flex-direction: row; flex-wrap: nowrap; gap: 8px;
+    width: 100%; min-height: 0; position: sticky; top: 0; z-index: 2;
+    padding: 12px; border-right: none; border-bottom: 1px solid var(--line);
+    overflow-x: auto; -webkit-overflow-scrolling: touch;
+  }
+  .rail a { white-space: nowrap; flex: 0 0 auto; }
+  .main { padding: 20px 16px 32px; max-width: none; }
+}
 @media (max-width: 520px) {
-  body { padding: 20px 16px 32px; }
   h1 { font-size: 25px; }
   .head { margin-bottom: 18px; }
   .stats div { min-width: 84px; padding: 8px 12px 9px; }
   .stats dd { font-size: 25px; }
-  .card { min-height: 0; }
+  .card, .acct-card { min-height: 0; }
   .standby { padding: 16px; }
 }
 """
@@ -1065,7 +1178,38 @@ def standby_card(rows: list[dict]) -> str:
     )
 
 
-def page(rows: list[dict], problem: str) -> bytes:
+def rail_nav(current: str) -> str:
+    """Left rail (top bar on a phone) with Dashboard and Accounts."""
+    items = (("dashboard", "/", "Dashboard"), ("accounts", "/accounts", "Accounts"))
+    links = []
+    for key, href, label in items:
+        current_attr = ' aria-current="page"' if key == current else ""
+        links.append(f'<a href="{href}"{current_attr}>{label}</a>')
+    return f'<nav class="rail" aria-label="Main">{"".join(links)}</nav>'
+
+
+def document(title: str, current: str, main: str) -> bytes:
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="refresh" content="600">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(title)}</title>
+<style>{PAGE_STYLE}</style>
+</head>
+<body class="shell">
+{rail_nav(current)}
+<main class="main">
+{main}
+</main>
+</body>
+</html>
+"""
+    return page.encode()
+
+
+def dashboard_body(rows: list[dict], problem: str) -> str:
     cards = [row for row in rows if not on_standby(row)]
     standby = [row for row in rows if on_standby(row)]
     wallet = next((row.get("wallet") or "" for row in rows if row.get("wallet")), "")
@@ -1092,37 +1236,100 @@ def page(rows: list[dict], problem: str) -> bytes:
             body.append('<div class="grid">' + "".join(bot_card(row) for row in cards) + "</div>")
         if standby:
             body.append(standby_card(standby))
-    document = f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta http-equiv="refresh" content="600">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hummingbot bots</title>
-<style>{PAGE_STYLE}</style>
-</head>
-<body>
-{''.join(body)}
-</body>
-</html>
-"""
-    return document.encode()
+    return "".join(body)
+
+
+def page(rows: list[dict], problem: str) -> bytes:
+    """Dashboard (default): today's bot cards inside the shared shell and left rail."""
+    return document("Hummingbot bots", "dashboard", dashboard_body(rows, problem))
+
+
+def account_card(row: dict) -> str:
+    venue = html.escape(row.get("venue") or "Venue")
+    account = html.escape(row.get("account") or "")
+    bots = "".join(f"<code>{html.escape(name)}</code>" for name in (row.get("bots") or []))
+    parts = [
+        f'<article class="acct-card" data-account="{account}">',
+        f'<div class="top"><h2>{venue}</h2>',
+    ]
+    if account:
+        parts.append(f'<p class="acct-id"><code>{account}</code></p>')
+    parts.append("</div>")
+    if row.get("unavailable"):
+        parts.append('<p class="bal-unavailable">Balances unavailable right now</p>')
+    elif not row.get("assets"):
+        parts.append('<p class="bal-asof">No non-zero balances reported</p>')
+    else:
+        assets = " &middot; ".join(
+            f"{html.escape(amount)} {html.escape(symbol)}" for symbol, amount in row["assets"]
+        )
+        parts.append(
+            '<section class="balances" aria-label="Account balances">'
+            f'<h3>Balances</h3><dl class="bal-nums"><div class="bal-row"><dt>Totals</dt>'
+            f"<dd>{assets}</dd></div></dl>"
+            f'<p class="bal-asof">Reported by the exchanges &middot; {cache_caption()}</p></section>'
+        )
+    if bots:
+        parts.append(
+            f'<footer class="foot"><section class="ctr"><h3>From</h3>{bots}</section></footer>'
+        )
+    parts.append("</article>")
+    return "".join(parts)
+
+
+def accounts_body(accounts: list[dict], problem: str) -> str:
+    body = [
+        '<header class="head"><div><h1>Accounts</h1>',
+        "<p>Read only. Connected Hummingbot venue accounts and the balances each exchange reports.</p>",
+        "</div>",
+    ]
+    if accounts:
+        body.append(
+            f'<dl class="stats"><div class="s-ok"><dt>Connected</dt><dd>{len(accounts)}</dd></div></dl>'
+        )
+    body.append("</header>")
+    if problem:
+        body.append(f"<p class='problem'>{html.escape(problem)}</p>")
+    if not accounts and not problem:
+        body.append("<p>No connected accounts were reported right now.</p>")
+    if accounts:
+        body.append(
+            '<div class="acct-grid">'
+            + "".join(account_card(row) for row in accounts)
+            + "</div>"
+        )
+    return "".join(body)
+
+
+def accounts_page(accounts: list[dict], problem: str) -> bytes:
+    return document("Accounts · Hummingbot", "accounts", accounts_body(accounts, problem))
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path.split("?", 1)[0] not in {"/", "/index.html"}:
-            self.send_error(404)
+        path = self.path.split("?", 1)[0]
+        if path in {"/", "/index.html", "/dashboard"}:
+            try:
+                rows, _note = build_rows()
+                payload = page(rows, "")
+            except Exception as exc:
+                payload = page([], "The list could not be loaded.")
+                self.log_error("list failed: %s", type(exc).__name__)
+            self._send_html(payload)
             return
-        try:
-            rows, _note = build_rows()
-            payload = page(rows, "")
-            status = 200
-        except Exception as exc:
-            payload = page([], "The list could not be loaded.")
-            status = 200
-            self.log_error("list failed: %s", type(exc).__name__)
-        self.send_response(status)
+        if path == "/accounts":
+            try:
+                accounts, _note = build_accounts()
+                payload = accounts_page(accounts, "")
+            except Exception as exc:
+                payload = accounts_page([], "The accounts list could not be loaded.")
+                self.log_error("accounts failed: %s", type(exc).__name__)
+            self._send_html(payload)
+            return
+        self.send_error(404)
+
+    def _send_html(self, payload: bytes) -> None:
+        self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
