@@ -824,8 +824,8 @@ HB1_RUN2_ORDERS = [
          1797168895000, 1797168907000, 1797168911000, 1797168911000)
     )
 ]
-RUN2_ROW = {"run": "Run 2", "meta": "Dec 13 \u00b7 Fail", "cells": ["\u2212$0.0313", "$72.11", "4", "13 min"]}
-RUN1_ROW = {"run": "Run 1", "meta": "Dec 13 \u00b7 Fail", "cells": ["\u2212$0.0293", "$72.83", "4", "3 h 43 min"]}
+RUN2_ROW = {"run": "Run 2", "meta": "Dec 13 · Fail · 13 min", "cells": ["−$0.0313", "$72.11", "4", "13 min"]}
+RUN1_ROW = {"run": "Run 1", "meta": "Dec 13 · Fail · 3 h 43 min", "cells": ["−$0.0293", "$72.83", "4", "3 h 43 min"]}
 
 
 class RunSummaryTest(unittest.TestCase):

@@ -1306,8 +1306,11 @@ def all_runs(runs: list[dict]) -> str:
         tone = "" if pnl is None else "pos" if pnl > 0 else "neg" if pnl < 0 else ""
         duration = run.get("duration")
         duration_cell = f"<td>{html.escape(duration)}</td>" if duration else "<td></td>"
+        # Duration also sits under the run label so a narrow card still shows it when the
+        # Duration column is folded away under 520px.
+        dur_note = f" &middot; {html.escape(duration)}" if duration else ""
         rows.append(
-            f'<tr><th scope="row">Run {run["run"]}<small>{date} &middot; {result}</small></th>'
+            f'<tr><th scope="row">Run {run["run"]}<small>{date} &middot; {result}{dur_note}</small></th>'
             + run_cell(None if pnl is None else money(pnl, signed=True), tone)
             + run_cell(None if run.get("volume") is None else money(run["volume"]))
             + run_cell(None if run.get("fills") is None else str(run["fills"]))
@@ -1786,10 +1789,11 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
   .trade-nums dt { font-size: 10.5px; }
   .trade-nums dd { font-size: 17px; }
   .trade-nums div:last-child dd { font-size: 15px; }
-  .all-runs table { min-width: 0; width: 100%; table-layout: fixed; font-size: 11px; }
-  .all-runs th, .all-runs td { padding: 4px 2px; overflow: hidden; text-overflow: ellipsis; }
-  .all-runs th:first-child, .all-runs td:first-child { width: 28%; }
-  .all-runs small { font-size: 10px; }
+  .all-runs table { min-width: 0; width: 100%; font-size: 11.5px; }
+  .all-runs th, .all-runs td { padding: 5px 0 5px 6px; }
+  .all-runs small { font-size: 10.5px; }
+  /* Duration stays under the run label; the fifth column needs more width than a phone card. */
+  .all-runs th:nth-child(5), .all-runs td:nth-child(5) { display: none; }
 }
 """
 
