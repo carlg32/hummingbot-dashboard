@@ -10,6 +10,8 @@ The page shows:
 - venues, market pairs, and venue account names
 - the account name, and the wallet only when the wallet service is connected
 
+Each bot with data gets its own vertical card. Bots on Standby lists, by name only, the running bots whose script, venues, pairs, and venue accounts are all blank.
+
 It listens on 127.0.0.1 port 8091. It is not meant to be opened on the public internet.
 
 ## How it gets the data
