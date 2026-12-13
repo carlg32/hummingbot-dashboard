@@ -1,6 +1,6 @@
 ﻿# Copy to /var/lib/openbot/bot-labels.yml and edit the names.
 # phase: Initial Connector Test | Live Run Test | Production Run | Unlabeled
-# style: Market making | XEMM | Arbitrage | Directional | Unlabeled
+# style: Market making | XEMM | Spot XEMM | Perps XEMM | Arbitrage | Directional | Unlabeled
 
 hb1:
   phase: Live Run Test

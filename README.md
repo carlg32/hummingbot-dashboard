@@ -4,10 +4,10 @@ A private page that lists running Hummingbot bots. It is read only. It cannot pl
 
 The page shows:
 
-- whether the container is running, and whether the bot program inside it has started
+- whether the container is running, and Bot has stopped when the bot program inside it is not running
 - phase: Initial Connector Test, Live Run Test, Production Run, or Unlabeled
-- trading style: Market making, XEMM, Arbitrage, Directional, or Unlabeled
-- venues, market pairs, and venue account names
+- trading style: Market making, XEMM, Spot XEMM, Perps XEMM, Arbitrage, Directional, or Unlabeled
+- venues and venue account names, each venue on the same row as its market pair
 - the account name, and the wallet only when the wallet service is connected
 
 Each bot with data gets its own vertical card. Bots on Standby lists, by name only, the running bots whose script, venues, pairs, and venue accounts are all blank.
@@ -20,7 +20,7 @@ It reads the Hummingbot API on the same machine, on port 8000. The API username 
 
 Phase and style come from a labels file on the server. A sample is `bot-labels.example.yml`.
 
-Venues and pairs come from each bot's script settings. Values that look like secrets are left off the page.
+Venues and pairs come from the script settings of each bot's newest strategy run. One-off checks, scripts named `*_once.py`, are skipped unless nothing else has run. Values that look like secrets are left off the page.
 
 ## Run
 
