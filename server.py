@@ -457,7 +457,7 @@ p { margin: 0; color: var(--soft); font-size: 14px; }
 .pill.ok { color: var(--ok); background: var(--ok-bg); }
 .pill.wait { color: var(--wait); background: var(--wait-bg); }
 .pill.other { color: var(--muted); background: var(--line); }
-.chip { padding: 2px 8px; border: 1.5px solid var(--acc); border-radius: 6px; color: var(--acc); font-size: 12.5px; font-weight: 700; letter-spacing: .02em; white-space: nowrap; }
+.card h2.unl-title { color: var(--muted); font-style: italic; }
 h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
 .track { position: relative; display: grid; grid-template-columns: repeat(3, 1fr); margin: 0; padding: 0; list-style: none; }
 .track::before { content: ""; position: absolute; left: 16.6%; right: 16.6%; top: 6px; height: 2px; background: var(--line); }
@@ -480,7 +480,8 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .markets b { display: block; font-size: 15.5px; font-weight: 650; color: var(--ink); }
 .markets code, .foot code { display: block; font: 11.5px/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--soft); overflow-wrap: anywhere; }
 .pair { display: inline-block; padding: 4px 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--ink); font: 600 13px/1 ui-monospace, "Cascadia Mono", Consolas, monospace; }
-.foot { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); }
+.foot { display: flex; flex-direction: column; gap: 12px; margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); }
+.foot .ctr code { font-size: 13.5px; font-weight: 600; color: var(--ink); }
 .standby { margin-top: 16px; padding: 18px 20px 20px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
 .sb-head { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
 .sb-head h2 { margin: 0; font: 20px/1.15 Georgia, serif; }
@@ -530,17 +531,26 @@ def status_pill(row: dict) -> tuple[str, str]:
     return "other", running
 
 
+def card_title(style: str) -> tuple[str, str]:
+    """A card with no style label says so instead of falling back to the container
+    name, which every card already shows in its footer, so the title never means two things."""
+    if not style or style == "Unlabeled":
+        return "unl-title", "Trade style not labeled"
+    return "", style
+
+
 def bot_card(row: dict) -> str:
     name = html.escape(row.get("bot") or "Unknown bot")
     style = row.get("style") or "Unlabeled"
+    title_class, title = card_title(style)
+    title_attr = f' class="{title_class}"' if title_class else ""
     phase = row.get("phase") or "Unlabeled"
     step = PHASE_STEP.get(phase, 0)
     pill_class, pill_text = status_pill(row)
     parts = [
         f'<article class="card" data-style="{STYLE_CLASS.get(style, "unl")}">',
-        f'<div class="top"><h2>{name}</h2><div class="tags">',
-        f'<span class="pill {pill_class}">{html.escape(pill_text)}</span>',
-        f'<span class="chip">{html.escape(style)}</span></div></div>',
+        f'<div class="top"><h2{title_attr}>{html.escape(title)}</h2><div class="tags">',
+        f'<span class="pill {pill_class}">{html.escape(pill_text)}</span></div></div>',
         '<section class="phase"><h3>Phase</h3>',
         f'<ol class="track" data-at="{step}"><li>Connector test</li><li>Live run</li><li>Production</li></ol>',
     ]
@@ -566,13 +576,15 @@ def bot_card(row: dict) -> str:
             parts.append("</td></tr>")
         parts.append("</tbody></table></section>")
     script, settings = script_parts(row.get("script") or "")
+    parts.append('<footer class="foot">')
     if script:
-        parts.append('<footer class="foot"><h3>Script</h3>')
+        parts.append('<section><h3>Script</h3>')
         parts.append(f"<code>{html.escape(script)}</code>")
         if settings:
             parts.append(f"<code>{html.escape(settings)}</code>")
-        parts.append("</footer>")
-    parts.append("</article>")
+        parts.append("</section>")
+    parts.append(f'<section class="ctr"><h3>Container</h3><code>{name}</code></section>')
+    parts.append("</footer></article>")
     return "".join(parts)
 
 

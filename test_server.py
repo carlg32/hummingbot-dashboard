@@ -6,6 +6,10 @@ Intents:
 - HUD-6: the style reads Spot XEMM or Perps XEMM, a stopped bot's pill reads
   "Bot has stopped", each venue sits on the same row as its pair, and hb1's card
   shows both XEMM venues (GRVT and Lighter) even after a one-off check ran later.
+- Trade style as title: hb1 and hummingbot are container names and Perps XEMM and
+  Spot XEMM are trade styles, so each card is titled by its trade style and shows its
+  container name at the bottom, below Script. A card with no style label is titled
+  "Trade style not labeled" rather than reusing the container name.
 """
 
 import os
@@ -34,7 +38,8 @@ def make_row(name, phase="Unlabeled", style="Unlabeled", legs=(), script="", not
 
 
 class PageParser(HTMLParser):
-    """Reads each card's name, style chip, status pill and venue/pair rows, and the standby names."""
+    """Reads each card's title, container name, section headings in page order, status
+    pill and venue/pair rows, and the standby names."""
 
     def __init__(self):
         super().__init__()
@@ -48,12 +53,18 @@ class PageParser(HTMLParser):
         classes = (attributes.get("class") or "").split()
         self.stack.append((tag, classes, attributes))
         if tag == "article" and "card" in classes:
-            self.cards.append({"name": "", "chip": "", "pill": "", "rows": [], "style": attributes.get("data-style")})
+            self.cards.append({
+                "title": "", "container": "", "headings": [], "pill": "", "rows": [],
+                "style": attributes.get("data-style"),
+            })
         card = self.cards[-1] if self.cards and self.inside("article") else None
         if card is not None and tag == "h2":
-            self.text_target = (card, "name")
-        elif card is not None and tag == "span" and "chip" in classes:
-            self.text_target = (card, "chip")
+            self.text_target = (card, "title")
+        elif card is not None and tag == "h3":
+            card["headings"].append("")
+            self.text_target = (card, "headings")
+        elif card is not None and tag == "code" and self.inside_class("section", "ctr"):
+            self.text_target = (card, "container")
         elif card is not None and tag == "span" and "pill" in classes:
             self.text_target = (card, "pill")
         elif card is not None and tag == "tr" and self.inside("tbody"):
@@ -66,13 +77,16 @@ class PageParser(HTMLParser):
             open_tag = self.stack.pop()[0]
             if open_tag == tag:
                 break
-        if tag in {"h2", "span"}:
+        if tag in {"h2", "h3", "code", "span"}:
             self.text_target = None
 
     def handle_data(self, data):
         if self.text_target:
             card, key = self.text_target
-            card[key] += data.strip()
+            if key == "headings":
+                card[key][-1] += data.strip()
+            else:
+                card[key] += data.strip()
         if self.cards and self.inside("article") and self.inside("tbody"):
             row = self.cards[-1]["rows"][-1]
             if self.inside("b"):
@@ -84,6 +98,9 @@ class PageParser(HTMLParser):
 
     def inside(self, tag):
         return any(item[0] == tag for item in self.stack)
+
+    def inside_class(self, tag, name):
+        return any(item[0] == tag and name in item[1] for item in self.stack)
 
     def inside_standby(self):
         return any(item[0] == "section" and item[2].get("aria-label") == "Bots on Standby" for item in self.stack)
@@ -224,14 +241,14 @@ class StandbyRuleTest(unittest.TestCase):
 
     def test_live_shaped_page_shows_cards_and_standby_names(self):
         parser = parse(LIVE_ROWS)
-        self.assertEqual([card["name"] for card in parser.cards], ["hb1", "hummingbot"])
+        self.assertEqual([card["container"] for card in parser.cards], ["hb1", "hummingbot"])
         self.assertEqual(parser.standby_names, ["hb2", "hb3", "hb4"])
 
 
 class CardTest(unittest.TestCase):
     def test_each_venue_sits_on_the_row_of_its_pair(self):
         parser = parse(LIVE_ROWS)
-        rows = {card["name"]: card["rows"] for card in parser.cards}
+        rows = {card["container"]: card["rows"] for card in parser.cards}
         self.assertEqual(rows["hb1"], [["GRVT", "BNB-USDT"], ["Lighter", "BNB-USDC"]])
         self.assertEqual(rows["hummingbot"], [["Hyperliquid", "USOL-USDC"], ["Binance", "SOL-USDT"]])
 
@@ -254,8 +271,32 @@ class CardTest(unittest.TestCase):
         main = make_row("hummingbot", *server.label_for("hummingbot", loaded), script="v2_with_controllers.py")
         parser = parse([hb1, main])
         self.assertEqual(
-            [(card["name"], card["chip"], card["style"]) for card in parser.cards],
+            [(card["container"], card["title"], card["style"]) for card in parser.cards],
             [("hb1", "Perps XEMM", "xemm"), ("hummingbot", "Spot XEMM", "xemm")],
+        )
+
+
+class TitleTest(unittest.TestCase):
+    def test_trade_style_is_the_title_and_container_name_sits_below_script(self):
+        parser = parse(LIVE_ROWS)
+        self.assertEqual(
+            [(card["title"], card["container"], card["headings"]) for card in parser.cards],
+            [
+                ("Perps XEMM", "hb1", ["Phase", "Script", "Container"]),
+                ("Spot XEMM", "hummingbot", ["Phase", "Script", "Container"]),
+            ],
+        )
+
+    def test_a_card_with_no_style_label_says_so_and_keeps_its_container_name(self):
+        row = make_row(
+            "hb1",
+            legs=[("GRVT", "grvt_perpetual", "BNB-USDT"), ("Lighter", "lighter_perpetual", "BNB-USDC")],
+            note="bot program not started",
+        )
+        card = parse([row]).cards[0]
+        self.assertEqual(
+            (card["title"], card["container"], card["headings"]),
+            ("Trade style not labeled", "hb1", ["Phase", "Container"]),
         )
 
 
