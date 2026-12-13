@@ -55,11 +55,12 @@ TRADING_CACHE: dict[str, tuple[int, int, dict]] = {}
 BRIDGE_PASSWORD = Path("/etc/hummingbot-bridge/password")
 BRIDGE_SCRIPT = "/home/hummingbot/hb_bridge.py"  # mounted into every bot container
 BRIDGE_TIMEOUT = 25
+BRIDGE_KILL_AFTER = 20  # ends the bridge inside the container before the client gives up
 BALANCE_TTL = 600.0
 CONTAINER_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
 AMOUNT_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?$")
-BALANCE_CACHE: dict[tuple[str, tuple[str, ...]], tuple[float, dict]] = {}
-BALANCE_LOCKS: dict[tuple[str, tuple[str, ...]], threading.Lock] = {}
+BALANCE_CACHE: dict[str, tuple[float, dict]] = {}
+BALANCE_LOCKS: dict[str, threading.Lock] = {}
 BALANCE_GUARD = threading.Lock()
 logger = logging.getLogger("bot-page")
 
@@ -514,17 +515,25 @@ def bridge_password() -> str:
     return BRIDGE_PASSWORD.read_text(encoding="utf-8").strip("\r\n")
 
 
-def bridge_assets(container: str, connector: str) -> dict:
-    """One strategy connector's asset totals, as hb_bridge prints them.
+def bridge_balances(container: str) -> dict:
+    """Every connector's asset totals the bridge reports for one container.
 
+    The bridge decrypts every connector with keys and asks every exchange whichever
+    command it is given, so one `balances` run serves every card for that container.
     The password reaches the bridge through the process's stdin and nowhere else:
-    argv would be readable by every process on the host.
+    argv would be readable by every process on the host. The inner timeout ends the
+    bridge itself, because killing the docker client leaves it running with decrypted
+    keys and open exchange calls.
     """
-    if not CONTAINER_RE.fullmatch(container) or not CONNECTOR_RE.fullmatch(connector):
+    if not CONTAINER_RE.fullmatch(container):
         raise BridgeError("name refused")
     password = bridge_password()
     result = subprocess.run(
-        [DOCKER, "exec", "-i", container, "python3", BRIDGE_SCRIPT, "balance", connector],
+        [
+            DOCKER, "exec", "-i", container,
+            "timeout", "-s", "KILL", str(BRIDGE_KILL_AFTER),
+            "python3", BRIDGE_SCRIPT, "balances",
+        ],
         input=password + "\n",
         text=True,
         capture_output=True,
@@ -538,47 +547,62 @@ def bridge_assets(container: str, connector: str) -> dict:
         raise BridgeError("bridge gave no JSON")
     if not isinstance(body, dict) or body.get("ok") is not True or not isinstance(body.get("balances"), dict):
         raise BridgeError("bridge reported an error")
-    assets = []
-    for symbol, value in body["balances"].items():
-        amount = balance_amount(value)
-        if amount and isinstance(symbol, str) and symbol.strip():
-            assets.append((symbol.strip(), amount))
-    assets.sort(key=lambda item: item[0].upper())
-    return {"venue": venue_name(connector), "account": connector, "assets": assets}
+    return body["balances"]
 
 
 def fetch_balances(container: str, connectors: tuple[str, ...]) -> dict:
-    """Every strategy venue's totals for one container, one bridge process per venue."""
-    return {"state": "ok", "venues": [bridge_assets(container, connector) for connector in connectors]}
+    """The strategy venues' totals from that container's one bridge answer.
 
-
-def cached_balances(container: str, connectors: tuple[str, ...]) -> dict:
-    """Totals reused for BALANCE_TTL, one fetch in flight per container and connector set.
-    A second page build waits for that fetch and reuses it, so a refresh never
-    multiplies the bridge's exchange calls.
+    A strategy connector the answer leaves out was refused by its exchange, such as a
+    failed login or a rate limit, so it reads as unavailable instead of as an empty
+    wallet.
     """
-    key = (container, connectors)
-    cached = BALANCE_CACHE.get(key)
+    reported = cached_bridge_balances(container)
+    venues = []
+    for connector in connectors:
+        assets = reported.get(connector)
+        if not isinstance(assets, dict):
+            venues.append(
+                {"venue": venue_name(connector), "account": connector, "assets": [], "unavailable": True}
+            )
+            continue
+        clean = []
+        for symbol, value in assets.items():
+            amount = balance_amount(value)
+            if amount and isinstance(symbol, str) and symbol.strip():
+                clean.append((symbol.strip(), amount))
+        clean.sort(key=lambda item: item[0].upper())
+        venues.append({"venue": venue_name(connector), "account": connector, "assets": clean})
+    return {"state": "ok", "venues": venues}
+
+
+def cached_bridge_balances(container: str) -> dict:
+    """The container's whole bridge answer, reused for BALANCE_TTL, one fetch in flight.
+    A second page build waits for that fetch and reuses it, so a refresh never
+    multiplies the exchanges the bridge calls.
+    """
+    cached = BALANCE_CACHE.get(container)
     if cached is not None and time.monotonic() - cached[0] < BALANCE_TTL:
         return cached[1]
     with BALANCE_GUARD:
-        lock = BALANCE_LOCKS.setdefault(key, threading.Lock())
+        lock = BALANCE_LOCKS.setdefault(container, threading.Lock())
     with lock:
-        cached = BALANCE_CACHE.get(key)
+        cached = BALANCE_CACHE.get(container)
         if cached is not None and time.monotonic() - cached[0] < BALANCE_TTL:
             return cached[1]
-        balances = fetch_balances(container, connectors)
-        BALANCE_CACHE[key] = (time.monotonic(), balances)
+        balances = bridge_balances(container)
+        BALANCE_CACHE[container] = (time.monotonic(), balances)
         return balances
 
 
 def balances_for(container: str, connectors: list[str]) -> dict:
     """The strip's state for one bot. A failure costs this strip, never the page, and
     neither the password nor the bridge's own message reaches the page or the log."""
-    if not connectors:
+    wanted = unique(connectors)
+    if not wanted:
         return {"state": "empty"}
     try:
-        return cached_balances(container, tuple(unique(connectors)))
+        return fetch_balances(container, tuple(wanted))
     except Exception as exc:  # bridge, exchange, password or timeout: one strip, not the page
         logger.warning("balances unavailable for %s: %s", container, type(exc).__name__)
         return {"state": "unavailable"}
@@ -597,21 +621,27 @@ def balances_strip(balances: dict | None) -> str:
     if state == "on-standby":
         return ""
     opening = '<section class="balances" aria-label="Account balances">'
+    if state == "empty":
+        return opening + '<h3>Balances</h3><p class="bal-asof">No strategy venue to ask</p></section>'
     if state == "unavailable":
         return opening + '<h3>Balances</h3><p class="bal-unavailable">Balances unavailable right now</p></section>'
-    venues = [venue for venue in (balances.get("venues") or []) if venue.get("assets")]
+    venues = [
+        venue
+        for venue in (balances.get("venues") or [])
+        if venue.get("assets") or venue.get("unavailable")
+    ]
     if not venues:
         return opening + '<h3>Balances</h3><p class="bal-asof">No non-zero balances reported</p></section>'
     rows = []
     for venue in venues:
+        label = html.escape(venue.get("venue") or "Venue")
+        if venue.get("unavailable"):
+            rows.append(f'<div class="bal-row"><dt>{label}</dt><dd class="bal-none">Unavailable</dd></div>')
+            continue
         assets = " &middot; ".join(
             f"{html.escape(amount)} {html.escape(symbol)}" for symbol, amount in venue["assets"]
         )
-        rows.append(
-            '<div class="bal-row">'
-            f'<dt>{html.escape(venue.get("venue") or "Venue")}</dt>'
-            f"<dd>{assets}</dd></div>"
-        )
+        rows.append(f'<div class="bal-row"><dt>{label}</dt><dd>{assets}</dd></div>')
     return (
         opening
         + f'<h3>Balances</h3><dl class="bal-nums">{"".join(rows)}</dl>'
@@ -874,6 +904,7 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .bal-row { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 7px 9px 8px; }
 .bal-row dt { font: 600 10.5px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
 .bal-row dd { margin: 3px 0 0; font: 600 14px/1.35 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--ink); overflow-wrap: anywhere; }
+.bal-row dd.bal-none { font: 500 12.5px/1.4 system-ui, sans-serif; color: var(--muted); }
 .bal-asof { margin-top: 7px; font-size: 12px; color: var(--muted); }
 .bal-unavailable { border: 1px dashed var(--line); border-radius: 10px; padding: 9px 10px; }
 .unl { margin-top: 7px; text-align: center; font-size: 12px; color: var(--muted); }

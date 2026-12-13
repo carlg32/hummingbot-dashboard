@@ -13,7 +13,7 @@ Intents:
 - HUD-12 plan, built as HUD-13: each card with a strategy shows P&L, volume and fills
   in a Trading strip under its title, worked out from the strategy's recorded fills
   (plus later one-off runs), since its first order, read-only and cached.
-- HUD-17 plan, built as HUD-18: each card with a strategy shows its Balances under
+- HUD-17 plan, built as HUD-19: each card with a strategy shows its Balances under
   Trading, one row per strategy venue with every non-zero asset the host bridge reads
   from the exchange, cached for ten minutes per container and connector set, with the
   bridge's password on stdin only and never on the page.
@@ -715,18 +715,19 @@ class FakeBridge:
             body = json.dumps({"ok": False, "error": "login failed: InvalidPasswordError"})
             return subprocess.CompletedProcess(argv, 0, body, "")
         container = argv[3]
-        connector = argv[argv.index("balance") + 1]
-        body = json.dumps(
-            {"ok": True, "connector": connector, "balances": self.totals.get((container, connector), {})}
-        )
+        body = json.dumps({"ok": True, "balances": self.totals.get(container, {})})
         return subprocess.CompletedProcess(argv, 0, body, "")
 
 
 BRIDGE_TOTALS = {
-    ("hb1", "grvt_perpetual"): {"BNB": "0.12", "USDT": "128.40", "USDC": "0"},
-    ("hb1", "lighter_perpetual"): {"USDC": "96.15"},
-    ("hummingbot", "hyperliquid"): {"SOL": "1.85"},
-    ("hummingbot", "binance"): {"SOL": "12.5", "USDT": "350.00"},
+    "hb1": {
+        "grvt_perpetual": {"BNB": "0.12", "USDT": "128.40", "USDC": "0"},
+        "lighter_perpetual": {"USDC": "96.15"},
+    },
+    "hummingbot": {
+        "hyperliquid": {"SOL": "1.85"},
+        "binance": {"SOL": "12.5", "USDT": "350.00"},
+    },
 }
 
 HB1_LEGS = ("grvt_perpetual", "lighter_perpetual")
@@ -789,7 +790,7 @@ class BalancesTest(unittest.TestCase):
         self.assertEqual(card["balances"]["note"], "Reported by the exchanges · cached up to 10 minutes")
 
     def test_a_venue_whose_balances_are_all_zero_shows_no_amounts(self):
-        totals = {("hb1", "grvt_perpetual"): {"USDC": "0.000000"}}
+        totals = {"hb1": {"grvt_perpetual": {"USDC": "0.000000"}}}
         balances = self.fetch(FakeBridge(totals=totals), connectors=("grvt_perpetual",))
 
         card = parse([make_row("hb1", style="Perps XEMM", script="perp.py", balances=balances)]).cards[0]
@@ -797,13 +798,34 @@ class BalancesTest(unittest.TestCase):
         self.assertEqual(card["balances"]["rows"], [])
         self.assertEqual(card["balances"]["note"], "No non-zero balances reported")
 
+    def test_a_venue_the_exchange_refused_says_unavailable(self):
+        totals = {"hb1": {"grvt_perpetual": {"USDT": "128.40"}}}
+
+        balances = self.fetch(FakeBridge(totals=totals))
+
+        card = parse([make_row("hb1", style="Perps XEMM", script="perp.py", balances=balances)]).cards[0]
+        self.assertEqual(
+            card["balances"]["rows"],
+            [["GRVT", "128.4 USDT"], ["Lighter", "Unavailable"]],
+        )
+
+    def test_a_card_with_no_strategy_venue_asks_no_exchange(self):
+        bridge = FakeBridge()
+
+        balances = self.fetch(bridge, connectors=())
+
+        card = parse([make_row("hb1", style="Perps XEMM", script="perp.py", balances=balances)]).cards[0]
+        self.assertEqual(balances, {"state": "empty"})
+        self.assertEqual(card["balances"]["note"], "No strategy venue to ask")
+        self.assertEqual(bridge.calls, [])
+
     def test_a_second_page_build_inside_ten_minutes_reuses_the_fetch(self):
         bridge = FakeBridge()
 
         first = self.fetch(bridge)
         second = self.fetch(bridge)
 
-        self.assertEqual(len(bridge.calls), len(HB1_LEGS))
+        self.assertEqual(len(bridge.calls), 1)
         self.assertEqual(first, second)
 
     def test_a_build_after_the_window_fetches_again(self):
@@ -813,7 +835,7 @@ class BalancesTest(unittest.TestCase):
             self.fetch(bridge)
             self.fetch(bridge)
 
-        self.assertEqual(len(bridge.calls), 2 * len(HB1_LEGS))
+        self.assertEqual(len(bridge.calls), 2)
 
     def test_two_builds_at_once_share_one_fetch(self):
         bridge = FakeBridge(delay=0.15)
@@ -831,10 +853,22 @@ class BalancesTest(unittest.TestCase):
             for worker in workers:
                 worker.join()
 
-        self.assertEqual(len(bridge.calls), len(HB1_LEGS))
+        self.assertEqual(len(bridge.calls), 1)
         self.assertEqual(results[0], results[1])
 
-    def test_the_card_asks_only_for_the_connectors_its_strategy_names(self):
+    def test_one_bridge_call_per_container_asks_every_connector(self):
+        bridge = FakeBridge()
+
+        self.fetch(bridge)
+
+        argv = bridge.calls[0]["argv"]
+        self.assertEqual(argv[-1], "balances")
+        self.assertEqual(argv[3], "hb1")
+        start = argv.index("timeout")
+        self.assertEqual(argv[start : start + 4], ["timeout", "-s", "KILL", str(server.BRIDGE_KILL_AFTER)])
+        self.assertLess(server.BRIDGE_KILL_AFTER, server.BRIDGE_TIMEOUT)
+
+    def test_the_card_keeps_only_the_connectors_its_strategy_names(self):
         bridge = FakeBridge()
 
         rows, _note = self.build(
@@ -844,11 +878,8 @@ class BalancesTest(unittest.TestCase):
             {"hb1": "bot program not started", "hb2": "bot program not started"},
         )
 
-        self.assertEqual(
-            [call["argv"][-1] for call in bridge.calls],
-            ["grvt_perpetual", "lighter_perpetual"],
-        )
-        self.assertTrue(all(call["argv"][3] == "hb1" for call in bridge.calls))
+        self.assertEqual(len(bridge.calls), 1)
+        self.assertEqual(bridge.calls[0]["argv"][3], "hb1")
         self.assertEqual(
             [venue["account"] for venue in rows[0]["balances"]["venues"]],
             ["grvt_perpetual", "lighter_perpetual"],
@@ -878,7 +909,7 @@ class BalancesTest(unittest.TestCase):
 
         self.assertEqual(card["pill"], "Bot has stopped")
         self.assertEqual(card["balances"]["rows"][0][0], "GRVT")
-        self.assertEqual(len(bridge.calls), 2)
+        self.assertEqual(len(bridge.calls), 1)
 
     def test_a_failed_bridge_call_costs_only_that_strip(self):
         for failure in ("exit", "timeout", "json", "error"):

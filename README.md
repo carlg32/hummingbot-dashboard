@@ -34,13 +34,13 @@ The page opens each file read-only, runs only reads, and closes it straight away
 
 ## Account balances
 
-Each card with a strategy shows its Balances under Trading: one row per venue in the strategy, listing every non-zero asset the exchange reports for that venue's account. Zero balances are left out.
+Each card with a strategy shows its Balances under Trading: one row per venue in the strategy, listing every non-zero asset the exchange reports for that venue's account. Zero balances are left out. A venue whose exchange refused the request, such as a failed login or a rate limit, says Unavailable instead of showing an empty wallet, and a card with a script but no venue account says there is no strategy venue to ask.
 
-They come from the host bridge mounted inside each bot's container, `hb_bridge.py balance <connector>`, which is the same code path as the Hummingbot client's `balance` command. The page asks only for the venues the strategy names, and it asks them whether or not the bot program is running, since the bridge needs the client password rather than a live strategy.
+They come from the host bridge mounted inside each bot's container, `hb_bridge.py balances`, which is the same code path as the Hummingbot client's `balance` command. The bridge decrypts every connector that has keys and asks each exchange, and the card then keeps only the strategy's venues. The page makes one bridge call per bot, whether or not the bot program is running, since the bridge needs the client password rather than a live strategy. Asking the bridge for just the strategy venues would take an edit to `hb_bridge.py` on the host, which this change does not make.
 
-The page service runs as root and reads the bridge's password file on the host for each fetch. The password is passed to the bridge on its standard input. It never appears on the page, in a query string, in a file, or in a log line. A result is reused for up to ten minutes for the same container and set of venues, so opening the page again does not multiply the exchange calls. The amounts are as the exchanges report them, with no conversion between assets.
+The page service runs as root and reads the bridge's password file on the host for each fetch. The password is passed to the bridge on its standard input. It never appears on the page, in a query string, in a file, or in a log line. A result is reused for up to ten minutes for the same container, so opening the page again does not multiply the exchange calls. The amounts are as the exchanges report them, with no conversion between assets.
 
-A missing password file, a bridge timeout, or an exchange error makes that card's Balances say the balances are unavailable, while the rest of the page still loads.
+A missing password file, a bridge timeout, or a bridge error makes that card's Balances say the balances are unavailable, while the rest of the page still loads.
 
 ## Run
 
