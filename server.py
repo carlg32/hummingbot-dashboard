@@ -20,7 +20,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -495,8 +495,23 @@ class BridgeError(Exception):
     """A bridge call that did not give usable per-asset totals."""
 
 
+def pair_assets(pairs: list[str] | tuple[str, ...]) -> frozenset[str]:
+    """Base and quote symbols named by the strategy's market pairs."""
+    assets: set[str] = set()
+    for pair in pairs:
+        text = (pair or "").strip().upper()
+        if not text or "-" not in text:
+            continue
+        base, _, quote = text.partition("-")
+        if base:
+            assets.add(base)
+        if quote:
+            assets.add(quote)
+    return frozenset(assets)
+
+
 def balance_amount(value: object) -> str:
-    """A bridge amount as a plain number, or nothing when it is zero or not a number.
+    """A bridge amount trimmed to two decimal places, or nothing when zero or not a number.
     The bridge prints Decimals as strings, which can arrive in exponent form."""
     text = str(value).strip()
     if not AMOUNT_RE.fullmatch(text):
@@ -504,9 +519,9 @@ def balance_amount(value: object) -> str:
     amount = Decimal(text)
     if amount == 0:
         return ""
-    plain = format(amount, "f")
-    if "." in plain:
-        plain = plain.rstrip("0").rstrip(".")
+    plain = format(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f")
+    if Decimal(plain) == 0:
+        return ""
     return plain
 
 
@@ -550,14 +565,18 @@ def bridge_balances(container: str) -> dict:
     return body["balances"]
 
 
-def fetch_balances(container: str, connectors: tuple[str, ...]) -> dict:
-    """The strategy venues' totals from that container's one bridge answer.
+def fetch_balances(
+    container: str, connectors: tuple[str, ...], pairs: tuple[str, ...] = ()
+) -> dict:
+    """The strategy venues' traded-asset totals from that container's one bridge answer.
 
-    A strategy connector the answer leaves out was refused by its exchange, such as a
-    failed login or a rate limit, so it reads as unavailable instead of as an empty
-    wallet.
+    Only base and quote assets named by the strategy pairs are kept, so leftover wallet
+    dust (other coins the account holds) never reaches the card. A strategy connector
+    the answer leaves out was refused by its exchange, such as a failed login or a rate
+    limit, so it reads as unavailable instead of as an empty wallet.
     """
     reported = cached_bridge_balances(container)
+    traded = pair_assets(pairs)
     venues = []
     for connector in connectors:
         assets = reported.get(connector)
@@ -569,8 +588,12 @@ def fetch_balances(container: str, connectors: tuple[str, ...]) -> dict:
         clean = []
         for symbol, value in assets.items():
             amount = balance_amount(value)
-            if amount and isinstance(symbol, str) and symbol.strip():
-                clean.append((symbol.strip(), amount))
+            if not amount or not isinstance(symbol, str) or not symbol.strip():
+                continue
+            name = symbol.strip()
+            if name.upper() not in traded:
+                continue
+            clean.append((name, amount))
         clean.sort(key=lambda item: item[0].upper())
         venues.append({"venue": venue_name(connector), "account": connector, "assets": clean})
     return {"state": "ok", "venues": venues}
@@ -595,14 +618,14 @@ def cached_bridge_balances(container: str) -> dict:
         return balances
 
 
-def balances_for(container: str, connectors: list[str]) -> dict:
+def balances_for(container: str, connectors: list[str], pairs: list[str] | None = None) -> dict:
     """The strip's state for one bot. A failure costs this strip, never the page, and
     neither the password nor the bridge's own message reaches the page or the log."""
     wanted = unique(connectors)
     if not wanted:
         return {"state": "empty"}
     try:
-        return fetch_balances(container, tuple(wanted))
+        return fetch_balances(container, tuple(wanted), tuple(pairs or ()))
     except Exception as exc:  # bridge, exchange, password or timeout: one strip, not the page
         logger.warning("balances unavailable for %s: %s", container, type(exc).__name__)
         return {"state": "unavailable"}
@@ -819,10 +842,15 @@ def build_rows() -> tuple[list[dict], str]:
     for row in rows:
         if not row["wallet"]:
             row["wallet"] = wallet
+        legs = row["legs"]
         row["balances"] = (
             {"state": "on-standby"}
             if on_standby(row)
-            else balances_for(row["bot"], [leg["account"] for leg in row["legs"] if leg["account"]])
+            else balances_for(
+                row["bot"],
+                [leg["account"] for leg in legs if leg["account"]],
+                [leg["pair"] for leg in legs if leg.get("pair")],
+            )
         )
     return rows, ""
 
@@ -988,14 +1016,13 @@ def bot_card(row: dict) -> str:
         f'<article class="card" data-style="{STYLE_CLASS.get(style, "unl")}">',
         f'<div class="top"><h2{title_attr}>{html.escape(title)}</h2><div class="tags">',
         f'<span class="pill {pill_class}">{html.escape(pill_text)}</span></div></div>',
-        trading_strip(row.get("trading")),
-        balances_strip(row.get("balances")),
         '<section class="phase"><h3>Phase</h3>',
         f'<ol class="track" data-at="{step}"><li>Connector test</li><li>Live run</li><li>Production</li></ol>',
     ]
     if step == 0:
         parts.append('<p class="unl">Phase not labeled</p>')
     parts.append("</section>")
+    parts.append(trading_strip(row.get("trading")))
     legs = row.get("legs") or []
     if legs:
         parts.append(
@@ -1014,6 +1041,7 @@ def bot_card(row: dict) -> str:
                 parts.append(f'<span class="pair">{html.escape(pair)}</span>')
             parts.append("</td></tr>")
         parts.append("</tbody></table></section>")
+    parts.append(balances_strip(row.get("balances")))
     script, settings = script_parts(row.get("script") or "")
     parts.append('<footer class="foot">')
     if script:
