@@ -29,6 +29,9 @@ Intents:
   card and a Total Balance at the top, prices stables at $1 and other assets at the
   latest bot fill in a stable quote, and turns the left rail's Dashboard and Accounts
   labels into larger icon links that keep accessible names.
+- HUD-27: page requests serve the last known Dashboard/Accounts snapshot at once with
+  a background refresh and an age caption; a container whose bridge keeps failing is
+  not retried until the backoff elapses, and last good balances are kept.
 """
 
 import json
@@ -753,8 +756,12 @@ class BalancesTest(unittest.TestCase):
     def setUp(self):
         server.BALANCE_CACHE.clear()
         server.BALANCE_LOCKS.clear()
+        server.BRIDGE_FAIL_UNTIL.clear()
+        server.reset_page_cache()
         self.addCleanup(server.BALANCE_CACHE.clear)
         self.addCleanup(server.BALANCE_LOCKS.clear)
+        self.addCleanup(server.BRIDGE_FAIL_UNTIL.clear)
+        self.addCleanup(server.reset_page_cache)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
@@ -804,7 +811,10 @@ class BalancesTest(unittest.TestCase):
             card["balances"]["rows"],
             [["GRVT", "0.12 BNB · 128.40 USDT"], ["Lighter", "96.16 USDC"]],
         )
-        self.assertEqual(card["balances"]["note"], "Reported by the exchanges · cached up to 10 minutes")
+        self.assertTrue(
+            card["balances"]["note"].startswith("Reported by the exchanges · as of "),
+            card["balances"]["note"],
+        )
 
     def test_spot_xemm_lists_only_pair_assets_not_wallet_dust(self):
         # HUD-22: Spot XEMM pairs USOL-USDC and SOL-USDT keep USOL, USDC, USDT, SOL only.
@@ -979,6 +989,7 @@ class BalancesTest(unittest.TestCase):
         for failure in ("exit", "timeout", "json", "error"):
             with self.subTest(failure=failure):
                 server.BALANCE_CACHE.clear()
+                server.BRIDGE_FAIL_UNTIL.clear()
                 balances = self.fetch(FakeBridge(fail=failure))
                 row = make_row(
                     "hb1", style="Perps XEMM", script="perp.py", note="bot program not started",
@@ -994,6 +1005,67 @@ class BalancesTest(unittest.TestCase):
                 self.assertEqual(card["balances"]["note"], "Balances unavailable right now")
                 self.assertEqual(card["trade"]["nums"]["Fills"], "2")
                 self.assertEqual((card["title"], card["container"]), ("Perps XEMM", "hb1"))
+
+    def test_a_failing_container_is_not_retried_during_backoff(self):
+        # HUD-27: repeated BridgeError (e.g. standby hb4) must not spend the timeout again
+        # until BRIDGE_FAIL_BACKOFF elapses.
+        bridge = FakeBridge(fail="exit")
+
+        first = self.fetch(bridge)
+        second = self.fetch(bridge)
+
+        self.assertEqual(first, {"state": "unavailable"})
+        self.assertEqual(second, {"state": "unavailable"})
+        self.assertEqual(len(bridge.calls), 1)
+
+    def test_last_good_balances_are_kept_when_a_later_refresh_fails(self):
+        # HUD-27: serve the last known bridge answer when a refresh fails after TTL.
+        good = FakeBridge()
+        first = self.fetch(good)
+        self.assertEqual(first["state"], "ok")
+
+        with mock.patch.object(server, "BALANCE_TTL", 0):
+            second = self.fetch(FakeBridge(fail="exit"))
+
+        self.assertEqual(second["state"], "ok")
+        self.assertEqual(second["venues"], first["venues"])
+        self.assertEqual(len(good.calls), 1)
+
+    def test_page_request_returns_last_snapshot_without_waiting_on_build(self):
+        # HUD-27: GET / serves the cached snapshot immediately; build_rows stays off the path.
+        server.PAGE_STATE["dashboard"]["rows"] = LIVE_ROWS
+        server.PAGE_STATE["dashboard"]["problem"] = ""
+        server.PAGE_STATE["dashboard"]["built_at"] = time.monotonic()
+        handler = server.Handler.__new__(server.Handler)
+        seen = []
+        handler.path = "/"
+        handler._send_html = lambda payload: seen.append(payload.decode())
+        handler.log_error = lambda *args: None
+
+        with mock.patch.object(server, "build_rows", side_effect=AssertionError("sync build")):
+            with mock.patch.object(server, "schedule_page_refresh"):
+                handler.do_GET()
+
+        self.assertEqual(len(seen), 1)
+        self.assertIn("Hummingbot bots", seen[0])
+        self.assertIn("Updated", seen[0])
+        self.assertIn("hb1", seen[0])
+
+    def test_page_request_without_snapshot_returns_loading_shell(self):
+        # HUD-27: first hit before the background build finishes is a short loading page.
+        server.reset_page_cache()
+        handler = server.Handler.__new__(server.Handler)
+        seen = []
+        handler.path = "/accounts"
+        handler._send_html = lambda payload: seen.append(payload.decode())
+
+        with mock.patch.object(server, "schedule_page_refresh"):
+            handler.do_GET()
+
+        self.assertIn("Loading account balances", seen[0])
+        self.assertIn('content="2"', seen[0])
+        shell = parse_shell(seen[0])
+        self.assertTrue(shell.nav[1]["current"])
 
     def test_a_missing_password_file_skips_the_call(self):
         bridge = FakeBridge()
@@ -1145,9 +1217,13 @@ class RailAndAccountsTest(unittest.TestCase):
         server.BALANCE_CACHE.clear()
         server.BALANCE_LOCKS.clear()
         server.TRADING_CACHE.clear()
+        server.BRIDGE_FAIL_UNTIL.clear()
+        server.reset_page_cache()
         self.addCleanup(server.BALANCE_CACHE.clear)
         self.addCleanup(server.BALANCE_LOCKS.clear)
         self.addCleanup(server.TRADING_CACHE.clear)
+        self.addCleanup(server.BRIDGE_FAIL_UNTIL.clear)
+        self.addCleanup(server.reset_page_cache)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
@@ -1261,7 +1337,10 @@ class RailAndAccountsTest(unittest.TestCase):
         handler.path = "/"
         handler._send_html = fake_send
         handler.log_error = lambda *args: None
-        with mock.patch.object(server, "build_rows", return_value=(LIVE_ROWS, "")):
+        server.PAGE_STATE["dashboard"]["rows"] = LIVE_ROWS
+        server.PAGE_STATE["dashboard"]["problem"] = ""
+        server.PAGE_STATE["dashboard"]["built_at"] = time.monotonic()
+        with mock.patch.object(server, "schedule_page_refresh"):
             handler.do_GET()
         dash = parse_shell(seen[-1])
         self.assertTrue(dash.nav[0]["current"])
@@ -1277,7 +1356,10 @@ class RailAndAccountsTest(unittest.TestCase):
                 "bots": ["hummingbot"],
             }
         ]
-        with mock.patch.object(server, "build_accounts", return_value=(accounts, "")):
+        server.PAGE_STATE["accounts"]["accounts"] = accounts
+        server.PAGE_STATE["accounts"]["problem"] = ""
+        server.PAGE_STATE["accounts"]["built_at"] = time.monotonic()
+        with mock.patch.object(server, "schedule_page_refresh"):
             handler.do_GET()
         shell = parse_shell(seen[-1])
         self.assertFalse(shell.nav[0]["current"])
