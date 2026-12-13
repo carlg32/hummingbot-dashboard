@@ -431,6 +431,24 @@ def one_off_settings_files(root: Path) -> list[Path]:
     return found
 
 
+def funding_time_ms(value) -> float | None:
+    """FundingPayment timestamp in milliseconds for the trading window check.
+
+    TradeFill and Order store milliseconds. Some connectors write FundingPayment as
+    milliseconds / 1e6 (hb1 records 1797138 next to fills near 1797138e6 ms). Whole
+    seconds also appear. Magnitude picks the unit so millisecond rows stay as written
+    instead of rescaling every funding row the same way.
+    """
+    if value is None:
+        return None
+    moment = float(value)
+    if moment >= 1e11:
+        return moment  # already milliseconds (year ~1973+)
+    if moment >= 1e8:
+        return moment * 1000.0  # seconds
+    return moment * 1_000_000.0  # milliseconds / 1e6
+
+
 def summarize_trades(readings: list[dict], start: int | None) -> dict:
     """P&L, volume and fills from the counted TradeFill rows.
 
@@ -445,7 +463,8 @@ def summarize_trades(readings: list[dict], start: int | None) -> dict:
     last_fill = None
     for reading in readings:
         for timestamp, amount in reading["funding"]:
-            if start is not None and timestamp is not None and timestamp < start:
+            moment = funding_time_ms(timestamp)
+            if start is not None and moment is not None and moment < start:
                 continue
             funding += Decimal(str(amount or 0))
         for row in reading["fills"]:

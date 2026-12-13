@@ -33,7 +33,7 @@ Venues and pairs come from the script settings of each bot's newest strategy run
 
 Each card with a strategy shows a Trading strip under Phase: P&L, trading volume and fill count. A reviewed run takes them from its run summary (see Run numbers below). Otherwise they are worked out from the fills the strategy recorded since its first order, taken from the strategy's SQLite file and from later one-off runs, such as close-outs, whose settings name a `*_once.py` script.
 
-P&L is sells minus buys, minus fees, plus funding payments, plus any base asset still held at its last fill price. Volume adds each fill's price times its amount. USDT, USDC, USD, FDUSD, USDE and DAI count as $1; fills in other quotes are left out and the card says how many. Hyperliquid's USOL, UBTC and UETH count as SOL, BTC and ETH. The numbers are as of the last fill, not a live price.
+P&L is sells minus buys, minus fees, plus funding payments, plus any base asset still held at its last fill price. Volume adds each fill's price times its amount. USDT, USDC, USD, FDUSD, USDE and DAI count as $1; fills in other quotes are left out and the card says how many. Hyperliquid's USOL, UBTC and UETH count as SOL, BTC and ETH. The numbers are as of the last fill, not a live price. FundingPayment timestamps may be milliseconds (as TradeFill), whole seconds, or milliseconds / 1e6; the page tells those units apart so a payment inside the run window is counted either way.
 
 The page opens each file read-only, runs only reads, and closes it straight away. A locked or damaged file makes that card's strip say the numbers are unavailable, while the rest of the page still loads. A result is reused until the file's size or modification time changes.
 
