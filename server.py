@@ -416,7 +416,7 @@ def page(rows: list[dict[str, str]], problem: str) -> bytes:
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="refresh" content="30">
+<meta http-equiv="refresh" content="600">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Hummingbot bots</title>
 <style>
@@ -433,7 +433,7 @@ td {{ font: 15px/1.35 sans-serif; }}
 </head>
 <body>
 <h1>Hummingbot bots</h1>
-<p>Read only. This page cannot trade, start, or stop a bot. It refreshes every 30 seconds.</p>
+<p>Read only. This page cannot trade, start, or stop a bot. It refreshes every 10 minutes.</p>
 {''.join(body)}
 </body>
 </html>
