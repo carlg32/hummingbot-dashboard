@@ -1704,11 +1704,11 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .track[data-at="3"]::after { width: 66.8%; }
 .track[data-at="0"]::before { height: 0; background: none; border-top: 2px dashed var(--line); }
 .track[data-at="0"] li::before { border-style: dashed; }
-.trade-nums { display: grid; grid-template-columns: 1.05fr .9fr .55fr .85fr; gap: 6px; margin: 0; }
-.trade-nums div { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 7px 9px 8px; }
-.trade-nums dt { font: 600 10.5px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
-.trade-nums dd { margin: 3px 0 0; font: 600 17px/1.15 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); white-space: nowrap; }
-.trade-nums div:last-child dd { font-size: 15px; line-height: 1.25; min-height: 1.25em; }
+.trade-nums { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; margin: 0; }
+.trade-nums div { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 6px 6px 7px; min-width: 0; }
+.trade-nums dt { font: 600 10px/1.2 system-ui, sans-serif; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trade-nums dd { margin: 3px 0 0; font: 600 15px/1.2 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trade-nums div:last-child dd { font-size: 13.5px; line-height: 1.25; min-height: 1.25em; }
 .trade-nums dd.pos { color: var(--ok); }
 .trade-nums dd.neg { color: var(--bad); }
 .trade-nums dd.none { color: var(--muted); }
@@ -1719,13 +1719,13 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .run-label b { color: var(--ink); font-weight: 650; }
 .run-label.run-live b { color: var(--wait); }
 .run-label.run-unset { color: var(--muted); font-style: italic; }
-.all-runs { margin-top: 8px; }
+.all-runs { margin-top: 8px; overflow-x: auto; -webkit-overflow-scrolling: touch; }
 .all-runs summary {
   cursor: pointer; width: max-content; font-size: 12.5px; font-weight: 600; color: var(--acc);
   text-decoration: underline; text-underline-offset: 3px;
 }
-.all-runs table { width: 100%; margin-top: 6px; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
-.all-runs th, .all-runs td { padding: 5px 0 5px 8px; text-align: right; border-top: 1px solid var(--line); white-space: nowrap; color: var(--ink); }
+.all-runs table { width: 100%; min-width: 300px; margin-top: 6px; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.all-runs th, .all-runs td { padding: 5px 0 5px 6px; text-align: right; border-top: 1px solid var(--line); white-space: nowrap; color: var(--ink); }
 .all-runs th:first-child { padding-left: 0; text-align: left; }
 .all-runs thead th { border-top: none; font: 600 10.5px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
 .all-runs tbody th { font-weight: 650; }
@@ -1780,6 +1780,15 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
   .acct-total { font-size: 24px; }
   .card, .acct-card { min-height: 0; }
   .standby { padding: 16px; }
+  /* Four tiles stay readable on a single-column card; Duration is not clipped. */
+  .trade-nums { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .trade-nums div { padding: 7px 9px 8px; }
+  .trade-nums dt { font-size: 10.5px; }
+  .trade-nums dd { font-size: 17px; }
+  .trade-nums div:last-child dd { font-size: 15px; }
+  .all-runs table { min-width: 0; font-size: 11px; }
+  .all-runs th, .all-runs td { padding: 4px 0 4px 4px; }
+  .all-runs small { font-size: 10px; }
 }
 """
 
