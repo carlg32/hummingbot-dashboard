@@ -112,7 +112,10 @@ class PageParser(HTMLParser):
             self.cards.append({
                 "title": "", "container": "", "headings": [], "pill": "", "rows": [],
                 "style": attributes.get("data-style"),
-                "trade": {"heading": "", "run": "", "nums": {}, "note": "", "all_runs_link": "", "all_runs": []},
+                "trade": {
+                    "heading": "", "run": "", "nums": {}, "note": "",
+                    "all_runs_link": "", "all_runs_columns": [], "all_runs": [],
+                },
                 "balances": {"heading": "", "rows": [], "note": ""},
             })
         card = self.cards[-1] if self.cards and self.inside("article") else None
@@ -122,6 +125,8 @@ class PageParser(HTMLParser):
             card["trade"]["all_runs"].append({"run": "", "meta": "", "cells": []})
         if card is not None and tag == "td" and self.inside_class("details", "all-runs"):
             card["trade"]["all_runs"][-1]["cells"].append("")
+        if card is not None and tag == "th" and self.inside("thead") and self.inside_class("details", "all-runs"):
+            card["trade"]["all_runs_columns"].append("")
         if card is not None and tag == "h2":
             self.text_target = (card, "title")
         elif card is not None and tag == "h3":
@@ -173,11 +178,18 @@ class PageParser(HTMLParser):
                 if self.inside("summary"):
                     trade["all_runs_link"] += data.strip()
                 elif self.inside("tbody") and self.inside("small"):
-                    trade["all_runs"][-1]["meta"] += data.strip()
+                    # The date and the duration note are separate spans; a browser draws
+                    # the gap between them, so the parse keeps it too.
+                    piece = data.strip()
+                    if piece:
+                        meta = trade["all_runs"][-1]["meta"]
+                        trade["all_runs"][-1]["meta"] = f"{meta} {piece}" if meta else piece
                 elif self.inside("tbody") and self.inside("th"):
                     trade["all_runs"][-1]["run"] += data.strip()
                 elif self.inside("tbody") and self.inside("td"):
                     trade["all_runs"][-1]["cells"][-1] += data.strip()
+                elif self.inside("thead") and self.inside("th"):
+                    trade["all_runs_columns"][-1] += data.strip()
             elif self.inside("dt"):
                 self.dt_text += data.strip()
             elif self.inside("dd"):
@@ -824,8 +836,49 @@ HB1_RUN2_ORDERS = [
          1797168895000, 1797168907000, 1797168911000, 1797168911000)
     )
 ]
-RUN2_ROW = {"run": "Run 2", "meta": "Dec 13 · Fail · 13 min", "cells": ["−$0.0313", "$72.11", "4", "13 min"]}
-RUN1_ROW = {"run": "Run 1", "meta": "Dec 13 · Fail · 3 h 43 min", "cells": ["−$0.0293", "$72.83", "4", "3 h 43 min"]}
+RUN2_ROW = {"run": "Run 2", "meta": "Dec 13 · 13 min", "cells": ["Fail", "−$0.0313", "$72.11", "4", "13 min"]}
+RUN1_ROW = {"run": "Run 1", "meta": "Dec 13 · 3 h 43 min", "cells": ["Fail", "−$0.0293", "$72.83", "4", "3 h 43 min"]}
+
+# The Spot XEMM card's run-summary.json files as the host holds them: run 3 recorded no
+# fills and the review never read its start or its duration.
+SPOT_RUN_SUMMARIES = {
+    "spot-xemm-hl-binance-sol-1": {
+        "schema": 1, "run_number": 1, "run_folder": "spot-xemm-hl-binance-sol-1", "container": "hummingbot",
+        "settings": "conf_v2_with_controllers_spot_xemm", "style": "Spot XEMM", "pair": "SOL",
+        "venues": ["Hyperliquid", "Binance"], "start_utc": "2026-12-12T15:05:03Z",
+        "end_utc": "2026-12-12T15:18:37Z", "duration": "13 min",
+        "net_pnl_usd": -0.02, "volume_usd": 35.875312, "fills": 3, "funding_usd": None,
+        "result": "Fail", "quote_note": "USDT and USDC counted as $1", "written_utc": "2026-12-13T16:36:00Z",
+    },
+    "spot-xemm-hl-binance-sol-2": {
+        "schema": 1, "run_number": 2, "run_folder": "spot-xemm-hl-binance-sol-2", "container": "hummingbot",
+        "settings": "conf_v2_with_controllers_spot_xemm", "style": "Spot XEMM", "pair": "SOL",
+        "venues": ["Hyperliquid", "Binance"], "start_utc": "2026-12-12T17:05:46Z",
+        "end_utc": "2026-12-12T17:35:23Z", "duration": "29 min",
+        "net_pnl_usd": -0.05, "volume_usd": 71.748477, "fills": 6, "funding_usd": None,
+        "result": "Fail", "quote_note": "USDT and USDC counted as $1", "written_utc": "2026-12-13T16:36:00Z",
+    },
+    "spot-xemm-hl-binance-sol-3": {
+        "schema": 1, "run_number": 3, "run_folder": "spot-xemm-hl-binance-sol-3", "container": "hummingbot",
+        "settings": "conf_v2_with_controllers_spot_xemm", "style": "Spot XEMM", "pair": "SOL",
+        "venues": ["Hyperliquid", "Binance"], "start_utc": None,
+        "end_utc": "2026-12-13T04:33:51Z", "duration": None,
+        "net_pnl_usd": 0, "volume_usd": 0, "fills": 0, "funding_usd": None,
+        "result": "Fail", "quote_note": "USDT and USDC counted as $1", "written_utc": "2026-12-13T16:36:00Z",
+    },
+    "spot-xemm-hl-binance-sol-4": {
+        "schema": 1, "run_number": 4, "run_folder": "spot-xemm-hl-binance-sol-4", "container": "hummingbot",
+        "settings": "conf_v2_with_controllers_spot_xemm", "style": "Spot XEMM", "pair": "SOL",
+        "venues": ["Hyperliquid", "Binance"], "start_utc": "2026-12-13T04:51:06Z",
+        "end_utc": "2026-12-13T05:20:46Z", "duration": "29 min",
+        "net_pnl_usd": 0, "volume_usd": 0, "fills": 0, "funding_usd": None,
+        "result": "Untested", "quote_note": "USDT and USDC counted as $1", "written_utc": "2026-12-13T16:36:00Z",
+    },
+}
+SPOT4_ROW = {"run": "Run 4", "meta": "Dec 13 · 29 min", "cells": ["Untested", "$0.0000", "$0.0000", "0", "29 min"]}
+SPOT3_ROW = {"run": "Run 3", "meta": "Dec 13 · not read", "cells": ["Fail", "$0.0000", "$0.0000", "0", "not read"]}
+SPOT2_ROW = {"run": "Run 2", "meta": "Dec 13 · 29 min", "cells": ["Fail", "−$0.0500", "$71.75", "6", "29 min"]}
+SPOT1_ROW = {"run": "Run 1", "meta": "Dec 12 · 13 min", "cells": ["Fail", "−$0.0200", "$35.88", "3", "13 min"]}
 
 
 class RunSummaryTest(unittest.TestCase):
@@ -917,8 +970,10 @@ class RunSummaryTest(unittest.TestCase):
             hb1["note"], "Reviewed \u00b7 ended Dec 13, 9:46 PM \u00b7 Result Fail \u00b7 USDT and USDC counted as $1"
         )
         self.assertEqual(hb1["all_runs_link"], "All Runs")
+        self.assertEqual(hb1["all_runs_columns"], ["Run", "Result", "P&L", "Vol", "Fills", "Duration"])
         self.assertEqual(hb1["all_runs"], [RUN2_ROW, RUN1_ROW])
         self.assertEqual(cards["hummingbot"]["run"], "Run # not set")
+        self.assertEqual(cards["hummingbot"]["all_runs"], [])
 
     def test_all_runs_lists_the_only_finished_run_when_the_card_has_one(self):
         # HUD-33: one finished run still gets the All Runs link with that one row.
@@ -1021,10 +1076,11 @@ class RunSummaryTest(unittest.TestCase):
         hb1 = self.cards()["hb1"]
 
         self.assertEqual(hb1["nums"]["Duration"], "13 min")
-        self.assertEqual(hb1["all_runs"][0]["cells"][3], "13 min")
+        self.assertEqual(hb1["all_runs"][0]["cells"][4], "13 min")
 
-    def test_a_missing_or_null_duration_is_blank(self):
-        # HUD-33: null or missing duration stays blank, never estimated.
+    def test_a_missing_or_null_duration_says_not_read(self):
+        # HUD-35: a duration the review did not write is printed as not read, never blank
+        # and never worked out from start_utc and end_utc.
         self.write_hb1_trades()
         body = {**HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter-2"]}
         del body["duration"]
@@ -1036,9 +1092,31 @@ class RunSummaryTest(unittest.TestCase):
 
         hb1 = self.cards()["hb1"]
 
-        self.assertEqual(hb1["nums"]["Duration"], "")
-        self.assertEqual(hb1["all_runs"][0]["cells"][3], "")
-        self.assertEqual(hb1["all_runs"][1]["cells"][3], "")
+        self.assertEqual(hb1["nums"]["Duration"], "not read")
+        self.assertEqual(hb1["all_runs"][0]["cells"][4], "not read")
+        self.assertEqual(hb1["all_runs"][1]["cells"][4], "not read")
+
+    def test_a_spot_card_keeps_every_run_including_its_no_fill_rows(self):
+        # HUD-35: the Spot XEMM card keeps its list with the bot stopped and its 0-fill
+        # rows stay as records, each row printing its own file's result and duration.
+        for folder, body in SPOT_RUN_SUMMARIES.items():
+            self.write_summary(folder, body)
+
+        spot = self.cards()["hummingbot"]
+
+        self.assertEqual(spot["run"], "Run 4 · since Dec 13, 12:51 PM")
+        self.assertEqual(
+            spot["nums"],
+            {"P&L": "$0.0000", "Volume": "$0.0000", "Fills": "0", "Duration": "29 min"},
+        )
+        self.assertEqual(
+            spot["note"],
+            "Reviewed · ended Dec 13, 1:20 PM · Result Untested · USDT and USDC counted as $1",
+        )
+        self.assertEqual(spot["all_runs_link"], "All Runs")
+        self.assertEqual(spot["all_runs"], [SPOT4_ROW, SPOT3_ROW, SPOT2_ROW, SPOT1_ROW])
+
+
 
 
 class MoneyFormatTest(unittest.TestCase):

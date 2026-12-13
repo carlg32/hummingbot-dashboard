@@ -1248,7 +1248,8 @@ def trade_tiles(
     duration: str | None = None,
 ) -> str:
     """P&L, Volume, Fills and Duration tiles. A null P&L/volume/fills says not read;
-    duration is the summary's own text, or blank when missing, null, or a live run."""
+    duration is the summary's own text, and None keeps it blank on a live run whose
+    summary does not exist yet."""
     unread = f'<dd class="none unread">{NOT_READ}</dd>'
     if pnl is None:
         pnl_cell = unread
@@ -1257,8 +1258,12 @@ def trade_tiles(
         pnl_cell = f'<dd class="{tone}">{money(pnl, signed=True)}</dd>'
     volume_cell = unread if volume is None else f"<dd>{money(volume)}</dd>"
     fills_cell = unread if fills is None else f"<dd>{fills}</dd>"
-    # Blank, never an estimate or "not read", so a missing length is not confused with a value.
-    duration_cell = f"<dd>{html.escape(duration)}</dd>" if duration else "<dd></dd>"
+    if duration is None:
+        duration_cell = "<dd></dd>"
+    elif duration == NOT_READ:
+        duration_cell = unread
+    else:
+        duration_cell = f"<dd>{html.escape(duration)}</dd>"
     return (
         '<dl class="trade-nums">'
         f"<div><dt>P&amp;L</dt>{pnl_cell}</div>"
@@ -1301,16 +1306,18 @@ def all_runs(runs: list[dict]) -> str:
     for run in runs:
         when = run.get("start") if run.get("start") is not None else run.get("end")
         date = manila_date(when) if when is not None else f"date {NOT_READ}"
-        result = html.escape(run["result"]) if run.get("result") else f"result {NOT_READ}"
+        result = run.get("result")
+        result_cell = f"<td>{html.escape(result)}</td>" if result else f'<td class="unread">{NOT_READ}</td>'
         pnl = run.get("pnl")
         tone = "" if pnl is None else "pos" if pnl > 0 else "neg" if pnl < 0 else ""
-        duration = run.get("duration")
-        duration_cell = f"<td>{html.escape(duration)}</td>" if duration else "<td></td>"
-        # Duration also sits under the run label so a narrow card still shows it when the
-        # Duration column is folded away under 520px.
-        dur_note = f" &middot; {html.escape(duration)}" if duration else ""
+        # A run the review did not time says not read, never an estimate from its start
+        # and end times.
+        duration = run.get("duration") or NOT_READ
+        duration_cell = run_cell(duration, "unread" if duration == NOT_READ else "")
         rows.append(
-            f'<tr><th scope="row">Run {run["run"]}<small>{date} &middot; {result}{dur_note}</small></th>'
+            f'<tr><th scope="row">Run {run["run"]}<small>{date} '
+            f'<span class="dur-note">&middot; {html.escape(duration)}</span></small></th>'
+            + result_cell
             + run_cell(None if pnl is None else money(pnl, signed=True), tone)
             + run_cell(None if run.get("volume") is None else money(run["volume"]))
             + run_cell(None if run.get("fills") is None else str(run["fills"]))
@@ -1319,8 +1326,8 @@ def all_runs(runs: list[dict]) -> str:
         )
     return (
         '<details class="all-runs"><summary>All Runs</summary>'
-        '<table><thead><tr><th scope="col">Run</th><th scope="col">P&amp;L</th>'
-        '<th scope="col">Vol</th><th scope="col">Fills</th>'
+        '<table><thead><tr><th scope="col">Run</th><th scope="col">Result</th>'
+        '<th scope="col">P&amp;L</th><th scope="col">Vol</th><th scope="col">Fills</th>'
         '<th scope="col">Duration</th></tr></thead>'
         f'<tbody>{"".join(rows)}</tbody></table></details>'
     )
@@ -1354,7 +1361,12 @@ def trading_strip(trading: dict | None) -> str:
             note += " &middot; Newer fills could not be read right now"
         return (
             opening
-            + trade_tiles(trading.get("pnl"), trading.get("volume"), trading.get("fills"), trading.get("duration"))
+            + trade_tiles(
+                trading.get("pnl"),
+                trading.get("volume"),
+                trading.get("fills"),
+                trading.get("duration") or NOT_READ,
+            )
             + f'<p class="trade-asof">{note}</p>'
             + all_runs(trading.get("previous") or [])
             + "</section>"
@@ -1727,12 +1739,14 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
   cursor: pointer; width: max-content; font-size: 12.5px; font-weight: 600; color: var(--acc);
   text-decoration: underline; text-underline-offset: 3px;
 }
-.all-runs table { width: 100%; min-width: 300px; margin-top: 6px; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.all-runs table { width: 100%; min-width: max-content; margin-top: 6px; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
 .all-runs th, .all-runs td { padding: 5px 0 5px 6px; text-align: right; border-top: 1px solid var(--line); white-space: nowrap; color: var(--ink); }
 .all-runs th:first-child { padding-left: 0; text-align: left; }
 .all-runs thead th { border-top: none; font: 600 10.5px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
 .all-runs tbody th { font-weight: 650; }
 .all-runs small { display: block; font-size: 11px; font-weight: 500; color: var(--muted); }
+/* Duration also rides the run label, but only where its column is folded away below. */
+.all-runs .dur-note { display: none; }
 .all-runs td.pos { color: var(--ok); }
 .all-runs td.neg { color: var(--bad); }
 .all-runs td.unread { color: var(--muted); }
@@ -1789,11 +1803,12 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
   .trade-nums dt { font-size: 10.5px; }
   .trade-nums dd { font-size: 17px; }
   .trade-nums div:last-child dd { font-size: 15px; }
-  .all-runs table { min-width: 0; width: 100%; font-size: 11.5px; }
+  .all-runs table { min-width: max-content; width: 100%; font-size: 11.5px; }
   .all-runs th, .all-runs td { padding: 5px 0 5px 6px; }
   .all-runs small { font-size: 10.5px; }
-  /* Duration stays under the run label; the fifth column needs more width than a phone card. */
-  .all-runs th:nth-child(5), .all-runs td:nth-child(5) { display: none; }
+  /* Duration stays under the run label; its column needs more width than a phone card. */
+  .all-runs th:nth-child(6), .all-runs td:nth-child(6) { display: none; }
+  .all-runs .dur-note { display: inline; }
 }
 """
 
