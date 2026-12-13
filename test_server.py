@@ -15,8 +15,8 @@ Intents:
   (plus later one-off runs), since its first order, read-only and cached.
 - HUD-17 plan, built as HUD-19: each card with a strategy shows its Balances under
   Trading, one row per strategy venue with every non-zero asset the host bridge reads
-  from the exchange, cached for ten minutes per container and connector set, with the
-  bridge's password on stdin only and never on the page.
+  from the exchange, cached for ten minutes per container, with the bridge's password
+  on stdin only and never on the page.
 """
 
 import json
@@ -723,6 +723,7 @@ BRIDGE_TOTALS = {
     "hb1": {
         "grvt_perpetual": {"BNB": "0.12", "USDT": "128.40", "USDC": "0"},
         "lighter_perpetual": {"USDC": "96.15"},
+        "binance_perpetual": {"USDT": "50.00"},
     },
     "hummingbot": {
         "hyperliquid": {"SOL": "1.85"},
@@ -884,6 +885,8 @@ class BalancesTest(unittest.TestCase):
             [venue["account"] for venue in rows[0]["balances"]["venues"]],
             ["grvt_perpetual", "lighter_perpetual"],
         )
+        card = parse(rows).cards[0]
+        self.assertNotIn("Binance", [row[0] for row in card["balances"]["rows"]])
         self.assertEqual(rows[1]["balances"], {"state": "on-standby"})
 
     def test_a_bot_on_standby_gets_no_strip_and_no_bridge_call(self):
