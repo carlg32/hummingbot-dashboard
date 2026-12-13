@@ -38,6 +38,10 @@ Intents:
   file's P&L, volume and fills; older runs sit in a Previous Runs disclosure, hidden
   with one run; fills after the newest run ended show as "Run N+1 (live, not
   reviewed)", counted from every trade file in the container's data folder by time;
+- HUD-31: FundingPayment timestamps stored as milliseconds / 1e6 (hb1) still count
+  inside the trading window, so a perps card with no run summary matches the review
+  net P&L; millisecond rows stay as written, and payments before the first order stay
+  out in each unit.
   a card with no summary keeps today's numbers and says "Run # not set"; a null value
   reads "not read"; a bad JSON or unknown schema file is skipped and logged.
 """
@@ -567,6 +571,44 @@ class TradingNumbersTest(unittest.TestCase):
             HB1_STRATEGY_FILLS,
             [("a", 1797135601000)],
             [(1797138000000, -0.000218)],
+        )
+
+        result = server.trading_summary(self.root, "conf_perp_xemm_bnb_grvt_lighter.yml")
+
+        self.assertEqual(result["pnl"], Decimal("0.002406") + Decimal("-0.000218"))
+
+    def test_funding_timestamps_stored_as_ms_over_1e6_still_count(self):
+        # Intent: hb1 records FundingPayment.timestamp as milliseconds / 1e6
+        # (1797138 next to fills near 1797138e6 ms). Those rows must enter P&L so a
+        # perps card without a run summary matches the review's net figure.
+        self.write_hb1()
+        connection = sqlite3.connect(self.root / "data" / "conf_perp_xemm_bnb_grvt_lighter.sqlite")
+        connection.executemany(
+            "INSERT INTO FundingPayment (timestamp, amount) VALUES (?,?)",
+            [(1797138, -0.000218), (1797141.6, -0.000218)],
+        )
+        connection.commit()
+        connection.close()
+
+        result = server.trading_summary(self.root, "conf_perp_xemm_bnb_grvt_lighter.yml")
+
+        self.assertEqual(result["fills"], 4)
+        self.assertEqual(result["pnl"], Decimal("-0.029301"))
+
+    def test_funding_before_the_window_stays_out_in_each_unit(self):
+        # Intent: unit detection must not pull in funding from before the first order,
+        # whether the row is milliseconds, seconds, or milliseconds / 1e6.
+        self.settings_file("conf_perp_xemm_bnb_grvt_lighter.yml", "perp_xemm_hl_binance.py")
+        self.database(
+            "conf_perp_xemm_bnb_grvt_lighter.sqlite",
+            HB1_STRATEGY_FILLS,
+            [("a", 1797135601000)],
+            [
+                (1797135600000, -0.01),  # 1 ms before start, milliseconds
+                (1797135600, -0.01),  # 1 s before start, seconds
+                (1797135.600999, -0.01),  # just before start, milliseconds / 1e6
+                (1797138, -0.000218),  # inside the window, milliseconds / 1e6
+            ],
         )
 
         result = server.trading_summary(self.root, "conf_perp_xemm_bnb_grvt_lighter.yml")
