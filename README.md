@@ -62,7 +62,7 @@ They come from the host bridge mounted inside each bot's container, `hb_bridge.p
 
 The page service runs as root and reads the bridge's password file on the host for each fetch. The password is passed to the bridge on its standard input. It never appears on the page, in a query string, in a file, or in a log line. A result is reused for up to ten minutes for the same container, so opening the page again does not multiply the exchange calls. The amounts are as the exchanges report them, trimmed to two decimal places, with no conversion between assets.
 
-Dashboard and Accounts page requests serve the last known snapshot immediately and refresh it in the background, so a browser hit never waits on bridge, SQLite, or Docker work. Each snapshot shows how old it is. A container whose bridge keeps failing is skipped for the same ten-minute window and keeps any last good balances instead of spending the bridge timeout on every rebuild.
+Dashboard and Accounts page requests serve the last known snapshot immediately and refresh it in the background, so a browser hit never waits on bridge, SQLite, or Docker work. Each snapshot shows how old it is. A container whose bridge keeps failing is skipped for the same ten-minute window and keeps any last good balances instead of spending the bridge timeout on every rebuild. Bridge calls run one at a time across containers: several bridges started together on a busy host each ran past the bridge's time limit and all failed.
 
 A missing password file, a bridge timeout, or a bridge error with no earlier result makes that card's Balances say the balances are unavailable, while the rest of the page still loads.
 

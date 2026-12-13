@@ -1561,6 +1561,49 @@ class RailAndAccountsTest(unittest.TestCase):
 
         self.assertEqual(len(bridge.calls), 1)
 
+    def test_accounts_runs_one_bridge_at_a_time_and_still_lists_every_container(self):
+        # On the live 4-core host, five bridges started together all hit the kill timeout,
+        # so every card lost its balances.
+        totals = {
+            name: {f"binance_{name}": {"USDT": "10"}}
+            for name in ("hb1", "hb2", "hb3", "hb4", "hummingbot")
+        }
+        running = {"now": 0, "most": 0}
+        guard = threading.Lock()
+        answer = FakeBridge(totals=totals)
+
+        def bridge(argv, **kwargs):
+            with guard:
+                running["now"] += 1
+                running["most"] = max(running["most"], running["now"])
+            try:
+                time.sleep(0.05)
+                return answer(argv, **kwargs)
+            finally:
+                with guard:
+                    running["now"] -= 1
+
+        def fake_api(path):
+            return {
+                "/docker/active-containers": (
+                    200, [{"name": name, "status": "running"} for name in totals],
+                ),
+            }.get(path, (404, None))
+
+        with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server, "api_get", fake_api
+        ), mock.patch.object(server.subprocess, "run", bridge), mock.patch.object(
+            server, "instance_root", lambda name: None
+        ):
+            accounts, _note = server.build_accounts()
+
+        self.assertEqual(running["most"], 1)
+        self.assertEqual(len(answer.calls), 5)
+        self.assertEqual(
+            sorted(row["account"] for row in accounts),
+            sorted(f"binance_{name}" for name in totals),
+        )
+
     def test_handler_serves_dashboard_by_default_and_accounts_at_its_path(self):
         handler = server.Handler.__new__(server.Handler)
         seen = []
