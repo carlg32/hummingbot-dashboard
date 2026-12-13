@@ -25,7 +25,7 @@ LABELS_PATH = Path("/var/lib/openbot/bot-labels.yml")
 HIDE = {"hummingbot-api", "hummingbot-postgres", "hummingbot-broker"}
 ORDER = ["hb1", "hb2", "hb3", "hb4", "hummingbot"]
 PHASES = {"Initial Connector Test", "Live Run Test", "Production Run", "Unlabeled"}
-STYLES = {"Market making", "XEMM", "Arbitrage", "Directional", "Unlabeled"}
+STYLES = {"Market making", "XEMM", "Spot XEMM", "Perps XEMM", "Arbitrage", "Directional", "Unlabeled"}
 VENUE_NAMES = {
     "grvt": "GRVT",
     "lighter": "Lighter",
@@ -192,21 +192,33 @@ def venue_name(connector: str) -> str:
     return VENUE_NAMES.get(token, token.capitalize())
 
 
-def collect_markets(conf: Path, script_path: Path, seen: set[Path] | None = None) -> tuple[list[str], list[str], str]:
+def leg_prefix(key: str, bare: str, suffix: str) -> str | None:
+    if key == bare:
+        return ""
+    if key.endswith(suffix):
+        return key[: -len(suffix)]
+    return None
+
+
+def collect_markets(conf: Path, script_path: Path, seen: set[Path] | None = None) -> tuple[list[tuple[str, str]], str]:
+    """A connector and a pair form one leg when their keys share a prefix:
+    maker_connector with maker_trading_pair, connector_name with trading_pair.
+    Legs keep file order, which is the order the card lists them in.
+    """
     seen = seen or set()
     if script_path in seen or not script_path.is_file():
-        return [], [], ""
+        return [], ""
     seen.add(script_path)
     scalars, lists = simple_yaml(script_path)
-    connectors: list[str] = []
-    pairs: list[str] = []
+    by_prefix: dict[str, list[str]] = {}
     for key, value in scalars.items():
-        if key == "connector_name" or key.endswith("_connector"):
-            if CONNECTOR_RE.fullmatch(value):
-                connectors.append(value)
-        if key == "trading_pair" or key.endswith("_trading_pair"):
-            if PAIR_RE.fullmatch(value):
-                pairs.append(value)
+        prefix = leg_prefix(key, "connector_name", "_connector")
+        if prefix is not None and CONNECTOR_RE.fullmatch(value):
+            by_prefix.setdefault(prefix, ["", ""])[0] = value
+        prefix = leg_prefix(key, "trading_pair", "_trading_pair")
+        if prefix is not None and PAIR_RE.fullmatch(value):
+            by_prefix.setdefault(prefix, ["", ""])[1] = value
+    legs = [(connector, pair) for connector, pair in by_prefix.values()]
     script_name = scalars.get("script_file_name", "")
     if script_name and (secretish(script_name) or "/" in script_name or ".." in script_name):
         script_name = ""
@@ -214,13 +226,12 @@ def collect_markets(conf: Path, script_path: Path, seen: set[Path] | None = None
         if not item.endswith((".yml", ".yaml")):
             continue
         child = conf / "controllers" / Path(item).name
-        child_connectors, child_pairs, _child_script = collect_markets(conf, child, seen)
-        connectors.extend(child_connectors)
-        pairs.extend(child_pairs)
-    return connectors, pairs, script_name
+        child_legs, _child_script = collect_markets(conf, child, seen)
+        legs.extend(child_legs)
+    return legs, script_name
 
 
-def unique(items: list[str]) -> list[str]:
+def unique(items: list) -> list:
     result = []
     for item in items:
         if item not in result:
@@ -228,29 +239,42 @@ def unique(items: list[str]) -> list[str]:
     return result
 
 
-def active_script(root: Path | None) -> tuple[str, list[str], list[str]]:
+def one_off(settings: Path) -> bool:
+    scalars, _lists = simple_yaml(settings)
+    return scalars.get("script_file_name", "").endswith("_once.py")
+
+
+def active_script(root: Path | None) -> tuple[str, list[tuple[str, str]]]:
     if root is None:
-        return "", [], []
+        return "", []
     scripts = root / "conf" / "scripts"
     logs = root / "logs"
     if not scripts.is_dir():
-        return "", [], []
+        return "", []
     files = {path.name: path for path in scripts.glob("*.yml") if ".bak" not in path.name}
     chosen = None
+    newest = None
     if logs.is_dir():
         ordered = sorted(logs.glob("logs_*.log"), key=lambda path: path.stat().st_mtime, reverse=True)
+        # One-off checks (scripts named *_once.py, such as a position read or a close)
+        # run between strategy runs on the same bot. The card describes the bot's
+        # strategy, so they are passed over unless nothing else has run.
         for log in ordered:
             candidate = log.name[len("logs_") : -len(".log")] + ".yml"
-            if candidate in files:
+            if candidate not in files:
+                continue
+            newest = newest or files[candidate]
+            if not one_off(files[candidate]):
                 chosen = files[candidate]
                 break
+    chosen = chosen or newest
     if chosen is None:
-        return "", [], []
-    connectors, pairs, script_name = collect_markets(root / "conf", chosen)
+        return "", []
+    legs, script_name = collect_markets(root / "conf", chosen)
     shown = script_name or chosen.name
     if script_name and script_name != chosen.name:
         shown = f"{script_name} ({chosen.name})"
-    return shown, unique(connectors), unique(pairs)
+    return shown, unique(legs)
 
 
 def strategy_note(name: str) -> str:
@@ -277,7 +301,7 @@ def short(value: object) -> str:
     return text
 
 
-def extra_bot_runs(existing: set[str]) -> list[dict[str, str]]:
+def extra_bot_runs(existing: set[str]) -> list[dict]:
     try:
         status, body = api_get("/bot-orchestration/bot-runs")
     except Exception:
@@ -300,9 +324,7 @@ def extra_bot_runs(existing: set[str]) -> list[dict[str, str]]:
                 "running": short(item.get("status") or item.get("state")) or "reported",
                 "phase": "Unlabeled",
                 "style": "Unlabeled",
-                "venues": "",
-                "pairs": "",
-                "accounts": "",
+                "legs": [],
                 "wallet": "",
                 "script": "",
                 "note": "from bot runs",
@@ -341,7 +363,7 @@ def wallet_text() -> str:
     return f"{account_line}. {', '.join(unique(addresses))}"
 
 
-def build_rows() -> tuple[list[dict[str, str]], str]:
+def build_rows() -> tuple[list[dict], str]:
     status, containers = api_get("/docker/active-containers")
     if status != 200 or not isinstance(containers, list):
         raise RuntimeError("The bot list is not available from the API.")
@@ -360,7 +382,7 @@ def build_rows() -> tuple[list[dict[str, str]], str]:
     for item in visible:
         name = short(item.get("name"))
         phase, style = label_for(name, labels)
-        script, connectors, pairs = active_script(instance_root(name))
+        script, legs = active_script(instance_root(name))
         note = strategy_note(name)
         rows.append(
             {
@@ -368,9 +390,10 @@ def build_rows() -> tuple[list[dict[str, str]], str]:
                 "running": short(item.get("status")) or "unknown",
                 "phase": phase,
                 "style": style,
-                "venues": ", ".join(venue_name(item) for item in connectors),
-                "pairs": ", ".join(pairs),
-                "accounts": ", ".join(connectors),
+                "legs": [
+                    {"venue": venue_name(connector) if connector else "", "account": connector, "pair": pair}
+                    for connector, pair in legs
+                ],
                 "wallet": wallet,
                 "script": script,
                 "note": note,
@@ -383,11 +406,10 @@ def build_rows() -> tuple[list[dict[str, str]], str]:
     return rows, ""
 
 
-# A running bot is on standby when all four values read from its own settings are
-# blank. Phase, style, the running text and the wallet line are shared or labeled
-# elsewhere, so they never decide it.
-DATA_FIELDS = ("script", "venues", "pairs", "accounts")
-STYLE_CLASS = {"XEMM": "xemm", "Market making": "mm", "Arbitrage": "arb", "Directional": "dir"}
+STYLE_CLASS = {
+    "XEMM": "xemm", "Spot XEMM": "xemm", "Perps XEMM": "xemm",
+    "Market making": "mm", "Arbitrage": "arb", "Directional": "dir",
+}
 PHASE_STEP = {"Initial Connector Test": 1, "Live Run Test": 2, "Production Run": 3}
 PAGE_STYLE = """
 :root {
@@ -435,7 +457,7 @@ p { margin: 0; color: var(--soft); font-size: 14px; }
 .pill.ok { color: var(--ok); background: var(--ok-bg); }
 .pill.wait { color: var(--wait); background: var(--wait-bg); }
 .pill.other { color: var(--muted); background: var(--line); }
-.chip { padding: 2px 8px; border: 1.5px solid var(--acc); border-radius: 6px; color: var(--acc); font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+.chip { padding: 2px 8px; border: 1.5px solid var(--acc); border-radius: 6px; color: var(--acc); font-size: 12.5px; font-weight: 700; letter-spacing: .02em; white-space: nowrap; }
 h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
 .track { position: relative; display: grid; grid-template-columns: repeat(3, 1fr); margin: 0; padding: 0; list-style: none; }
 .track::before { content: ""; position: absolute; left: 16.6%; right: 16.6%; top: 6px; height: 2px; background: var(--line); }
@@ -449,15 +471,15 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .track[data-at="0"]::before { height: 0; background: none; border-top: 2px dashed var(--line); }
 .track[data-at="0"] li::before { border-style: dashed; }
 .unl { margin-top: 7px; text-align: center; font-size: 12px; color: var(--muted); }
-.route { display: flex; flex-direction: column; }
-.venue { padding: 8px 11px; border: 1px solid color-mix(in srgb, var(--acc) 35%, var(--line)); border-radius: 10px; background: color-mix(in srgb, var(--acc) 7%, var(--card)); }
-.venue b { display: block; font-size: 15.5px; font-weight: 650; color: var(--ink); }
-.venue code, .foot code { display: block; font: 11.5px/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--soft); overflow-wrap: anywhere; }
-.link { position: relative; display: flex; align-items: center; justify-content: center; height: 26px; color: var(--acc); font-size: 15px; }
-.link::before { content: ""; position: absolute; top: 0; bottom: 0; left: 50%; border-left: 2px dotted color-mix(in srgb, var(--acc) 60%, transparent); }
-.link span { position: relative; padding: 0 6px; background: var(--card); line-height: 1; }
-.pairs div { display: flex; flex-wrap: wrap; gap: 6px; }
-.pairs span { padding: 4px 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--ink); font: 600 13px/1 ui-monospace, "Cascadia Mono", Consolas, monospace; }
+.markets table { width: 100%; border-collapse: separate; border-spacing: 0 8px; margin: -8px 0; }
+.markets th { padding: 8px 11px 0 0; text-align: left; vertical-align: bottom; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.markets th + th { padding-left: 12px; }
+.markets td { --edge: color-mix(in srgb, var(--acc) 35%, var(--line)); padding: 8px 11px; vertical-align: middle; background: color-mix(in srgb, var(--acc) 7%, var(--card)); border-top: 1px solid var(--edge); border-bottom: 1px solid var(--edge); }
+.markets td:first-child { border-left: 1px solid var(--edge); border-radius: 10px 0 0 10px; overflow-wrap: anywhere; }
+.markets td:last-child { width: 1%; padding-left: 12px; border-right: 1px solid var(--edge); border-radius: 0 10px 10px 0; white-space: nowrap; }
+.markets b { display: block; font-size: 15.5px; font-weight: 650; color: var(--ink); }
+.markets code, .foot code { display: block; font: 11.5px/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--soft); overflow-wrap: anywhere; }
+.pair { display: inline-block; padding: 4px 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--ink); font: 600 13px/1 ui-monospace, "Cascadia Mono", Consolas, monospace; }
 .foot { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); }
 .standby { margin-top: 16px; padding: 18px 20px 20px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
 .sb-head { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
@@ -478,8 +500,13 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 """
 
 
-def on_standby(row: dict[str, str]) -> bool:
-    return all(not (row.get(key) or "").strip() for key in DATA_FIELDS)
+def on_standby(row: dict) -> bool:
+    """A running bot is on standby when its own settings gave no script and no venue or pair.
+
+    Phase, style, the running text and the wallet line are shared or labeled
+    elsewhere, so they never decide it.
+    """
+    return not (row.get("script") or "").strip() and not row.get("legs")
 
 
 def script_parts(value: str) -> tuple[str, str]:
@@ -491,15 +518,11 @@ def script_parts(value: str) -> tuple[str, str]:
     return text, ""
 
 
-def split_list(value: str) -> list[str]:
-    return [item.strip() for item in (value or "").split(",") if item.strip()]
-
-
-def status_pill(row: dict[str, str]) -> tuple[str, str]:
+def status_pill(row: dict) -> tuple[str, str]:
     note = (row.get("note") or "").strip()
     running = (row.get("running") or "").strip()
     if note == "bot program not started":
-        return "wait", "Program not started"
+        return "wait", "Bot has stopped"
     if note:
         return "other", note
     if not running or running.lower() in {"running", "up", "started", "healthy"}:
@@ -507,7 +530,7 @@ def status_pill(row: dict[str, str]) -> tuple[str, str]:
     return "other", running
 
 
-def bot_card(row: dict[str, str]) -> str:
+def bot_card(row: dict) -> str:
     name = html.escape(row.get("bot") or "Unknown bot")
     style = row.get("style") or "Unlabeled"
     phase = row.get("phase") or "Unlabeled"
@@ -524,23 +547,24 @@ def bot_card(row: dict[str, str]) -> str:
     if step == 0:
         parts.append('<p class="unl">Phase not labeled</p>')
     parts.append("</section>")
-    venues = split_list(row.get("venues") or "")
-    accounts = split_list(row.get("accounts") or "")
-    if venues:
-        parts.append('<section class="route"><h3>Venues</h3>')
-        for index, venue in enumerate(venues):
-            account = accounts[index] if index < len(accounts) else ""
-            parts.append(f'<div class="venue"><b>{html.escape(venue)}</b>')
+    legs = row.get("legs") or []
+    if legs:
+        parts.append(
+            '<section class="markets"><table>'
+            '<thead><tr><th scope="col">Venues</th><th scope="col">Pairs</th></tr></thead><tbody>'
+        )
+        for leg in legs:
+            venue = html.escape(leg.get("venue") or "")
+            account = leg.get("account") or ""
+            pair = leg.get("pair") or ""
+            parts.append(f"<tr><td><b>{venue}</b>")
             if account:
                 parts.append(f"<code>{html.escape(account)}</code>")
-            parts.append("</div>")
-            if index < len(venues) - 1:
-                parts.append('<div class="link"><span>&#8645;</span></div>')
-        parts.append("</section>")
-    pairs = split_list(row.get("pairs") or "")
-    if pairs:
-        chips = "".join(f"<span>{html.escape(pair)}</span>" for pair in pairs)
-        parts.append(f'<section class="pairs"><h3>Pairs</h3><div>{chips}</div></section>')
+            parts.append("</td><td>")
+            if pair:
+                parts.append(f'<span class="pair">{html.escape(pair)}</span>')
+            parts.append("</td></tr>")
+        parts.append("</tbody></table></section>")
     script, settings = script_parts(row.get("script") or "")
     if script:
         parts.append('<footer class="foot"><h3>Script</h3>')
@@ -552,7 +576,7 @@ def bot_card(row: dict[str, str]) -> str:
     return "".join(parts)
 
 
-def standby_card(rows: list[dict[str, str]]) -> str:
+def standby_card(rows: list[dict]) -> str:
     names = "".join(f"<li>{html.escape(row.get('bot') or 'Unknown bot')}</li>" for row in rows)
     return (
         '<section class="standby" aria-label="Bots on Standby">'
@@ -562,7 +586,7 @@ def standby_card(rows: list[dict[str, str]]) -> str:
     )
 
 
-def page(rows: list[dict[str, str]], problem: str) -> bytes:
+def page(rows: list[dict], problem: str) -> bytes:
     cards = [row for row in rows if not on_standby(row)]
     standby = [row for row in rows if on_standby(row)]
     wallet = next((row.get("wallet") or "" for row in rows if row.get("wallet")), "")
