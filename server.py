@@ -383,35 +383,212 @@ def build_rows() -> tuple[list[dict[str, str]], str]:
     return rows, ""
 
 
-def page(rows: list[dict[str, str]], problem: str) -> bytes:
-    columns = [
-        ("bot", "Bot"),
-        ("running", "Running"),
-        ("phase", "Phase"),
-        ("style", "Style"),
-        ("venues", "Venues"),
-        ("pairs", "Pairs"),
-        ("accounts", "Venue accounts"),
-        ("wallet", "Wallet"),
-        ("script", "Script"),
+# A running bot is on standby when all four values read from its own settings are
+# blank. Phase, style, the running text and the wallet line are shared or labeled
+# elsewhere, so they never decide it.
+DATA_FIELDS = ("script", "venues", "pairs", "accounts")
+STYLE_CLASS = {"XEMM": "xemm", "Market making": "mm", "Arbitrage": "arb", "Directional": "dir"}
+PHASE_STEP = {"Initial Connector Test": 1, "Live Run Test": 2, "Production Run": 3}
+PAGE_STYLE = """
+:root {
+  --bg: #121417; --card: #1b1e23; --line: #2c3139; --ink: #ece9e2;
+  --muted: #9d978d; --soft: #b9b3a8; --ok: #4cc38a; --ok-bg: #173327;
+  --wait: #e8ae4a; --wait-bg: #3a2c12; --idle: #6f6a63;
+  --xemm: #3fb8ae; --mm: #8d9cf2; --arb: #e3a04a; --dir: #ec7a90; --unl: #8f8a82;
+  --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.22);
+}
+* { box-sizing: border-box; }
+html { background: var(--bg); }
+body {
+  margin: 0 auto; padding: 32px 28px 44px; max-width: 1180px;
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--ink); background: var(--bg);
+}
+h1 { font: 30px/1.1 Georgia, "Times New Roman", serif; margin: 0 0 8px; }
+p { margin: 0; color: var(--soft); font-size: 14px; }
+.problem { color: #ec7a90; margin-bottom: 18px; }
+.head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 18px; margin-bottom: 24px; }
+.acct { margin-top: 7px; color: var(--muted); font-size: 13px; }
+.stats { display: flex; flex-wrap: wrap; gap: 10px; margin: 0; }
+.stats div { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 9px 16px 10px; min-width: 96px; box-shadow: var(--shadow); }
+.stats dt { font: 11px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.stats dd { margin: 3px 0 0; font: 600 30px/1.1 system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+.stats .s-ok dd { color: var(--ok); }
+.stats .s-idle dd { color: var(--muted); }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 16px; align-items: stretch; }
+.card {
+  --acc: var(--unl); position: relative; display: flex; flex-direction: column; gap: 14px;
+  min-height: 430px; padding: 16px 16px 14px; background: var(--card);
+  border: 1px solid var(--line); border-top: 5px solid var(--acc); border-radius: 14px;
+  box-shadow: var(--shadow); transition: transform .15s ease;
+}
+@media (hover: hover) and (pointer: fine) { .card:hover { transform: translateY(-2px); } }
+.card[data-style="xemm"] { --acc: var(--xemm); }
+.card[data-style="mm"] { --acc: var(--mm); }
+.card[data-style="arb"] { --acc: var(--arb); }
+.card[data-style="dir"] { --acc: var(--dir); }
+.top { display: flex; flex-direction: column; gap: 9px; }
+.card h2 { margin: 0; font: 26px/1.1 Georgia, serif; overflow-wrap: anywhere; }
+.tags { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px 3px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.pill.ok { color: var(--ok); background: var(--ok-bg); }
+.pill.wait { color: var(--wait); background: var(--wait-bg); }
+.pill.other { color: var(--muted); background: var(--line); }
+.chip { padding: 2px 8px; border: 1.5px solid var(--acc); border-radius: 6px; color: var(--acc); font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.track { position: relative; display: grid; grid-template-columns: repeat(3, 1fr); margin: 0; padding: 0; list-style: none; }
+.track::before { content: ""; position: absolute; left: 16.6%; right: 16.6%; top: 6px; height: 2px; background: var(--line); }
+.track li { position: relative; padding-top: 20px; text-align: center; font-size: 11.5px; line-height: 1.2; color: var(--muted); }
+.track li::before { content: ""; position: absolute; top: 0; left: 50%; margin-left: -7px; width: 14px; height: 14px; border: 2px solid var(--line); border-radius: 50%; background: var(--card); }
+.track[data-at="1"] li:nth-child(-n+1)::before, .track[data-at="2"] li:nth-child(-n+2)::before, .track[data-at="3"] li::before { background: var(--acc); border-color: var(--acc); }
+.track[data-at="1"] li:nth-child(1), .track[data-at="2"] li:nth-child(2), .track[data-at="3"] li:nth-child(3) { color: var(--ink); font-weight: 700; }
+.track::after { content: ""; position: absolute; left: 16.6%; top: 6px; width: 0; height: 2px; background: var(--acc); }
+.track[data-at="2"]::after { width: 33.4%; }
+.track[data-at="3"]::after { width: 66.8%; }
+.track[data-at="0"]::before { height: 0; background: none; border-top: 2px dashed var(--line); }
+.track[data-at="0"] li::before { border-style: dashed; }
+.unl { margin-top: 7px; text-align: center; font-size: 12px; color: var(--muted); }
+.route { display: flex; flex-direction: column; }
+.venue { padding: 8px 11px; border: 1px solid color-mix(in srgb, var(--acc) 35%, var(--line)); border-radius: 10px; background: color-mix(in srgb, var(--acc) 7%, var(--card)); }
+.venue b { display: block; font-size: 15.5px; font-weight: 650; color: var(--ink); }
+.venue code, .foot code { display: block; font: 11.5px/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--soft); overflow-wrap: anywhere; }
+.link { position: relative; display: flex; align-items: center; justify-content: center; height: 26px; color: var(--acc); font-size: 15px; }
+.link::before { content: ""; position: absolute; top: 0; bottom: 0; left: 50%; border-left: 2px dotted color-mix(in srgb, var(--acc) 60%, transparent); }
+.link span { position: relative; padding: 0 6px; background: var(--card); line-height: 1; }
+.pairs div { display: flex; flex-wrap: wrap; gap: 6px; }
+.pairs span { padding: 4px 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--ink); font: 600 13px/1 ui-monospace, "Cascadia Mono", Consolas, monospace; }
+.foot { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); }
+.standby { margin-top: 16px; padding: 18px 20px 20px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
+.sb-head { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+.sb-head h2 { margin: 0; font: 20px/1.15 Georgia, serif; }
+.count { display: inline-flex; align-items: center; justify-content: center; min-width: 28px; height: 24px; padding: 0 8px; border-radius: 999px; background: var(--line); color: var(--ink); font: 600 13px/1 system-ui, sans-serif; }
+.standby p { margin-bottom: 14px; }
+.standby ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px 18px; margin: 0; padding: 0; list-style: none; }
+.standby li { padding: 6px 0; border-bottom: 1px dashed var(--line); color: var(--ink); font-size: 14px; overflow-wrap: anywhere; }
+@media (max-width: 520px) {
+  body { padding: 20px 16px 32px; }
+  h1 { font-size: 25px; }
+  .head { margin-bottom: 18px; }
+  .stats div { min-width: 84px; padding: 8px 12px 9px; }
+  .stats dd { font-size: 25px; }
+  .card { min-height: 0; }
+  .standby { padding: 16px; }
+}
+"""
+
+
+def on_standby(row: dict[str, str]) -> bool:
+    return all(not (row.get(key) or "").strip() for key in DATA_FIELDS)
+
+
+def script_parts(value: str) -> tuple[str, str]:
+    """Split the stored "script.py (settings.yml)" into its two file names."""
+    text = (value or "").strip()
+    if text.endswith(")") and " (" in text:
+        head, _, tail = text.partition(" (")
+        return head, tail[:-1]
+    return text, ""
+
+
+def split_list(value: str) -> list[str]:
+    return [item.strip() for item in (value or "").split(",") if item.strip()]
+
+
+def status_pill(row: dict[str, str]) -> tuple[str, str]:
+    note = (row.get("note") or "").strip()
+    running = (row.get("running") or "").strip()
+    if note == "bot program not started":
+        return "wait", "Program not started"
+    if note:
+        return "other", note
+    if not running or running.lower() in {"running", "up", "started", "healthy"}:
+        return "ok", "Running"
+    return "other", running
+
+
+def bot_card(row: dict[str, str]) -> str:
+    name = html.escape(row.get("bot") or "Unknown bot")
+    style = row.get("style") or "Unlabeled"
+    phase = row.get("phase") or "Unlabeled"
+    step = PHASE_STEP.get(phase, 0)
+    pill_class, pill_text = status_pill(row)
+    parts = [
+        f'<article class="card" data-style="{STYLE_CLASS.get(style, "unl")}">',
+        f'<div class="top"><h2>{name}</h2><div class="tags">',
+        f'<span class="pill {pill_class}">{html.escape(pill_text)}</span>',
+        f'<span class="chip">{html.escape(style)}</span></div></div>',
+        '<section class="phase"><h3>Phase</h3>',
+        f'<ol class="track" data-at="{step}"><li>Connector test</li><li>Live run</li><li>Production</li></ol>',
     ]
-    body = []
+    if step == 0:
+        parts.append('<p class="unl">Phase not labeled</p>')
+    parts.append("</section>")
+    venues = split_list(row.get("venues") or "")
+    accounts = split_list(row.get("accounts") or "")
+    if venues:
+        parts.append('<section class="route"><h3>Venues</h3>')
+        for index, venue in enumerate(venues):
+            account = accounts[index] if index < len(accounts) else ""
+            parts.append(f'<div class="venue"><b>{html.escape(venue)}</b>')
+            if account:
+                parts.append(f"<code>{html.escape(account)}</code>")
+            parts.append("</div>")
+            if index < len(venues) - 1:
+                parts.append('<div class="link"><span>&#8645;</span></div>')
+        parts.append("</section>")
+    pairs = split_list(row.get("pairs") or "")
+    if pairs:
+        chips = "".join(f"<span>{html.escape(pair)}</span>" for pair in pairs)
+        parts.append(f'<section class="pairs"><h3>Pairs</h3><div>{chips}</div></section>')
+    script, settings = script_parts(row.get("script") or "")
+    if script:
+        parts.append('<footer class="foot"><h3>Script</h3>')
+        parts.append(f"<code>{html.escape(script)}</code>")
+        if settings:
+            parts.append(f"<code>{html.escape(settings)}</code>")
+        parts.append("</footer>")
+    parts.append("</article>")
+    return "".join(parts)
+
+
+def standby_card(rows: list[dict[str, str]]) -> str:
+    names = "".join(f"<li>{html.escape(row.get('bot') or 'Unknown bot')}</li>" for row in rows)
+    return (
+        '<section class="standby" aria-label="Bots on Standby">'
+        f'<div class="sb-head"><h2>Bots on Standby</h2><span class="count">{len(rows)}</span></div>'
+        "<p>Running, but no script, venue, pair or venue account was found.</p>"
+        f"<ul>{names}</ul></section>"
+    )
+
+
+def page(rows: list[dict[str, str]], problem: str) -> bytes:
+    cards = [row for row in rows if not on_standby(row)]
+    standby = [row for row in rows if on_standby(row)]
+    wallet = next((row.get("wallet") or "" for row in rows if row.get("wallet")), "")
+    body = ['<header class="head"><div><h1>Hummingbot bots</h1>']
+    body.append("<p>Read only. This page cannot trade, start, or stop a bot. It refreshes every 10 minutes.</p>")
+    if rows and wallet:
+        body.append(f'<p class="acct">{html.escape(wallet)}</p>')
+    body.append("</div>")
+    if rows:
+        body.append(
+            '<dl class="stats">'
+            f"<div><dt>Running</dt><dd>{len(rows)}</dd></div>"
+            f'<div class="s-ok"><dt>With data</dt><dd>{len(cards)}</dd></div>'
+            f'<div class="s-idle"><dt>On standby</dt><dd>{len(standby)}</dd></div>'
+            "</dl>"
+        )
+    body.append("</header>")
     if problem:
         body.append(f"<p class='problem'>{html.escape(problem)}</p>")
     if not rows and not problem:
         body.append("<p>No bot containers are running.</p>")
     if rows:
-        head = "".join(f"<th>{html.escape(title)}</th>" for _key, title in columns)
-        rendered = []
-        for row in rows:
-            cells = []
-            for key, _title in columns:
-                value = html.escape(row.get(key) or "—")
-                if key == "running" and row.get("note"):
-                    value += f"<br><span class='note'>{html.escape(row['note'])}</span>"
-                cells.append(f"<td>{value}</td>")
-            rendered.append("<tr>" + "".join(cells) + "</tr>")
-        body.append(f"<table><thead><tr>{head}</tr></thead><tbody>{''.join(rendered)}</tbody></table>")
+        if cards:
+            body.append('<div class="grid">' + "".join(bot_card(row) for row in cards) + "</div>")
+        if standby:
+            body.append(standby_card(standby))
     document = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -419,21 +596,9 @@ def page(rows: list[dict[str, str]], problem: str) -> bytes:
 <meta http-equiv="refresh" content="600">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Hummingbot bots</title>
-<style>
-body {{ margin: 28px; font: 16px/1.45 Georgia, serif; color: #1d1a16; background: #f4f0e8; }}
-h1 {{ font-size: 28px; margin: 0 0 6px; }}
-p {{ color: #5c564c; }}
-.problem {{ color: #8a2b2b; }}
-table {{ width: 100%; border-collapse: collapse; background: #fffdf8; }}
-th, td {{ border-bottom: 1px solid #e4dccf; text-align: left; padding: 10px 12px; vertical-align: top; }}
-th {{ font: 12px/1.2 sans-serif; letter-spacing: .05em; text-transform: uppercase; color: #6d655b; }}
-td {{ font: 15px/1.35 sans-serif; }}
-.note {{ color: #6d655b; }}
-</style>
+<style>{PAGE_STYLE}</style>
 </head>
 <body>
-<h1>Hummingbot bots</h1>
-<p>Read only. This page cannot trade, start, or stop a bot. It refreshes every 10 minutes.</p>
 {''.join(body)}
 </body>
 </html>
