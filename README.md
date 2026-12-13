@@ -1,0 +1,31 @@
+﻿# Hummingbot dashboard
+
+A private page that lists running Hummingbot bots. It is read only. It cannot place, cancel, start, or stop a trade.
+
+The page shows:
+
+- whether the container is running, and whether the bot program inside it has started
+- phase: Initial Connector Test, Live Run Test, Production Run, or Unlabeled
+- trading style: Market making, XEMM, Arbitrage, Directional, or Unlabeled
+- venues, market pairs, and venue account names
+- the account name, and the wallet only when the wallet service is connected
+
+It listens on 127.0.0.1 port 8091. It is not meant to be opened on the public internet.
+
+## How it gets the data
+
+It reads the Hummingbot API on the same machine, on port 8000. The API username and password are taken from the running hummingbot-api container when the page starts. They are not stored in this repository.
+
+Phase and style come from a labels file on the server. A sample is `bot-labels.example.yml`.
+
+Venues and pairs come from each bot's script settings. Values that look like secrets are left off the page.
+
+## Run
+
+Python 3 only. No extra packages.
+
+```
+python3 server.py
+```
+
+Then open http://127.0.0.1:8091 on that same machine.
