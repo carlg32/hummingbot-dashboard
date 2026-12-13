@@ -10,10 +10,14 @@ from __future__ import annotations
 import base64
 import html
 import json
+import logging
 import re
+import sqlite3
 import subprocess
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -38,6 +42,14 @@ VENUE_NAMES = {
 PAIR_RE = re.compile(r"^[A-Z0-9]{2,15}-[A-Z0-9]{2,15}$")
 CONNECTOR_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 SECRET_WORDS = ("password", "secret", "api_key", "private", "token", "credential", "passphrase")
+SCALE = Decimal(1_000_000)  # TradeFill price, amount and trade_fee_in_quote are stored x 10^6
+PAR_QUOTES = {"USDT", "USDC", "USD", "FDUSD", "USDE", "DAI"}
+BASE_ALIASES = {"USOL": "SOL", "UBTC": "BTC", "UETH": "ETH"}  # Hyperliquid spot names
+SQLITE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.sqlite$")
+MANILA = timezone(timedelta(hours=8))
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+TRADING_CACHE: dict[str, tuple[int, int, dict]] = {}
+logger = logging.getLogger("bot-page")
 
 
 def secretish(text: str) -> bool:
@@ -277,6 +289,237 @@ def active_script(root: Path | None) -> tuple[str, list[tuple[str, str]]]:
     return shown, unique(legs)
 
 
+def settings_name(shown_script: str) -> str:
+    """The settings file behind the card's script line, which names its SQLite file."""
+    shown, settings = script_parts(shown_script)
+    if settings:
+        return settings
+    if shown.endswith((".yml", ".yaml")):
+        return shown
+    return ""
+
+
+def sqlite_path(root: Path, settings: str) -> Path | None:
+    """The data file Hummingbot keeps for one settings file. Only a plain file name can
+    name it, so a value from a page request never reaches a path."""
+    name = Path(settings).name
+    for suffix in (".yml", ".yaml"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    file_name = name + ".sqlite"
+    if not SQLITE_NAME_RE.fullmatch(file_name):
+        return None
+    return root / "data" / file_name
+
+
+def read_trade_file(path: Path) -> dict:
+    """One strategy file's fills, funding rows and first order.
+
+    The connection is read-only, refuses writes and closes in finally. A writing bot
+    waits up to 1 s for the read, and this page never opens a file it did not find.
+    """
+    connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+    try:
+        connection.execute("PRAGMA query_only = 1")
+        fills = connection.execute(
+            "SELECT timestamp, market, base_asset, quote_asset, trade_type, price, amount,"
+            " COALESCE(trade_fee_in_quote, 0) FROM TradeFill ORDER BY timestamp"
+        ).fetchall()
+        funding = connection.execute("SELECT timestamp, amount FROM FundingPayment").fetchall()
+        first_order = connection.execute('SELECT MIN(creation_timestamp) FROM "Order"').fetchone()[0]
+    finally:
+        connection.close()
+    return {"fills": fills, "funding": funding, "first_order": first_order}
+
+
+def cached_trade_file(path: Path) -> dict | None:
+    """A file's reading, reused until its size or modified time changes."""
+    if not path.is_file():
+        return None
+    stat = path.stat()
+    cached = TRADING_CACHE.get(str(path))
+    if cached is not None and cached[0] == stat.st_size and cached[1] == stat.st_mtime_ns:
+        return cached[2]
+    data = read_trade_file(path)
+    TRADING_CACHE[str(path)] = (stat.st_size, stat.st_mtime_ns, data)
+    return data
+
+
+def one_off_settings_files(root: Path) -> list[Path]:
+    """Settings files on the bot whose script is a one-off run, such as a close-out."""
+    folder = root / "conf" / "scripts"
+    if not folder.is_dir():
+        return []
+    found = []
+    for path in sorted(folder.glob("*.yml")):
+        if ".bak" in path.name:
+            continue
+        try:
+            if one_off(path):
+                found.append(path)
+        except OSError:
+            continue
+    return found
+
+
+def summarize_trades(readings: list[dict], start: int | None) -> dict:
+    """P&L, volume and fills from the counted TradeFill rows.
+
+    A fill counts when its quote is treated as $1 and it happened at or after the
+    strategy's first order. Holdings are netted per asset across venues and marked at
+    that asset's last fill price; funding payments are added to P&L.
+    """
+    cash = fees = funding = volume = Decimal(0)
+    held: dict[str, Decimal] = {}
+    last_price: dict[str, tuple[int, Decimal]] = {}
+    count = excluded = 0
+    last_fill = None
+    for reading in readings:
+        for timestamp, amount in reading["funding"]:
+            if start is not None and timestamp is not None and timestamp < start:
+                continue
+            funding += Decimal(str(amount or 0))
+        for row in reading["fills"]:
+            timestamp, _market, base, quote, side, price, quantity, fee = row
+            if start is not None and timestamp is not None and timestamp < start:
+                continue
+            if (quote or "").upper() not in PAR_QUOTES:
+                excluded += 1
+                continue
+            side = (side or "").upper()
+            if side not in {"BUY", "SELL"}:
+                continue
+            price_decimal = Decimal(str(price)) / SCALE
+            amount_decimal = Decimal(str(quantity)) / SCALE
+            fee_decimal = Decimal(str(fee)) / SCALE
+            asset = BASE_ALIASES.get((base or "").upper(), (base or "").upper())
+            notional = price_decimal * amount_decimal
+            volume += notional
+            fees += fee_decimal
+            if side == "SELL":
+                cash += notional
+                held[asset] = held.get(asset, Decimal(0)) - amount_decimal
+            else:
+                cash -= notional
+                held[asset] = held.get(asset, Decimal(0)) + amount_decimal
+            moment = int(timestamp) if timestamp is not None else 0
+            known = last_price.get(asset)
+            if known is None or moment >= known[0]:
+                last_price[asset] = (moment, price_decimal)
+            count += 1
+            last_fill = moment if last_fill is None else max(last_fill, moment)
+    marked = sum(
+        (quantity * last_price[asset][1] for asset, quantity in held.items() if asset in last_price),
+        Decimal(0),
+    )
+    return {
+        "pnl": cash - fees + funding + marked,
+        "volume": volume,
+        "fills": count,
+        "excluded": excluded,
+        "last_fill": last_fill,
+    }
+
+
+def trading_summary(root: Path | None, settings: str) -> dict:
+    """The numbers for one card, or a state that keeps the rest of the page loading."""
+    empty = {"state": "empty", "excluded": 0}
+    if root is None or not settings:
+        return empty
+    try:
+        strategy_file = sqlite_path(root, settings)
+        if strategy_file is None:
+            return empty
+        strategy = cached_trade_file(strategy_file)
+        if strategy is None:
+            return empty
+        start = strategy["first_order"]
+        if start is None:
+            fill_times = [int(row[0]) for row in strategy["fills"] if row[0] is not None]
+            start = min(fill_times) if fill_times else None
+        readings = [strategy]
+        for settings_file in one_off_settings_files(root):
+            one_off_file = sqlite_path(root, settings_file.name)
+            if one_off_file is None or one_off_file == strategy_file:
+                continue
+            reading = cached_trade_file(one_off_file)
+            if reading is not None:
+                readings.append(reading)
+        summary = summarize_trades(readings, start)
+    except Exception as exc:  # a locked or damaged file costs this strip, not the page
+        logger.warning("trading numbers unavailable: %s", type(exc).__name__)
+        return {"state": "unavailable", "excluded": 0}
+    if not summary["fills"]:
+        return {"state": "empty", "excluded": summary["excluded"]}
+    return {"state": "ok", "start": start, **summary}
+
+
+def manila_time(milliseconds: int) -> str:
+    moment = datetime.fromtimestamp(milliseconds / 1000, tz=MANILA)
+    hour = moment.hour % 12 or 12
+    half = "AM" if moment.hour < 12 else "PM"
+    return f"{MONTHS[moment.month - 1]} {moment.day}, {hour}:{moment.minute:02d} {half}"
+
+
+def money(value: Decimal, signed: bool = False) -> str:
+    """Under $1 keeps four decimals, under $10,000 two, and larger sums whole dollars."""
+    magnitude = abs(value)
+    if magnitude < 1:
+        digits = f"{magnitude:,.4f}"
+    elif magnitude < 10_000:
+        digits = f"{magnitude:,.2f}"
+    else:
+        digits = f"{magnitude:,.0f}"
+    if value < 0:
+        return "\u2212$" + digits
+    if signed and value > 0:
+        return "+$" + digits
+    return "$" + digits
+
+
+def trading_strip(trading: dict | None) -> str:
+    state = (trading or {}).get("state") or "empty"
+    opening = '<section class="trading" aria-label="Trading numbers">'
+    if state == "unavailable":
+        return (
+            opening
+            + '<h3>Trading</h3><p class="trade-asof trade-unavailable">'
+            "Trading numbers unavailable right now</p></section>"
+        )
+    excluded = (trading or {}).get("excluded") or 0
+    excluded_note = ""
+    if excluded:
+        plural = "s" if excluded != 1 else ""
+        excluded_note = f" &middot; {excluded} fill{plural} in another quote left out"
+    if state != "ok":
+        return (
+            opening
+            + "<h3>Trading</h3>"
+            '<dl class="trade-nums"><div><dt>P&amp;L</dt><dd class="none">&mdash;</dd></div>'
+            '<div><dt>Volume</dt><dd class="none">&mdash;</dd></div>'
+            '<div><dt>Fills</dt><dd class="none">0</dd></div></dl>'
+            f'<p class="trade-asof">No fills recorded since this strategy started{excluded_note}</p>'
+            "</section>"
+        )
+    start = trading.get("start")
+    heading = "Trading" + (f" &middot; since {manila_time(start)}" if start else "")
+    pnl = trading["pnl"]
+    tone = "pos" if pnl > 0 else "neg" if pnl < 0 else "none"
+    last_fill = trading.get("last_fill")
+    as_of = f"Last fill {manila_time(last_fill)}" if last_fill else "No fill recorded"
+    as_of += " &middot; USDT and USDC counted as $1"
+    return (
+        opening
+        + f"<h3>{heading}</h3>"
+        '<dl class="trade-nums">'
+        f'<div><dt>P&amp;L</dt><dd class="{tone}">{money(pnl, signed=True)}</dd></div>'
+        f'<div><dt>Volume</dt><dd>{money(trading["volume"])}</dd></div>'
+        f'<div><dt>Fills</dt><dd>{trading["fills"]}</dd></div></dl>'
+        f'<p class="trade-asof">{as_of}{excluded_note}</p></section>'
+    )
+
+
 def strategy_note(name: str) -> str:
     result = subprocess.run(
         [DOCKER, "top", name, "-eo", "pid,cmd"],
@@ -382,7 +625,8 @@ def build_rows() -> tuple[list[dict], str]:
     for item in visible:
         name = short(item.get("name"))
         phase, style = label_for(name, labels)
-        script, legs = active_script(instance_root(name))
+        root = instance_root(name)
+        script, legs = active_script(root)
         note = strategy_note(name)
         rows.append(
             {
@@ -397,6 +641,7 @@ def build_rows() -> tuple[list[dict], str]:
                 "wallet": wallet,
                 "script": script,
                 "note": note,
+                "trading": trading_summary(root, settings_name(script)),
             }
         )
     rows.extend(extra_bot_runs({row["bot"] for row in rows}))
@@ -415,7 +660,7 @@ PAGE_STYLE = """
 :root {
   --bg: #121417; --card: #1b1e23; --line: #2c3139; --ink: #ece9e2;
   --muted: #9d978d; --soft: #b9b3a8; --ok: #4cc38a; --ok-bg: #173327;
-  --wait: #e8ae4a; --wait-bg: #3a2c12; --idle: #6f6a63;
+  --wait: #e8ae4a; --wait-bg: #3a2c12; --idle: #6f6a63; --bad: #ec7a90;
   --xemm: #3fb8ae; --mm: #8d9cf2; --arb: #e3a04a; --dir: #ec7a90; --unl: #8f8a82;
   --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.22);
 }
@@ -470,6 +715,15 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .track[data-at="3"]::after { width: 66.8%; }
 .track[data-at="0"]::before { height: 0; background: none; border-top: 2px dashed var(--line); }
 .track[data-at="0"] li::before { border-style: dashed; }
+.trade-nums { display: grid; grid-template-columns: 1.25fr 1fr .7fr; gap: 8px; margin: 0; }
+.trade-nums div { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 7px 9px 8px; }
+.trade-nums dt { font: 600 10.5px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.trade-nums dd { margin: 3px 0 0; font: 600 19px/1.15 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); white-space: nowrap; }
+.trade-nums dd.pos { color: var(--ok); }
+.trade-nums dd.neg { color: var(--bad); }
+.trade-nums dd.none { color: var(--muted); }
+.trade-asof { margin-top: 7px; font-size: 12px; color: var(--muted); }
+.trade-unavailable { border: 1px dashed var(--line); border-radius: 10px; padding: 9px 10px; }
 .unl { margin-top: 7px; text-align: center; font-size: 12px; color: var(--muted); }
 .markets table { width: 100%; border-collapse: separate; border-spacing: 0 8px; margin: -8px 0; }
 .markets th { padding: 8px 11px 0 0; text-align: left; vertical-align: bottom; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
@@ -551,6 +805,7 @@ def bot_card(row: dict) -> str:
         f'<article class="card" data-style="{STYLE_CLASS.get(style, "unl")}">',
         f'<div class="top"><h2{title_attr}>{html.escape(title)}</h2><div class="tags">',
         f'<span class="pill {pill_class}">{html.escape(pill_text)}</span></div></div>',
+        trading_strip(row.get("trading")),
         '<section class="phase"><h3>Phase</h3>',
         f'<ol class="track" data-at="{step}"><li>Connector test</li><li>Live run</li><li>Production</li></ol>',
     ]
