@@ -1360,6 +1360,23 @@ class BalancesTest(unittest.TestCase):
         self.assertEqual(argv[start : start + 4], ["timeout", "-s", "KILL", str(server.BRIDGE_KILL_AFTER)])
         self.assertLess(server.BRIDGE_KILL_AFTER, server.BRIDGE_TIMEOUT)
 
+    def test_bridge_kill_window_leaves_headroom_for_a_full_exchange_sweep(self):
+        # HUD-38: live host sweeps often need 16-22s; a 20s kill blanked balances after restart.
+        self.assertGreaterEqual(server.BRIDGE_KILL_AFTER, 40)
+        self.assertLess(server.BRIDGE_KILL_AFTER, server.BRIDGE_TIMEOUT)
+        self.assertGreaterEqual(server.BRIDGE_TIMEOUT - server.BRIDGE_KILL_AFTER, 5)
+
+    def test_a_nonzero_bridge_exit_logs_rc_without_stdout(self):
+        # HUD-38: diagnose kills (rc 137) from the log without printing amounts or secrets.
+        bridge = FakeBridge(fail="exit")
+        with self.assertLogs("bot-page", level="WARNING") as logged:
+            balances = self.fetch(bridge)
+        self.assertEqual(balances, {"state": "unavailable"})
+        joined = "\n".join(logged.output)
+        self.assertIn("bridge failed for hb1: rc=1", joined)
+        self.assertNotIn("hunter2", joined)
+        self.assertNotIn("login failed", joined)
+
     def test_the_card_keeps_only_the_connectors_its_strategy_names(self):
         bridge = FakeBridge()
 
