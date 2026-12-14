@@ -1672,7 +1672,6 @@ p { margin: 0; color: var(--soft); font-size: 14px; }
 .total-balance {
   margin: 0 0 22px; padding: 16px 20px 18px; background: var(--card);
   border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow);
-  max-width: 420px;
 }
 .total-balance .tb-label {
   margin: 0; font: 600 12px/1.2 system-ui, sans-serif; letter-spacing: .08em;
@@ -2127,9 +2126,7 @@ def accounts_body(accounts: list[dict], problem: str, built_at: float | None = N
             '<section class="total-balance" aria-label="Total balance">'
             '<p class="tb-label">Total Balance</p>'
             f'<p class="tb-value">{html.escape(money(grand))}</p>'
-            '<p class="tb-note">USDT equivalent across connected accounts. '
-            "Stables count as $1; other assets use each bot's latest fill price in a stable quote. "
-            "Amounts under $1 stay in the total and stay off each pie.</p>"
+            '<p class="tb-note">USDT equivalent across connected accounts.</p>'
             "</section>"
         )
     if problem:
