@@ -1660,6 +1660,10 @@ p { margin: 0; color: var(--soft); font-size: 14px; }
 .problem { color: #ec7a90; margin-bottom: 18px; }
 .head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 18px; margin-bottom: 24px; }
 .acct-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); gap: 16px; align-items: stretch; }
+/* Total Balance takes the first account column and the first account card starts the
+   next row; 6px margin plus the 16px grid row gap keeps the 22px gap it had above them. */
+.acct-grid > .total-balance { grid-column: 1; margin-bottom: 6px; }
+.acct-grid > .total-balance + .acct-card { grid-column: 1; }
 .acct-card {
   display: flex; flex-direction: column; gap: 12px; min-height: 180px;
   padding: 16px 16px 14px; background: var(--card); border: 1px solid var(--line);
@@ -1670,7 +1674,7 @@ p { margin: 0; color: var(--soft); font-size: 14px; }
 .acct-id code { font: 12px/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--muted); }
 .acct { margin-top: 7px; color: var(--muted); font-size: 13px; }
 .total-balance {
-  margin: 0 0 22px; padding: 16px 20px 18px; background: var(--card);
+  margin: 0; padding: 16px 20px 18px; background: var(--card);
   border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow);
 }
 .total-balance .tb-label {
@@ -2122,13 +2126,6 @@ def accounts_body(accounts: list[dict], problem: str, built_at: float | None = N
             ),
             Decimal(0),
         )
-        body.append(
-            '<section class="total-balance" aria-label="Total balance">'
-            '<p class="tb-label">Total Balance</p>'
-            f'<p class="tb-value">{html.escape(money(grand))}</p>'
-            '<p class="tb-note">USDT equivalent across connected accounts.</p>'
-            "</section>"
-        )
     if problem:
         body.append(f"<p class='problem'>{html.escape(problem)}</p>")
     if not accounts and not problem:
@@ -2136,6 +2133,11 @@ def accounts_body(accounts: list[dict], problem: str, built_at: float | None = N
     if accounts:
         body.append(
             '<div class="acct-grid">'
+            '<section class="total-balance" aria-label="Total balance">'
+            '<p class="tb-label">Total Balance</p>'
+            f'<p class="tb-value">{html.escape(money(grand))}</p>'
+            '<p class="tb-note">USDT equivalent across connected accounts.</p>'
+            "</section>"
             + "".join(account_card(row) for row in accounts)
             + "</div>"
         )
