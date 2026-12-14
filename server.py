@@ -69,8 +69,11 @@ SETTINGS_STEM_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 QUOTE_NOTE = "USDT and USDC counted as $1"
 BRIDGE_PASSWORD = Path("/etc/hummingbot-bridge/password")
 BRIDGE_SCRIPT = "/home/hummingbot/hb_bridge.py"  # mounted into every bot container
-BRIDGE_TIMEOUT = 25
-BRIDGE_KILL_AFTER = 20  # ends the bridge inside the container before the client gives up
+# One balances run decrypts every connector and asks every exchange. On the live host that
+# often needs 16-22s; a 20s inner kill left every card blank after a restart (HUD-38).
+# Keep the client timeout a few seconds above the kill so docker exec is reaped cleanly.
+BRIDGE_TIMEOUT = 55
+BRIDGE_KILL_AFTER = 45  # ends the bridge inside the container before the client gives up
 BALANCE_TTL = 600.0
 # After a bridge failure, skip that container until this elapses (and keep last good data).
 BRIDGE_FAIL_BACKOFF = 600.0
@@ -1005,25 +1008,50 @@ def bridge_balances(container: str) -> dict:
     if not CONTAINER_RE.fullmatch(container):
         raise BridgeError("name refused")
     password = bridge_password()
-    with BRIDGE_SLOT:
-        result = subprocess.run(
-            [
-                DOCKER, "exec", "-i", container,
-                "timeout", "-s", "KILL", str(BRIDGE_KILL_AFTER),
-                "python3", BRIDGE_SCRIPT, "balances",
-            ],
-            input=password + "\n",
-            text=True,
-            capture_output=True,
-            timeout=BRIDGE_TIMEOUT,
+    started = time.monotonic()
+    try:
+        with BRIDGE_SLOT:
+            result = subprocess.run(
+                [
+                    DOCKER, "exec", "-i", container,
+                    "timeout", "-s", "KILL", str(BRIDGE_KILL_AFTER),
+                    "python3", BRIDGE_SCRIPT, "balances",
+                ],
+                input=password + "\n",
+                text=True,
+                capture_output=True,
+                timeout=BRIDGE_TIMEOUT,
+            )
+    except subprocess.TimeoutExpired:
+        # Client-side ceiling; the inner kill should normally fire first.
+        logger.warning(
+            "bridge client timeout for %s after %.1fs",
+            container,
+            time.monotonic() - started,
         )
+        raise BridgeError("bridge timeout")
+    elapsed = time.monotonic() - started
     if result.returncode != 0:
+        # rc 137 = SIGKILL from the inner timeout; never log stdout/stderr (may hold amounts).
+        logger.warning(
+            "bridge failed for %s: rc=%s after %.1fs",
+            container,
+            result.returncode,
+            elapsed,
+        )
         raise BridgeError("bridge failed")
     try:
         body = json.loads(result.stdout or "")
     except json.JSONDecodeError:
+        logger.warning(
+            "bridge gave no JSON for %s after %.1fs (stdout %s bytes)",
+            container,
+            elapsed,
+            len(result.stdout or ""),
+        )
         raise BridgeError("bridge gave no JSON")
     if not isinstance(body, dict) or body.get("ok") is not True or not isinstance(body.get("balances"), dict):
+        logger.warning("bridge reported an error for %s after %.1fs", container, elapsed)
         raise BridgeError("bridge reported an error")
     return body["balances"]
 
