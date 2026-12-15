@@ -1056,6 +1056,57 @@ def bridge_balances(container: str) -> dict:
     return body["balances"]
 
 
+def bridge_connectors(container: str) -> list[str]:
+    """The connector key files the bridge lists with its password-free connectors command."""
+    if not CONTAINER_RE.fullmatch(container):
+        raise BridgeError("name refused")
+    started = time.monotonic()
+    try:
+        with BRIDGE_SLOT:
+            result = subprocess.run(
+                [
+                    DOCKER, "exec", "-i", container,
+                    "timeout", "-s", "KILL", str(BRIDGE_KILL_AFTER),
+                    "python3", BRIDGE_SCRIPT, "connectors",
+                ],
+                input="",
+                text=True,
+                capture_output=True,
+                timeout=BRIDGE_TIMEOUT,
+            )
+    except subprocess.TimeoutExpired:
+        logger.warning(
+            "bridge connectors timeout for %s after %.1fs",
+            container,
+            time.monotonic() - started,
+        )
+        raise BridgeError("bridge timeout")
+    elapsed = time.monotonic() - started
+    if result.returncode != 0:
+        logger.warning(
+            "bridge connectors failed for %s: rc=%s after %.1fs",
+            container,
+            result.returncode,
+            elapsed,
+        )
+        raise BridgeError("bridge failed")
+    try:
+        body = json.loads(result.stdout or "")
+    except json.JSONDecodeError:
+        logger.warning(
+            "bridge connectors gave no JSON for %s after %.1fs (stdout %s bytes)",
+            container,
+            elapsed,
+            len(result.stdout or ""),
+        )
+        raise BridgeError("bridge gave no JSON")
+    connectors = body.get("connectors") if isinstance(body, dict) else None
+    if not isinstance(body, dict) or body.get("ok") is not True or not isinstance(connectors, list):
+        logger.warning("bridge connectors reported an error for %s after %.1fs", container, elapsed)
+        raise BridgeError("bridge reported an error")
+    return [item for item in connectors if isinstance(item, str)]
+
+
 def connector_assets(assets: object) -> tuple[list[tuple[str, str]], bool]:
     """Non-zero asset totals from one bridge connector map, or unavailable when missing."""
     if not isinstance(assets, dict):
@@ -1077,14 +1128,30 @@ def fetch_balances(
 
     Only base and quote assets named by the strategy pairs are kept, so leftover wallet
     dust (other coins the account holds) never reaches the card. A strategy connector
-    the answer leaves out was refused by its exchange, such as a failed login or a rate
-    limit, so it reads as unavailable instead of as an empty wallet.
+    with no key file on the host reads as keyless, and one whose key file exists but is
+    missing from the answer reads as unavailable instead of as an empty wallet.
     """
     reported = cached_bridge_balances(container)
     fetched_at = (BALANCE_CACHE.get(container) or (None, None))[0]
     traded = pair_assets(pairs)
+    # Only a missing connector needs the password-free key-file list to tell a keyless
+    # venue from an exchange refusal; otherwise balances stays the one bridge call.
+    key_files = None
+    if any(connector not in reported for connector in connectors):
+        try:
+            key_files = set(bridge_connectors(container))
+        except Exception as exc:
+            logger.warning("connector key files unavailable for %s: %s", container, type(exc).__name__)
     venues = []
     for connector in connectors:
+        if connector not in reported and key_files is not None and connector not in key_files:
+            venues.append(
+                {
+                    "venue": venue_name(connector), "account": connector, "assets": [],
+                    "unavailable": True, "no_keys": True,
+                }
+            )
+            continue
         clean, unavailable = connector_assets(reported.get(connector))
         if unavailable:
             venues.append(
@@ -1097,17 +1164,30 @@ def fetch_balances(
     return {"state": "ok", "venues": venues, "fetched_at": fetched_at}
 
 
-def accounts_from_reported(reported: dict, bot: str, fetched_at: float | None = None) -> list[dict]:
-    """Every connector the bridge decrypted for one container, with all non-zero assets.
+def accounts_from_reported(
+    reported: dict,
+    bot: str,
+    fetched_at: float | None = None,
+    key_files: list[str] | None = None,
+) -> list[dict]:
+    """Every connector key file for one container, with all non-zero assets.
 
     The Accounts page lists connected Hummingbot venue accounts, so dust is kept and the
-    pair filter used on bot cards is not applied here.
+    pair filter used on bot cards is not applied here. Key files the balances answer
+    leaves out are listed as unavailable.
     """
-    rows = []
-    for connector, assets in reported.items():
+    connectors: list[str] = []
+    for connector in list(key_files or []) + list(reported):
         if not isinstance(connector, str) or not CONNECTOR_RE.fullmatch(connector):
             continue
-        clean, unavailable = connector_assets(assets)
+        if connector not in connectors:
+            connectors.append(connector)
+    rows = []
+    for connector in connectors:
+        if connector in reported:
+            clean, unavailable = connector_assets(reported[connector])
+        else:
+            clean, unavailable = [], True
         rows.append(
             {
                 "venue": venue_name(connector),
@@ -1241,18 +1321,22 @@ def balances_strip(balances: dict | None) -> str:
         return opening + '<h3>Balances</h3><p class="bal-asof">No strategy venue to ask</p></section>'
     if state == "unavailable":
         return opening + '<h3>Balances</h3><p class="bal-unavailable">Balances unavailable right now</p></section>'
-    venues = [
-        venue
-        for venue in (balances.get("venues") or [])
-        if venue.get("assets") or venue.get("unavailable")
-    ]
+    venues = list(balances.get("venues") or [])
     if not venues:
         return opening + '<h3>Balances</h3><p class="bal-asof">No non-zero balances reported</p></section>'
     rows = []
     for venue in venues:
         label = html.escape(venue.get("venue") or "Venue")
+        if venue.get("no_keys"):
+            rows.append(
+                f'<div class="bal-row"><dt>{label}</dt><dd class="bal-none">No keys on this host</dd></div>'
+            )
+            continue
         if venue.get("unavailable"):
             rows.append(f'<div class="bal-row"><dt>{label}</dt><dd class="bal-none">Unavailable</dd></div>')
+            continue
+        if not venue.get("assets"):
+            rows.append(f'<div class="bal-row"><dt>{label}</dt><dd class="bal-none">no balance</dd></div>')
             continue
         assets = " &middot; ".join(
             f"{html.escape(amount)} {html.escape(symbol)}" for symbol, amount in venue["assets"]
@@ -1598,10 +1682,20 @@ def build_accounts() -> tuple[list[dict], str]:
         try:
             reported = cached_bridge_balances(name)
             fetched_at = (BALANCE_CACHE.get(name) or (None, None))[0]
-            return accounts_from_reported(reported, name, fetched_at=fetched_at)
         except Exception as exc:  # one container's bridge failure never blanks the whole page
             logger.warning("accounts balances unavailable for %s: %s", name, type(exc).__name__)
+            reported = None
+            fetched_at = None
+        try:
+            key_files = bridge_connectors(name)
+        except Exception as exc:
+            logger.warning("accounts connector key files unavailable for %s: %s", name, type(exc).__name__)
+            key_files = None
+        if reported is None and not key_files:
             return []
+        return accounts_from_reported(
+            reported or {}, name, fetched_at=fetched_at, key_files=key_files
+        )
 
     collected: list[dict] = []
     workers = min(8, max(1, len(names)))
