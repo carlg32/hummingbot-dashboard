@@ -31,6 +31,8 @@ PORT = 8091
 API_BASE = "http://127.0.0.1:8000"
 DOCKER = "/usr/bin/docker"
 LABELS_PATH = Path("/var/lib/openbot/bot-labels.yml")
+# Account labels are a separate schema-1 file maintained by labelctl.py; the page only reads it.
+ACCOUNT_LABELS_PATH = Path("/var/lib/openbot/account-labels/labels.yml")
 HIDE = {"hummingbot-api", "hummingbot-postgres", "hummingbot-broker"}
 ORDER = ["hb1", "hb2", "hb3", "hb4", "hummingbot"]
 PHASES = {"Initial Connector Test", "Live Run Test", "Production Run", "Unlabeled"}
@@ -39,11 +41,14 @@ VENUE_NAMES = {
     "grvt": "GRVT",
     "lighter": "Lighter",
     "binance": "Binance",
+    "kucoin": "KuCoin",
     "hyperliquid": "Hyperliquid",
     "dydx": "dYdX",
     "evedex": "Evedex",
     "derive": "Derive",
 }
+NETWORK_SHORT = {"ethereum": "eth", "solana": "sol", "avalanche": "avax"}
+ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{8,}$")
 PAIR_RE = re.compile(r"^[A-Z0-9]{2,15}-[A-Z0-9]{2,15}$")
 CONNECTOR_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 SECRET_WORDS = ("password", "secret", "api_key", "private", "token", "credential", "passphrase")
@@ -203,6 +208,192 @@ def label_for(name: str, labels: dict[str, dict[str, str]]) -> tuple[str, str]:
     phase = item.get("phase") if item.get("phase") in PHASES else "Unlabeled"
     style = item.get("style") if item.get("style") in STYLES else "Unlabeled"
     return phase or "Unlabeled", style or "Unlabeled"
+
+
+ACCOUNT_LABEL_KEYS = {
+    "id", "name", "connector", "email", "acct_type", "sub_name", "purpose",
+    "wallet", "network", "note", "secret_file", "bots", "default", "updated_utc",
+}
+
+
+def yaml_scalar(raw: str) -> object:
+    text = raw.strip()
+    if text in {"", "''", '\"\"'}:
+        return ""
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '\"'}:
+        if text[0] == '"':
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                return text[1:-1]
+        return text[1:-1].replace("''", "'")
+    lowered = text.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    if lowered in {"null", "~"}:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return text
+
+
+def parse_account_labels_yaml(text: str) -> dict:
+    """The flat schema-1 label file: top-level keys and an accounts list of scalar maps.
+
+    The page runs with Python only, so this reads the shape labelctl.py writes instead of
+    importing a YAML library. Nested lists (bots) and unknown keys are ignored.
+    """
+    data: dict = {"schema": None, "accounts": []}
+    current: dict | None = None
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        line = raw.rstrip()
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0 and not stripped.startswith("- "):
+            if ":" not in stripped:
+                continue
+            key, _, value = stripped.partition(":")
+            key = key.strip()
+            if key == "accounts":
+                data["accounts"] = []
+                current = None
+            else:
+                data[key] = yaml_scalar(value)
+            continue
+        if stripped.startswith("- "):
+            item = stripped[2:]
+            if ":" not in item:
+                continue
+            key = item.split(":", 1)[0].strip()
+            if key not in ACCOUNT_LABEL_KEYS:
+                continue
+            current = {}
+            data["accounts"].append(current)
+            k, _, v = item.partition(":")
+            current[k.strip()] = yaml_scalar(v)
+            continue
+        if current is not None and ":" in stripped:
+            key, _, value = stripped.partition(":")
+            key = key.strip()
+            if key in ACCOUNT_LABEL_KEYS:
+                current[key] = yaml_scalar(value)
+    return data
+
+
+def load_account_labels() -> list[dict]:
+    """Account label rows from labels.yml, or none when the file is missing or unusable."""
+    try:
+        if not ACCOUNT_LABELS_PATH.exists():
+            return []
+        parsed = parse_account_labels_yaml(ACCOUNT_LABELS_PATH.read_text(encoding="utf-8"))
+    except OSError:
+        return []
+    if not isinstance(parsed, dict) or parsed.get("schema") != 1:
+        return []
+    rows = parsed.get("accounts")
+    if not isinstance(rows, list):
+        return []
+    clean: list[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        connector = str(row.get("connector") or "").strip()
+        if not connector:
+            continue
+        acct_type = str(row.get("acct_type") or "main").strip().lower()
+        purpose = str(row.get("purpose") or "bot").strip().lower()
+        if acct_type not in {"main", "sub"}:
+            acct_type = "main"
+        if purpose not in {"bot", "vault"}:
+            purpose = "bot"
+        default = row.get("default") is True and purpose != "vault"
+        clean.append(
+            {
+                "id": str(row.get("id") or "").strip(),
+                "name": str(row.get("name") or "").strip(),
+                "connector": connector,
+                "email": str(row.get("email") or "").strip(),
+                "acct_type": acct_type,
+                "sub_name": str(row.get("sub_name") or "").strip(),
+                "purpose": purpose,
+                "wallet": str(row.get("wallet") or "").strip(),
+                "network": str(row.get("network") or "").strip().lower(),
+                "note": str(row.get("note") or "").strip(),
+                "secret_file": str(row.get("secret_file") or "").strip(),
+                "default": default,
+            }
+        )
+    return clean
+
+
+def match_account_label(connector: str, labels: list[dict]) -> dict | None:
+    """The default row for a connector, else its single non-default row; never a guess."""
+    if not connector:
+        return None
+    candidates = [row for row in labels if row.get("connector") == connector]
+    defaults = [row for row in candidates if row.get("default")]
+    if len(defaults) == 1:
+        return defaults[0]
+    if not defaults and len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def short_network(network: str) -> str:
+    value = (network or "").strip().lower()
+    if not value:
+        return ""
+    return NETWORK_SHORT.get(value, value)
+
+
+def account_chips(connector: str, label: dict) -> list[str]:
+    """Market, main/sub, and network chips for one matched connector label."""
+    market = "perps" if (connector or "").endswith("_perpetual") else "spot"
+    acct_type = str(label.get("acct_type") or "main").strip().lower()
+    chips = [market, "sub" if acct_type == "sub" else "main"]
+    network = short_network(str(label.get("network") or ""))
+    if network:
+        chips.append(network)
+    return chips
+
+
+def identity_text(label: dict) -> str:
+    email = str(label.get("email") or "").strip()
+    if email:
+        return email
+    wallet = str(label.get("wallet") or "").strip()
+    if not wallet:
+        return ""
+    if ADDRESS_RE.fullmatch(wallet) and len(wallet) > 12:
+        return f"{wallet[:4]}...{wallet[-4:]}"
+    return wallet
+
+
+def chips_markup(connector: str, label: dict, small: bool = False) -> str:
+    chips = account_chips(connector, label)
+    pieces = []
+    for index, chip in enumerate(chips):
+        css = "chip chip-market" if index == 0 else "chip"
+        pieces.append(f'<span class="{css}">{html.escape(chip)}</span>')
+    wrapper = "chips chips-small" if small else "chips"
+    return f'<span class="{wrapper}">{"".join(pieces)}</span>'
+
+
+def identity_markup(label: dict) -> str:
+    identity = identity_text(label)
+    if not identity:
+        return ""
+    return f'<p class="identity">{html.escape(identity)}</p>'
+
+
+def account_purpose(row: dict) -> str:
+    label = row.get("label") or {}
+    return "vault" if str(label.get("purpose") or "bot").lower() == "vault" else "bot"
 
 
 def instance_root(name: str) -> Path | None:
@@ -1327,6 +1518,8 @@ def balances_strip(balances: dict | None) -> str:
     rows = []
     for venue in venues:
         label = html.escape(venue.get("venue") or "Venue")
+        if venue.get("label"):
+            label += chips_markup(venue.get("account") or "", venue["label"], small=True)
         if venue.get("no_keys"):
             rows.append(
                 f'<div class="bal-row"><dt>{label}</dt><dd class="bal-none">No keys on this host</dd></div>'
@@ -1596,6 +1789,7 @@ def build_rows() -> tuple[list[dict], str]:
     if status != 200 or not isinstance(containers, list):
         raise RuntimeError("The bot list is not available from the API.")
     labels = load_labels()
+    account_labels = load_account_labels()
     wallet = wallet_text()
     summaries = load_run_summaries()
     visible = []
@@ -1622,7 +1816,12 @@ def build_rows() -> tuple[list[dict], str]:
             "phase": phase,
             "style": style,
             "legs": [
-                {"venue": venue_name(connector) if connector else "", "account": connector, "pair": pair}
+                {
+                    "venue": venue_name(connector) if connector else "",
+                    "account": connector,
+                    "pair": pair,
+                    "label": match_account_label(connector, account_labels),
+                }
                 for connector, pair in legs
             ],
             "wallet": wallet,
@@ -1649,6 +1848,9 @@ def build_rows() -> tuple[list[dict], str]:
                 [leg["pair"] for leg in legs if leg.get("pair")],
             )
         )
+        leg_labels = {leg["account"]: leg.get("label") for leg in legs if leg.get("account")}
+        for venue in (row["balances"] or {}).get("venues") or []:
+            venue["label"] = leg_labels.get(venue.get("account"))
         return row
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1704,9 +1906,41 @@ def build_accounts() -> tuple[list[dict], str]:
             collected.extend(part)
     fill_prices = collect_fill_prices(names)
     rows = merge_account_rows(collected)
+    rows = apply_account_labels(rows, load_account_labels())
     for row in rows:
         row["valuation"] = value_account_assets(row.get("assets") or [], fill_prices)
     return rows, ""
+
+
+def apply_account_labels(rows: list[dict], labels: list[dict]) -> list[dict]:
+    """Attach matching labels to key-backed cards and add label-only Vault cards."""
+    matched_ids: set[str] = set()
+    for row in rows:
+        label = match_account_label(row.get("account") or "", labels)
+        row["label"] = label
+        if label:
+            matched_ids.add(label.get("id") or "")
+    for label in labels:
+        if label.get("purpose") != "vault":
+            continue
+        if (label.get("id") or "") in matched_ids:
+            continue
+        connector = label.get("connector") or ""
+        if not connector:
+            continue
+        rows.append(
+            {
+                "venue": venue_name(connector),
+                "account": connector,
+                "assets": [],
+                "unavailable": False,
+                "bots": [],
+                "fetched_at": None,
+                "label": label,
+                "label_only": True,
+            }
+        )
+    return rows
 
 
 STYLE_CLASS = {
@@ -1754,10 +1988,14 @@ p { margin: 0; color: var(--soft); font-size: 14px; }
 .problem { color: #ec7a90; margin-bottom: 18px; }
 .head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 18px; margin-bottom: 24px; }
 .acct-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); gap: 16px; align-items: stretch; }
-/* Total Balance takes the first account column and the first account card starts the
-   next row; 6px margin plus the 16px grid row gap keeps the 22px gap it had above them. */
+/* Total Balance takes the first account column; the Bot and Vault blocks below span every column. */
 .acct-grid > .total-balance { grid-column: 1; margin-bottom: 6px; }
-.acct-grid > .total-balance + .acct-card { grid-column: 1; }
+.acct-group { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 10px; }
+.acct-group-title {
+  margin: 0; font: 600 12px/1.2 system-ui, sans-serif; letter-spacing: .08em;
+  text-transform: uppercase; color: var(--muted);
+}
+.acct-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); gap: 16px; align-items: stretch; }
 .acct-card {
   display: flex; flex-direction: column; gap: 12px; min-height: 180px;
   padding: 16px 16px 14px; background: var(--card); border: 1px solid var(--line);
@@ -1766,6 +2004,20 @@ p { margin: 0; color: var(--soft); font-size: 14px; }
 .acct-card h2 { margin: 0; font: 24px/1.1 Georgia, serif; overflow-wrap: anywhere; }
 .acct-id { margin-top: 6px; }
 .acct-id code { font: 12px/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--muted); }
+.chips { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 5px; }
+.chip {
+  display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--bg); color: var(--ink);
+  font: 600 11.5px/1.35 system-ui, sans-serif; white-space: nowrap;
+}
+.chip-market {
+  background: color-mix(in srgb, var(--xemm) 16%, var(--card));
+  border-color: color-mix(in srgb, var(--xemm) 55%, var(--line));
+}
+.identity { margin-top: 4px; font-size: 12.5px; color: var(--soft); overflow-wrap: anywhere; }
+.chips-small { margin: 0 0 0 6px; gap: 4px; vertical-align: middle; }
+.chips-small .chip { padding: 1px 6px; font-size: 10px; text-transform: none; letter-spacing: 0; }
+.bal-row dt .chips-small { display: inline-flex; }
 .acct { margin-top: 7px; color: var(--muted); font-size: 13px; }
 .total-balance {
   margin: 0; padding: 16px 20px 18px; background: var(--card);
@@ -1891,6 +2143,8 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .markets td:last-child { width: 1%; padding-left: 12px; border-right: 1px solid var(--edge); border-radius: 0 10px 10px 0; white-space: nowrap; }
 .markets b { display: block; font-size: 15.5px; font-weight: 650; color: var(--ink); }
 .markets code, .foot code { display: block; font: 11.5px/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--soft); overflow-wrap: anywhere; }
+.markets .chips { margin-top: 4px; }
+.markets .identity { margin-top: 3px; }
 .pair { display: inline-block; padding: 4px 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--ink); font: 600 13px/1 ui-monospace, "Cascadia Mono", Consolas, monospace; }
 .foot { display: flex; flex-direction: column; gap: 12px; margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); }
 .foot .ctr code { font-size: 13.5px; font-weight: 600; color: var(--ink); }
@@ -2005,8 +2259,12 @@ def bot_card(row: dict) -> str:
             venue = html.escape(leg.get("venue") or "")
             account = leg.get("account") or ""
             pair = leg.get("pair") or ""
+            leg_label = leg.get("label")
             parts.append(f"<tr><td><b>{venue}</b>")
-            if account:
+            if leg_label:
+                parts.append(chips_markup(account, leg_label))
+                parts.append(identity_markup(leg_label))
+            elif account:
                 parts.append(f"<code>{html.escape(account)}</code>")
             parts.append("</td><td>")
             if pair:
@@ -2147,7 +2405,11 @@ def account_card(row: dict) -> str:
         f'<article class="acct-card" data-account="{account}">',
         f'<div class="top"><h2>{venue}</h2>',
     ]
-    if account:
+    row_label = row.get("label")
+    if row_label:
+        parts.append(chips_markup(row.get("account") or "", row_label))
+        parts.append(identity_markup(row_label))
+    elif account:
         parts.append(f'<p class="acct-id"><code>{account}</code></p>')
     parts.append("</div>")
     if row.get("unavailable"):
@@ -2225,6 +2487,19 @@ def accounts_body(accounts: list[dict], problem: str, built_at: float | None = N
     if not accounts and not problem:
         body.append("<p>No connected accounts were reported right now.</p>")
     if accounts:
+        bot_rows = [row for row in accounts if account_purpose(row) == "bot"]
+        vault_rows = [row for row in accounts if account_purpose(row) == "vault"]
+        groups = []
+        for purpose, title, rows in (("bot", "Bot", bot_rows), ("vault", "Vault", vault_rows)):
+            if not rows:
+                continue
+            groups.append(
+                f'<section class="acct-group" data-purpose="{purpose}" aria-label="{title} accounts">'
+                f'<h2 class="acct-group-title">{title}</h2>'
+                '<div class="acct-cards">'
+                + "".join(account_card(row) for row in rows)
+                + "</div></section>"
+            )
         body.append(
             '<div class="acct-grid">'
             '<section class="total-balance" aria-label="Total balance">'
@@ -2232,7 +2507,7 @@ def accounts_body(accounts: list[dict], problem: str, built_at: float | None = N
             f'<p class="tb-value">{html.escape(money(grand))}</p>'
             '<p class="tb-note">USDT equivalent across connected accounts.</p>'
             "</section>"
-            + "".join(account_card(row) for row in accounts)
+            + "".join(groups)
             + "</div>"
         )
     return "".join(body)
