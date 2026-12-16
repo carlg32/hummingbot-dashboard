@@ -33,6 +33,7 @@ DOCKER = "/usr/bin/docker"
 LABELS_PATH = Path("/var/lib/openbot/bot-labels.yml")
 # Account labels are a separate schema-1 file maintained by labelctl.py; the page only reads it.
 ACCOUNT_LABELS_PATH = Path("/var/lib/openbot/account-labels/labels.yml")
+WALLET_BALANCES_PATH = ACCOUNT_LABELS_PATH.with_name("wallet-balances.json")
 HIDE = {"hummingbot-api", "hummingbot-postgres", "hummingbot-broker"}
 ORDER = ["hb1", "hb2", "hb3", "hb4", "hummingbot"]
 PHASES = {"Initial Connector Test", "Live Run Test", "Production Run", "Unlabeled"}
@@ -368,6 +369,47 @@ def load_account_labels() -> list[dict]:
             }
         )
     return clean
+
+
+def load_wallet_balances() -> dict:
+    """Last public balances written by walletbal.py, keyed by label id. Missing file is empty."""
+    try:
+        parsed = json.loads(WALLET_BALANCES_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    rows = parsed.get("balances") if isinstance(parsed, dict) else None
+    if not isinstance(rows, dict):
+        return {}
+    return {key: row for key, row in rows.items() if isinstance(key, str) and isinstance(row, dict)}
+
+
+def same_public_address(left: str, right: str) -> bool:
+    if left.startswith("0x") and right.startswith("0x"):
+        return left.lower() == right.lower()
+    return left == right
+
+
+def chain_assets(label: dict, balances: dict) -> tuple[list[tuple[str, str]], object, bool]:
+    """Assets from the balance file for one Vault wallet. True means the read is missing or failed."""
+    address = str(label.get("address") or "").strip()
+    network = str(label.get("network") or "").strip().lower()
+    if not address or not network:
+        return [], None, False
+    snap = balances.get(label.get("id") or "")
+    if not isinstance(snap, dict) or not same_public_address(str(snap.get("address") or ""), address):
+        return [], None, True
+    fetched = snap.get("fetched_unix")
+    if snap.get("ok") is not True:
+        return [], fetched, True
+    assets: list[tuple[str, str]] = []
+    for item in snap.get("assets") or []:
+        if not isinstance(item, dict):
+            continue
+        symbol = str(item.get("symbol") or "").strip()
+        amount = str(item.get("amount") or "").strip()
+        if symbol and amount:
+            assets.append((symbol, amount))
+    return assets, fetched, False
 
 
 def match_account_label(connector: str, labels: list[dict]) -> dict | None:
@@ -1642,6 +1684,17 @@ def cache_caption(fetched_at: float | None = None) -> str:
     return f"cached up to {minutes} minutes" if minutes else "not cached"
 
 
+def chain_age(fetched_unix: object) -> str:
+    """Age of a balance file. That clock is wall time, not this process's monotonic clock."""
+    try:
+        moment = float(fetched_unix)
+    except (TypeError, ValueError):
+        return "not read yet"
+    if moment <= 0:
+        return "not read yet"
+    return f"as of {format_age(time.time() - moment)}"
+
+
 def data_age_caption(built_at: float | None) -> str:
     if built_at is None:
         return ""
@@ -2068,8 +2121,13 @@ def build_accounts() -> tuple[list[dict], str]:
 
 
 def apply_account_labels(rows: list[dict], labels: list[dict]) -> list[dict]:
-    """Attach matching labels to key-backed cards and add label-only Vault cards."""
+    """Attach matching labels to key-backed cards and add label-only Vault cards.
+
+    A Vault row with a public address takes its assets from wallet-balances.json.
+    The page does not call the chain. Exchange vaults with no address stay empty.
+    """
     matched_ids: set[str] = set()
+    wallet_balances = load_wallet_balances()
     for row in rows:
         label = match_account_label(row.get("account") or "", labels)
         row["label"] = label
@@ -2083,14 +2141,20 @@ def apply_account_labels(rows: list[dict], labels: list[dict]) -> list[dict]:
         connector = label.get("connector") or ""
         if not connector:
             continue
+        assets, fetched_unix, unavailable = chain_assets(label, wallet_balances)
+        name = str(label.get("name") or "").strip()
+        venue = name if connector == "wallet" and name else venue_name(connector)
+        has_chain = bool(str(label.get("address") or "").strip() and str(label.get("network") or "").strip())
         rows.append(
             {
-                "venue": venue_name(connector),
+                "venue": venue,
                 "account": connector,
-                "assets": [],
-                "unavailable": False,
+                "assets": assets,
+                "unavailable": unavailable,
                 "bots": [],
                 "fetched_at": None,
+                "fetched_unix": fetched_unix,
+                "balance_source": "chain" if has_chain else None,
                 "label": label,
                 "label_only": True,
             }
@@ -2568,7 +2632,12 @@ def account_card(row: dict) -> str:
     if row.get("unavailable"):
         parts.append('<p class="bal-unavailable">Balances unavailable right now</p>')
     elif not row.get("assets"):
-        parts.append('<p class="bal-asof">No non-zero balances reported</p>')
+        if row.get("balance_source") == "chain":
+            parts.append(
+                f'<p class="bal-asof">No non-zero balances reported &middot; {chain_age(row.get("fetched_unix"))}</p>'
+            )
+        else:
+            parts.append('<p class="bal-asof">No non-zero balances reported</p>')
     else:
         valuation = account_valuation(row)
         total = valuation.get("total") or Decimal(0)
@@ -2593,9 +2662,14 @@ def account_card(row: dict) -> str:
             parts.append(
                 '<p class="pie-empty">No balances with a known USDT price to chart.</p>'
             )
-        notes = [
-            f"Reported by the exchanges &middot; {cache_caption(row.get('fetched_at'))}"
-        ]
+        if row.get("balance_source") == "chain":
+            notes = [
+                f"Read from the chain &middot; {chain_age(row.get('fetched_unix'))}"
+            ]
+        else:
+            notes = [
+                f"Reported by the exchanges &middot; {cache_caption(row.get('fetched_at'))}"
+            ]
 
         if dust:
             notes.append(

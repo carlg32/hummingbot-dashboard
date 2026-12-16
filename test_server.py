@@ -92,6 +92,13 @@ def setUpModule():
     )
     labels_patcher.start()
     unittest.addModuleCleanup(labels_patcher.stop)
+    # WALLET_BALANCES_PATH is fixed at import from the real labels path, so patching
+    # ACCOUNT_LABELS_PATH alone would still read the host's wallet-balances.json.
+    wallet_patcher = mock.patch.object(
+        server, "WALLET_BALANCES_PATH", Path(_RUNS_FOLDER.name) / "none-wallet-balances.json"
+    )
+    wallet_patcher.start()
+    unittest.addModuleCleanup(wallet_patcher.stop)
     unittest.addModuleCleanup(_RUNS_FOLDER.cleanup)
 
 
@@ -2263,6 +2270,82 @@ accounts:
   default: true
 """
 
+CHAIN_WALLET_FIXTURE = """\
+schema: 1
+updated_utc: '2026-12-16T07:00:00Z'
+accounts:
+- id: binance-spot-test04
+  name: Binance-spot-test04
+  connector: binance
+  email: test04@hummingbot.org
+  acct_type: sub
+  sub_name: test04
+  purpose: bot
+  wallet: ''
+  address: ''
+  network: ''
+  note: ''
+  secret_file: binance.yml
+  bots: all
+  default: true
+- id: kucoin-test02
+  name: kucoin-test02
+  connector: kucoin
+  email: test02@hummingbot.org
+  acct_type: main
+  sub_name: ''
+  purpose: vault
+  wallet: ''
+  address: ''
+  network: ''
+  note: ''
+  secret_file: ''
+  bots: all
+  default: false
+- id: cold-eth
+  name: Cold wallet
+  connector: wallet
+  email: ''
+  acct_type: main
+  sub_name: ''
+  purpose: vault
+  wallet: metamask
+  address: '0xabcdef1234567890abcdef1234567890abcdef12'
+  network: ethereum
+  note: ''
+  secret_file: ''
+  bots: all
+  default: false
+- id: arb-vault
+  name: Arbitrum wallet
+  connector: wallet
+  email: ''
+  acct_type: main
+  sub_name: ''
+  purpose: vault
+  wallet: rabby
+  address: '0x32ab12345678901234567890123456789012ab42'
+  network: arbitrum
+  note: ''
+  secret_file: ''
+  bots: all
+  default: false
+- id: sol-vault
+  name: SOL wallet
+  connector: wallet
+  email: ''
+  acct_type: main
+  sub_name: ''
+  purpose: vault
+  wallet: phantom
+  address: '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU'
+  network: solana
+  note: ''
+  secret_file: ''
+  bots: all
+  default: false
+"""
+
 
 class LabelParser(HTMLParser):
     """Reads account groups, label chips, identity lines and labelled venue cells."""
@@ -2767,6 +2850,143 @@ class AccountLabelsTest(unittest.TestCase):
             server, "api_post", return_value=(500, None)
         ):
             self.assertEqual(server.collect_market_prices({"BTC"}), {})
+
+
+class ChainWalletBalancesTest(unittest.TestCase):
+    """Vault wallets show the public balances walletbal.py saved in wallet-balances.json."""
+
+    def setUp(self):
+        server.BALANCE_CACHE.clear()
+        server.BALANCE_LOCKS.clear()
+        server.TRADING_CACHE.clear()
+        server.BRIDGE_FAIL_UNTIL.clear()
+        server.reset_page_cache()
+        self.addCleanup(server.BALANCE_CACHE.clear)
+        self.addCleanup(server.BALANCE_LOCKS.clear)
+        self.addCleanup(server.TRADING_CACHE.clear)
+        self.addCleanup(server.BRIDGE_FAIL_UNTIL.clear)
+        self.addCleanup(server.reset_page_cache)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.password = self.folder / "password"
+        self.password.write_text("hunter2\n", encoding="utf-8")
+        self.balances_path = self.folder / "wallet-balances.json"
+        patcher = mock.patch.object(server, "WALLET_BALANCES_PATH", self.balances_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write_balances(self, payload):
+        text = payload if isinstance(payload, str) else json.dumps(payload)
+        self.balances_path.write_text(text, encoding="utf-8")
+
+    def snapshot(self, row_id, address, network, assets, fetched_unix, ok=True):
+        return {
+            "id": row_id,
+            "address": address,
+            "network": network,
+            "assets": [{"symbol": symbol, "amount": amount} for symbol, amount in assets],
+            "fetched_unix": fetched_unix,
+            "ok": ok,
+            "error": "" if ok else "no chain answer",
+        }
+
+    def test_load_wallet_balances_keeps_rows_and_treats_missing_or_malformed_files_as_empty(self):
+        self.assertEqual(server.load_wallet_balances(), {})
+        for broken in ("not json", "[]", json.dumps({"schema": 1, "balances": []})):
+            self.write_balances(broken)
+            self.assertEqual(server.load_wallet_balances(), {}, broken)
+        good = self.snapshot("cold-eth", "0xabc", "ethereum", [("ETH", "0.5")], 1700000000)
+        self.write_balances({"schema": 1, "balances": {"cold-eth": good, "junk": "not a row"}})
+        self.assertEqual(server.load_wallet_balances(), {"cold-eth": good})
+
+    def test_chain_assets_reads_only_a_good_snapshot_for_the_same_address(self):
+        evm = {"id": "cold-eth", "address": "0xabcdef1234567890abcdef1234567890abcdef12", "network": "ethereum"}
+        sol = {"id": "sol-vault", "address": "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU", "network": "solana"}
+        exchange_vault = {"id": "kucoin-test02", "address": "", "network": ""}
+        good = self.snapshot(
+            "cold-eth", evm["address"].upper().replace("0X", "0x"), "ethereum",
+            [("ETH", "0.5"), ("", "3"), ("USDC", "")], 1700000000,
+        )
+        good["assets"].append("not an item")
+        balances = {
+            "cold-eth": good,
+            "sol-vault": self.snapshot("sol-vault", sol["address"].lower(), "solana", [("SOL", "2")], 1700000000),
+        }
+
+        self.assertEqual(server.chain_assets(exchange_vault, balances), ([], None, False))
+        self.assertEqual(server.chain_assets(evm, balances), ([("ETH", "0.5")], 1700000000, False))
+        # Solana addresses are case-sensitive, so a lowercased copy is a different wallet.
+        self.assertEqual(server.chain_assets(sol, balances), ([], None, True))
+        self.assertEqual(server.chain_assets(evm, {}), ([], None, True))
+        failed = self.snapshot("cold-eth", evm["address"], "ethereum", [("ETH", "9")], 1700000100, ok=False)
+        self.assertEqual(server.chain_assets(evm, {"cold-eth": failed}), ([], 1700000100, True))
+
+        self.assertEqual(server.chain_age(None), "not read yet")
+        self.assertEqual(server.chain_age(0), "not read yet")
+        self.assertEqual(server.chain_age("soon"), "not read yet")
+        self.assertEqual(server.chain_age(time.time() - 7200), "as of 2h ago")
+
+    def test_accounts_vault_wallet_cards_show_saved_chain_balances(self):
+        labels_path = self.folder / "labels.yml"
+        labels_path.write_text(CHAIN_WALLET_FIXTURE, encoding="utf-8")
+        now = time.time()
+        self.write_balances(
+            {
+                "schema": 1,
+                "balances": {
+                    "cold-eth": self.snapshot(
+                        "cold-eth", "0xABCDEF1234567890abcdef1234567890ABCDEF12", "ethereum",
+                        [("ETH", "0.5"), ("USDC", "250")], int(now - 7200),
+                    ),
+                    "arb-vault": self.snapshot(
+                        "arb-vault", "0x32ab12345678901234567890123456789012ab42", "arbitrum",
+                        [], int(now - 1500),
+                    ),
+                },
+            }
+        )
+        bridge = FakeBridge(totals={"hummingbot": {"binance": {"USDT": "350"}}})
+
+        def fake_api(path):
+            if path == "/docker/active-containers":
+                return 200, [{"name": "hummingbot", "status": "running"}]
+            if path == "/market-data/pool-prices":
+                return 200, {"quote_token": "USDT", "prices_count": 1, "prices": {"ETH-USDT": "2000"}}
+            if path.startswith("/market-data/"):
+                return 200, {}
+            return 404, None
+
+        with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server, "ACCOUNT_LABELS_PATH", labels_path
+        ), mock.patch.object(server, "api_get", fake_api), mock.patch.object(
+            server, "api_post", lambda path, payload: (200, {"rates": {}, "prices": {}})
+        ), mock.patch.object(server.subprocess, "run", bridge), mock.patch.object(
+            server, "instance_root", lambda name: None
+        ), mock.patch.object(server, "collect_fill_prices", lambda names: {}):
+            accounts, _note = server.build_accounts()
+
+        # Wallet rows add no bridge call: only the one balances sweep and one key listing run.
+        self.assertEqual(sorted(call["argv"][-1] for call in bridge.calls), ["balances", "connectors"])
+        html = server.accounts_page(accounts, "")
+        labelled = parse_labels(html)
+        self.assertEqual(
+            [(section["purpose"], [card["title"] for card in labelled.accounts if card["section"] == section["purpose"]])
+             for section in labelled.sections],
+            [("bot", ["Binance"]), ("vault", ["KuCoin", "Cold wallet", "Arbitrum wallet", "SOL wallet"])],
+        )
+        shell = parse_shell(html)
+        cards = {card["title"]: card for card in shell.accounts}
+        cold = cards["Cold wallet"]
+        self.assertEqual(cold["total"], "$1,250.00USDT equivalent")
+        self.assertTrue(cold["has_pie"])
+        self.assertEqual([item.split()[0] for item in cold["legend"]], ["ETH", "USDC"])
+        self.assertEqual(cold["note"], "Read from the chain · as of 2h ago")
+        self.assertEqual(cards["Arbitrum wallet"]["note"], "No non-zero balances reported · as of 25 min ago")
+        self.assertEqual(cards["SOL wallet"]["note"], "Balances unavailable right now")
+        self.assertEqual(cards["KuCoin"]["note"], "No non-zero balances reported")
+        self.assertTrue(cards["Binance"]["note"].startswith("Reported by the exchanges"))
+        self.assertEqual(shell.total_value, "$1,600.00")
 
 
 if __name__ == "__main__":
