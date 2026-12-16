@@ -91,11 +91,17 @@ BALANCE_CACHE: dict[str, tuple[float, dict]] = {}
 BALANCE_LOCKS: dict[str, threading.Lock] = {}
 BALANCE_GUARD = threading.Lock()
 BRIDGE_FAIL_UNTIL: dict[str, float] = {}
-# One bridge at a time across every container. Each run decrypts every connector and
-# calls every exchange; on a 4-core host already running the bots, five at once all ran
-# past BRIDGE_KILL_AFTER and every card lost its balances. Only background rebuilds
-# wait here, never a page request.
-BRIDGE_SLOT = threading.Lock()
+# Balance sweeps decrypt every connector and call every exchange. One at a time across
+# five containers made a cold Accounts build wait about 2.5 minutes; running all five at
+# once on a busy host ran them past BRIDGE_KILL_AFTER and lost every balance. Three at a
+# time cuts the wait while keeping each sweep inside its ceiling. Only background
+# rebuilds wait here, never a page request.
+BRIDGE_CONCURRENCY = 3
+BRIDGE_SLOT = threading.Semaphore(BRIDGE_CONCURRENCY)
+# The password-free connectors listing starts no exchange calls, so it must not queue
+# behind multi-second balance sweeps; it gets its own bound.
+CONNECTOR_CONCURRENCY = 4
+CONNECTOR_SLOT = threading.Semaphore(CONNECTOR_CONCURRENCY)
 API_CREDS_CACHE: tuple[float, str, str] | None = None
 API_CREDS_LOCK = threading.Lock()
 PAGE_CACHE_LOCK = threading.Lock()
@@ -1367,7 +1373,7 @@ def bridge_connectors(container: str) -> list[str]:
         raise BridgeError("name refused")
     started = time.monotonic()
     try:
-        with BRIDGE_SLOT:
+        with CONNECTOR_SLOT:
             result = subprocess.run(
                 [
                     DOCKER, "exec", "-i", container,
@@ -1979,9 +1985,11 @@ def build_accounts() -> tuple[list[dict], str]:
     venues (Binance, Hyperliquid, GRVT, and the rest) rather than only strategy legs.
     Each row also carries a USDT valuation from stables at $1, bot fill prices, and
     local market rates for anything still missing (so vault holdings like BTC join the
-    card and page totals when priced above dust). Containers are read in parallel, but
-    their bridge runs take BRIDGE_SLOT one at a time; each container still makes one
-    call and shares BALANCE_CACHE with the Dashboard path.
+    card and page totals when priced above dust). Containers are read in parallel;
+    their balance sweeps share BRIDGE_SLOT up to BRIDGE_CONCURRENCY at a time, and the
+    password-free connectors listings run on their own CONNECTOR_SLOT so they never
+    queue behind a sweep. Each container still makes one balance call and shares
+    BALANCE_CACHE with the Dashboard path.
     """
     status, containers = api_get("/docker/active-containers")
     if status != 200 or not isinstance(containers, list):

@@ -54,6 +54,9 @@ Intents:
   connectors command reports and marks key files missing from balances Unavailable;
   a strategy venue with no key file says No keys on this host, one whose exchange
   refused it still says Unavailable, and one with nothing non-zero says no balance.
+- HUD-52 follow-up: a cold Accounts build waits on every container's bridge balances
+  and connector files, so balance sweeps run with bounded concurrency across containers
+  and the password-free connectors listing does not queue behind them.
 """
 
 import json
@@ -1812,9 +1815,11 @@ class RailAndAccountsTest(unittest.TestCase):
             [call["argv"][-1] for call in bridge.calls], ["balances", "connectors"]
         )
 
-    def test_accounts_runs_one_bridge_at_a_time_and_still_lists_every_container(self):
-        # On the live 4-core host, five bridges started together all hit the kill timeout,
-        # so every card lost its balances.
+    def test_accounts_runs_balance_sweeps_in_bounded_parallel_across_containers(self):
+        # HUD-52 follow-up: a cold Accounts build waited about 2.5 minutes for five
+        # containers' bridges one at a time; five at once used to overrun the kill window.
+        self.assertGreaterEqual(server.BRIDGE_CONCURRENCY, 2)
+        self.assertLessEqual(server.BRIDGE_CONCURRENCY, 3)
         totals = {
             name: {f"binance_{name}": {"USDT": "10"}}
             for name in ("hb1", "hb2", "hb3", "hb4", "hummingbot")
@@ -1824,11 +1829,13 @@ class RailAndAccountsTest(unittest.TestCase):
         answer = FakeBridge(totals=totals)
 
         def bridge(argv, **kwargs):
+            if argv[-1] != "balances":
+                return answer(argv, **kwargs)
             with guard:
                 running["now"] += 1
                 running["most"] = max(running["most"], running["now"])
             try:
-                time.sleep(0.05)
+                time.sleep(0.15)
                 return answer(argv, **kwargs)
             finally:
                 with guard:
@@ -1848,7 +1855,7 @@ class RailAndAccountsTest(unittest.TestCase):
         ):
             accounts, _note = server.build_accounts()
 
-        self.assertEqual(running["most"], 1)
+        self.assertEqual(running["most"], min(server.BRIDGE_CONCURRENCY, len(totals)))
         self.assertEqual(len(answer.calls), 10)
         self.assertEqual(
             sum(1 for call in answer.calls if call["argv"][-1] == "connectors"), 5
@@ -1857,6 +1864,106 @@ class RailAndAccountsTest(unittest.TestCase):
             sorted(row["account"] for row in accounts),
             sorted(f"binance_{name}" for name in totals),
         )
+
+    def test_accounts_lists_connector_files_in_parallel_across_containers(self):
+        # HUD-52 follow-up: listing key files for each container one at a time added to
+        # the cold Accounts wait even though the connectors command calls no exchange.
+        self.assertGreaterEqual(server.CONNECTOR_CONCURRENCY, 2)
+        totals = {
+            name: {f"binance_{name}": {"USDT": "10"}}
+            for name in ("hb1", "hb2", "hb3", "hb4", "hummingbot")
+        }
+        for name, reported in totals.items():
+            server.BALANCE_CACHE[name] = (time.monotonic(), reported)
+        running = {"now": 0, "most": 0}
+        guard = threading.Lock()
+        answer = FakeBridge(totals=totals)
+
+        def bridge(argv, **kwargs):
+            if argv[-1] != "connectors":
+                return answer(argv, **kwargs)
+            with guard:
+                running["now"] += 1
+                running["most"] = max(running["most"], running["now"])
+            try:
+                time.sleep(0.15)
+                return answer(argv, **kwargs)
+            finally:
+                with guard:
+                    running["now"] -= 1
+
+        def fake_api(path):
+            return {
+                "/docker/active-containers": (
+                    200, [{"name": name, "status": "running"} for name in totals],
+                ),
+            }.get(path, (404, None))
+
+        with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server, "api_get", fake_api
+        ), mock.patch.object(server.subprocess, "run", bridge), mock.patch.object(
+            server, "instance_root", lambda name: None
+        ):
+            accounts, _note = server.build_accounts()
+
+        self.assertEqual(running["most"], min(server.CONNECTOR_CONCURRENCY, len(totals)))
+        self.assertEqual(
+            sum(1 for call in answer.calls if call["argv"][-1] == "connectors"), 5
+        )
+        self.assertEqual(
+            sorted(row["account"] for row in accounts),
+            sorted(f"binance_{name}" for name in totals),
+        )
+
+    def test_connectors_listing_does_not_wait_behind_balance_sweeps(self):
+        # HUD-52 follow-up: connector key files cost no exchange calls, so Accounts must
+        # not queue them behind multi-second balance sweeps on every container.
+        started = threading.Event()
+        release = threading.Event()
+        active = {"count": 0}
+        guard = threading.Lock()
+
+        def bridge(argv, **kwargs):
+            if argv[-1] == "balances":
+                with guard:
+                    active["count"] += 1
+                    if active["count"] == server.BRIDGE_CONCURRENCY:
+                        started.set()
+                release.wait(2)
+                body = json.dumps({"ok": True, "balances": {}})
+            else:
+                body = json.dumps({"ok": True, "connectors": ["binance"]})
+            return subprocess.CompletedProcess(argv, 0, body, "")
+
+        names = [f"b{index}" for index in range(server.BRIDGE_CONCURRENCY)]
+        sweeps = {}
+        probe = {}
+
+        def sweep(name):
+            sweeps[name] = server.cached_bridge_balances(name)
+
+        with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server.subprocess, "run", bridge
+        ):
+            workers = [threading.Thread(target=sweep, args=(name,)) for name in names]
+            for worker in workers:
+                worker.start()
+            prober = threading.Thread(
+                target=lambda: probe.setdefault("keys", server.bridge_connectors("probe"))
+            )
+            try:
+                self.assertTrue(started.wait(2))
+                prober.start()
+                prober.join(0.5)
+                self.assertFalse(prober.is_alive(), "connectors listing waited on balance sweeps")
+                self.assertEqual(probe.get("keys"), ["binance"])
+            finally:
+                release.set()
+                if prober.is_alive() or prober.ident is not None:
+                    prober.join(2)
+                for worker in workers:
+                    worker.join(2)
+        self.assertEqual(set(sweeps), set(names))
 
     def test_accounts_lists_every_key_file_and_marks_missing_ones_unavailable(self):
         # HUD-45 fix 2: key files missing from balances still get a row, as unavailable.
