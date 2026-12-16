@@ -60,6 +60,9 @@ Intents:
 - HUD-52 follow-up: a cold Accounts build waits on every container's bridge balances
   and connector files, so balance sweeps run with bounded concurrency across containers
   and the password-free connectors listing does not queue behind them.
+- HUD-64 captain's ask: each label's fund type, test or prod as labelctl.py stores it in
+  fund_type, shows as a chip on Accounts cards and Dashboard venue cells, test and prod
+  in different colors; a blank fund type shows no chip, and Balances rows stay chip-free.
 """
 
 import json
@@ -2147,6 +2150,7 @@ accounts:
   acct_type: sub
   sub_name: test04
   purpose: bot
+  fund_type: test
   wallet: ''
   network: ''
   note: ''
@@ -2160,6 +2164,7 @@ accounts:
   acct_type: sub
   sub_name: test04
   purpose: bot
+  fund_type: test
   wallet: ''
   network: ''
   note: ''
@@ -2173,6 +2178,7 @@ accounts:
   acct_type: main
   sub_name: ''
   purpose: vault
+  fund_type: prod
   wallet: ''
   network: ''
   note: ''
@@ -2186,6 +2192,7 @@ accounts:
   acct_type: main
   sub_name: ''
   purpose: bot
+  fund_type: test
   wallet: metamask
   network: ethereum
   note: ''
@@ -2348,7 +2355,11 @@ accounts:
 
 
 class LabelParser(HTMLParser):
-    """Reads account groups, label chips, identity lines and labelled venue cells."""
+    """Reads account groups, label chips, identity lines and labelled venue cells.
+
+    fund_chip is (text, tone) for the chip styled chip-fund-<tone>, so a test sees both the
+    word and which of the two fund colors it was given.
+    """
 
     def __init__(self):
         super().__init__()
@@ -2365,6 +2376,7 @@ class LabelParser(HTMLParser):
         self._identity_text = ""
         self._chip_target = None
         self._chip_text = ""
+        self._chip_tone = ""
 
     def inside(self, tag):
         return any(item[0] == tag for item in self.stack)
@@ -2386,6 +2398,7 @@ class LabelParser(HTMLParser):
                 "account": attributes.get("data-account") or "",
                 "title": "",
                 "chips": [],
+                "fund_chip": None,
                 "identity": "",
                 "identity_lines": [],
                 "addr_titles": [],
@@ -2400,7 +2413,7 @@ class LabelParser(HTMLParser):
         elif self._account is not None and tag == "code" and self.inside_class("p", "acct-id"):
             self._capture = ("account_code", self._account)
         elif tag == "tr" and self._market is None and self.inside("tbody") and self.inside_class("section", "markets"):
-            self._market = {"venue": "", "chips": [], "identity": "", "identity_lines": [], "addr_titles": [], "code": ""}
+            self._market = {"venue": "", "chips": [], "fund_chip": None, "identity": "", "identity_lines": [], "addr_titles": [], "code": ""}
             self.venues.append(self._market)
         elif self._market is not None and tag == "b":
             self._capture = ("market_venue", self._market)
@@ -2421,8 +2434,9 @@ class LabelParser(HTMLParser):
             elif self._bal is not None:
                 self._chip_target = self._bal
             self._chip_text = ""
+            self._chip_tone = next((name[len("chip-fund-"):] for name in classes if name.startswith("chip-fund-")), "")
         elif tag == "div" and "bal-row" in classes:
-            self._bal = {"dt": "", "chips": []}
+            self._bal = {"dt": "", "chips": [], "fund_chip": None}
             self.balance_rows.append(self._bal)
         elif self._bal is not None and tag == "dt":
             self._capture = ("dt", self._bal)
@@ -2432,6 +2446,8 @@ class LabelParser(HTMLParser):
             chip = self._chip_text.strip()
             if chip:
                 self._chip_target["chips"].append(chip)
+                if self._chip_tone:
+                    self._chip_target["fund_chip"] = (chip, self._chip_tone)
             self._chip_target = None
             self._chip_text = ""
         if self._capture is not None:
@@ -2530,6 +2546,7 @@ class AccountLabelsTest(unittest.TestCase):
         lighter = rows[3]
         self.assertEqual((lighter["wallet"], lighter["network"], lighter["default"]), ("metamask", "ethereum", True))
         self.assertEqual((rows[2]["purpose"], rows[2]["default"]), ("vault", False))
+        self.assertEqual([row["fund_type"] for row in rows], ["test", "test", "prod", "test"])
         with mock.patch.object(server, "ACCOUNT_LABELS_PATH", self.folder / "missing.yml"):
             self.assertEqual(server.load_account_labels(), [])
         bad = self.folder / "bad.yml"
@@ -2551,10 +2568,14 @@ class AccountLabelsTest(unittest.TestCase):
 
     def test_chips_and_identity_follow_label_fields(self):
         rows = {row["id"]: row for row in self.load_fixture()}
-        self.assertEqual(server.account_chips("binance", rows["binance-spot-test04"]), ["spot", "sub"])
-        self.assertEqual(server.account_chips("binance_perpetual", rows["binance-perps-test04"]), ["perps", "sub"])
-        self.assertEqual(server.account_chips("lighter_perpetual", rows["lighter-perps-1"]), ["perps", "main", "eth"])
-        self.assertEqual(server.account_chips("kucoin", rows["kucoin-test02"]), ["spot", "main"])
+        self.assertEqual(server.account_chips("binance", rows["binance-spot-test04"]), ["spot", "sub", "test"])
+        self.assertEqual(server.account_chips("binance_perpetual", rows["binance-perps-test04"]), ["perps", "sub", "test"])
+        self.assertEqual(server.account_chips("lighter_perpetual", rows["lighter-perps-1"]), ["perps", "main", "test", "eth"])
+        self.assertEqual(server.account_chips("kucoin", rows["kucoin-test02"]), ["spot", "main", "prod"])
+        # labelctl.py writes a blank fund type for "not known yet".
+        blank = self.write_labels("schema: 1\naccounts:\n- id: dydx-new\n  connector: dydx\n  fund_type: ''\n")
+        with mock.patch.object(server, "ACCOUNT_LABELS_PATH", blank):
+            self.assertEqual(server.account_chips("dydx", server.load_account_labels()[0]), ["spot", "main"])
         self.assertEqual(server.short_network("solana"), "sol")
         self.assertEqual(server.short_network("avalanche"), "avax")
         self.assertEqual(server.identity_text(rows["binance-spot-test04"]), "test04@hummingbot.org")
@@ -2667,11 +2688,11 @@ class AccountLabelsTest(unittest.TestCase):
         row["legs"] = [dict(leg, label=server.match_account_label(leg["account"], labels)) for leg in row["legs"]]
         parsed = parse_labels(server.page([row], ""))
         self.assertEqual(
-            [(venue["venue"], venue["chips"], venue["identity"], venue["code"]) for venue in parsed.venues],
+            [(venue["venue"], venue["chips"], venue["fund_chip"], venue["identity"], venue["code"]) for venue in parsed.venues],
             [
-                ("Lighter", ["perps", "main", "eth"], "metamask", ""),
-                ("GRVT", [], "", "grvt_perpetual"),
-                ("Binance", ["spot", "sub"], "test04@hummingbot.org", ""),
+                ("Lighter", ["perps", "main", "test", "eth"], ("test", "test"), "metamask", ""),
+                ("GRVT", [], None, "", "grvt_perpetual"),
+                ("Binance", ["spot", "sub", "test"], ("test", "test"), "test04@hummingbot.org", ""),
             ],
         )
 
@@ -2744,12 +2765,20 @@ class AccountLabelsTest(unittest.TestCase):
         self.assertEqual(parsed.sections[0]["accounts"], ["binance", "binance_perpetual", "derive_perpetual", "grvt_perpetual", "hyperliquid", "lighter_perpetual"])
         self.assertEqual(parsed.sections[1]["accounts"], ["kucoin"])
         cards = {card["account"]: card for card in parsed.accounts}
-        self.assertEqual((cards["binance"]["title"], cards["binance"]["chips"], cards["binance"]["identity"]), ("Binance", ["spot", "sub"], "test04@hummingbot.org"))
-        self.assertEqual((cards["binance_perpetual"]["chips"], cards["binance_perpetual"]["identity"]), (["perps", "sub"], "test04@hummingbot.org"))
-        self.assertEqual((cards["lighter_perpetual"]["title"], cards["lighter_perpetual"]["chips"], cards["lighter_perpetual"]["identity"]), ("Lighter", ["perps", "main", "eth"], "metamask"))
+        self.assertEqual((cards["binance"]["title"], cards["binance"]["chips"], cards["binance"]["identity"]), ("Binance", ["spot", "sub", "test"], "test04@hummingbot.org"))
+        self.assertEqual((cards["binance_perpetual"]["chips"], cards["binance_perpetual"]["identity"]), (["perps", "sub", "test"], "test04@hummingbot.org"))
+        self.assertEqual((cards["lighter_perpetual"]["title"], cards["lighter_perpetual"]["chips"], cards["lighter_perpetual"]["identity"]), ("Lighter", ["perps", "main", "test", "eth"], "metamask"))
         self.assertEqual((cards["grvt_perpetual"]["chips"], cards["grvt_perpetual"]["code"]), ([], "grvt_perpetual"))
         self.assertEqual((cards["derive_perpetual"]["chips"], cards["derive_perpetual"]["code"]), ([], "derive_perpetual"))
-        self.assertEqual((cards["kucoin"]["title"], cards["kucoin"]["chips"], cards["kucoin"]["identity"], cards["kucoin"]["code"]), ("KuCoin", ["spot", "main"], "test02@hummingbot.org", ""))
+        self.assertEqual((cards["kucoin"]["title"], cards["kucoin"]["chips"], cards["kucoin"]["identity"], cards["kucoin"]["code"]), ("KuCoin", ["spot", "main", "prod"], "test02@hummingbot.org", ""))
+        self.assertEqual(
+            {account: card["fund_chip"] for account, card in cards.items()},
+            {
+                "binance": ("test", "test"), "binance_perpetual": ("test", "test"),
+                "lighter_perpetual": ("test", "test"), "kucoin": ("prod", "prod"),
+                "grvt_perpetual": None, "derive_perpetual": None, "hyperliquid": None,
+            },
+        )
         shell = parse_shell(html)
         notes = {card["account"]: card["note"] for card in shell.accounts}
         self.assertEqual(notes["derive_perpetual"], "Balances unavailable right now")

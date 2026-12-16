@@ -49,6 +49,8 @@ VENUE_NAMES = {
     "derive": "Derive",
 }
 NETWORK_SHORT = {"ethereum": "eth", "solana": "sol", "avalanche": "avax"}
+# labelctl.py accepts only these; a blank fund type means not known yet and shows no chip.
+FUND_TYPES = ("test", "prod")
 ADDRESS_RE = re.compile(r"^(?:0x[0-9a-fA-F]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})$")
 PAIR_RE = re.compile(r"^[A-Z0-9]{2,15}-[A-Z0-9]{2,15}$")
 CONNECTOR_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
@@ -247,7 +249,7 @@ def label_for(name: str, labels: dict[str, dict[str, str]]) -> tuple[str, str]:
 
 
 ACCOUNT_LABEL_KEYS = {
-    "id", "name", "connector", "email", "acct_type", "sub_name", "purpose",
+    "id", "name", "connector", "email", "acct_type", "sub_name", "purpose", "fund_type",
     "wallet", "address", "network", "note", "secret_file", "bots", "default", "updated_utc",
 }
 
@@ -348,6 +350,9 @@ def load_account_labels() -> list[dict]:
         if purpose not in {"bot", "vault"}:
             purpose = "bot"
         default = row.get("default") is True and purpose != "vault"
+        fund_type = str(row.get("fund_type") or "").strip().lower()
+        if fund_type not in FUND_TYPES:
+            fund_type = ""
         address = str(row.get("address") or "").strip()
         if not ADDRESS_RE.fullmatch(address):
             address = ""
@@ -360,6 +365,7 @@ def load_account_labels() -> list[dict]:
                 "acct_type": acct_type,
                 "sub_name": str(row.get("sub_name") or "").strip(),
                 "purpose": purpose,
+                "fund_type": fund_type,
                 "wallet": str(row.get("wallet") or "").strip(),
                 "address": address,
                 "network": str(row.get("network") or "").strip().lower(),
@@ -432,15 +438,22 @@ def short_network(network: str) -> str:
     return NETWORK_SHORT.get(value, value)
 
 
-def account_chips(connector: str, label: dict) -> list[str]:
-    """Market, main/sub, and network chips for one matched connector label."""
+def account_chip_parts(connector: str, label: dict) -> list[tuple[str, str]]:
+    """(css class, text) for the market, main/sub, fund type and network chips of one label."""
     market = "perps" if (connector or "").endswith("_perpetual") else "spot"
     acct_type = str(label.get("acct_type") or "main").strip().lower()
-    chips = [market, "sub" if acct_type == "sub" else "main"]
+    parts = [("chip chip-market", market), ("chip", "sub" if acct_type == "sub" else "main")]
+    fund_type = str(label.get("fund_type") or "").strip().lower()
+    if fund_type in FUND_TYPES:
+        parts.append((f"chip chip-fund-{fund_type}", fund_type))
     network = short_network(str(label.get("network") or ""))
     if network:
-        chips.append(network)
-    return chips
+        parts.append(("chip", network))
+    return parts
+
+
+def account_chips(connector: str, label: dict) -> list[str]:
+    return [text for _css, text in account_chip_parts(connector, label)]
 
 
 def short_address(address: object) -> str:
@@ -474,11 +487,10 @@ def identity_text(label: dict) -> str:
 
 
 def chips_markup(connector: str, label: dict) -> str:
-    chips = account_chips(connector, label)
-    pieces = []
-    for index, chip in enumerate(chips):
-        css = "chip chip-market" if index == 0 else "chip"
-        pieces.append(f'<span class="{css}">{html.escape(chip)}</span>')
+    pieces = [
+        f'<span class="{css}">{html.escape(text)}</span>'
+        for css, text in account_chip_parts(connector, label)
+    ]
     return f'<span class="chips">{"".join(pieces)}</span>'
 
 
@@ -2233,6 +2245,15 @@ p { margin: 0; color: var(--soft); font-size: 14px; }
   background: color-mix(in srgb, var(--xemm) 16%, var(--card));
   border-color: color-mix(in srgb, var(--xemm) 55%, var(--line));
 }
+/* Test is practice money and prod is real money, so the two never share a color. */
+.chip-fund-test {
+  background: color-mix(in srgb, var(--mm) 16%, var(--card));
+  border-color: color-mix(in srgb, var(--mm) 55%, var(--line));
+}
+.chip-fund-prod {
+  background: color-mix(in srgb, var(--wait) 18%, var(--card));
+  border-color: color-mix(in srgb, var(--wait) 60%, var(--line));
+}
 .identity { margin-top: 4px; font-size: 12.5px; color: var(--soft); overflow-wrap: anywhere; }
 .identity .addr { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
 .acct { margin-top: 7px; color: var(--muted); font-size: 13px; }
@@ -2360,7 +2381,9 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .markets td:last-child { width: 1%; padding-left: 12px; border-right: 1px solid var(--edge); border-radius: 0 10px 10px 0; white-space: nowrap; }
 .markets b { display: block; font-size: 15.5px; font-weight: 650; color: var(--ink); }
 .markets code, .foot code { display: block; font: 11.5px/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--soft); overflow-wrap: anywhere; }
-.markets .chips { margin-top: 4px; }
+/* Tighter than Accounts so market, main/sub, fund type and network fit one line beside the pair. */
+.markets .chips { margin-top: 4px; gap: 4px; }
+.markets .chip { padding: 2px 7px; }
 .markets .identity { margin-top: 3px; }
 .pair { display: inline-block; padding: 4px 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--ink); font: 600 13px/1 ui-monospace, "Cascadia Mono", Consolas, monospace; }
 .foot { display: flex; flex-direction: column; gap: 12px; margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); }
