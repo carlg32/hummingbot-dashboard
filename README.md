@@ -5,7 +5,7 @@ A private page that lists running Hummingbot bots and connected venue accounts. 
 A left rail of large icons (a top bar on a phone) switches between two pages:
 
 - **Dashboard** (the default at `/`): today's bot cards
-- **Accounts** at `/accounts`: every connector Hummingbot has keys for, such as Binance, Hyperliquid, Evedex, GRVT, Lighter, dYdX and Derive, with the balances each exchange reports as a USDT total and a pie chart, split into Bot and Vault sections
+- **Accounts** at `/accounts`: every connector Hummingbot has keys for, such as Binance, Hyperliquid, Evedex, GRVT, Lighter, dYdX and Derive, with the balances each exchange reports as a USDT total and a pie chart, split into Bot and Vault sections; a Vault wallet with a public address shows the chain balances last saved for it
 
 The Dashboard page shows:
 
@@ -67,6 +67,8 @@ The page service runs as root and reads the bridge's password file on the host f
 Dashboard and Accounts page requests serve the last known snapshot immediately and refresh it in the background, so a browser hit never waits on bridge, SQLite, or Docker work. Each snapshot shows how old it is. A container whose bridge keeps failing is skipped for the same ten-minute window and keeps any last good balances instead of spending the bridge timeout on every rebuild. Balance sweeps run at most three at a time across containers: one at a time made a cold Accounts build wait about 2.5 minutes for five containers, while starting all five together on a busy host ran them past the bridge's time limit and all failed. The password-free `connectors` listing starts no exchange calls and runs on its own limit alongside the sweeps, so it never queues behind them. Each call is allowed about 45 seconds inside the container (with a slightly longer client ceiling), because a full multi-exchange sweep on this host often needs 16–22 seconds and used to be killed at 20.
 
 A missing password file, a bridge timeout, or a bridge error with no earlier result makes that card's Balances say the balances are unavailable, while the rest of the page still loads. On Accounts, a failed balances call still lists the container's key files as unavailable when the connectors command answers.
+
+A Vault row with a public `address` and a `network` is a wallet vault, not an exchange login. Its label-only card takes its balances from `wallet-balances.json` beside `labels.yml`, which `walletbal.py` in the same folder writes from public chain data. The page only reads that file: it never calls a chain and never opens a key. The file holds one entry per label id with the wallet's `address`, `network`, `assets` (symbol and amount), `fetched_unix` and `ok`. The card uses an entry only when `ok` is true and its address matches the label (EVM addresses without regard to case, Solana addresses exactly). A row whose connector is `wallet` is titled by its label `name`. The holdings are priced like any other Vault card and join the Total Balance, and the card's note reads Read from the chain with the age of that read. A wallet with no saved entry, a failed read, or an entry for another address says Balances unavailable right now. A read with no holdings says No non-zero balances reported with its age. A missing or malformed file counts as no entries. A Vault row with no address, such as an exchange main account with no key file on this host, stays a label-only card with no balances.
 
 ## Run
 
