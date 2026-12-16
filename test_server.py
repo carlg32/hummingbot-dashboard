@@ -54,6 +54,9 @@ Intents:
   connectors command reports and marks key files missing from balances Unavailable;
   a strategy venue with no key file says No keys on this host, one whose exchange
   refused it still says Unavailable, and one with nothing non-zero says no balance.
+- HUD-57 captain's ask (HUD-58 plan): label rows show a shortened wallet address
+  beside the wallet app on Accounts cards and Dashboard venue cells, keep email above
+  when both are set, and never show a malformed or key-shaped address.
 - HUD-52 follow-up: a cold Accounts build waits on every container's bridge balances
   and connector files, so balance sweeps run with bounded concurrency across containers
   and the password-free connectors listing does not queue behind them.
@@ -2184,6 +2187,82 @@ accounts:
   default: true
 """
 
+WALLET_ADDRESS_FIXTURE = """\
+schema: 1
+updated_utc: '2026-12-16T05:55:00Z'
+accounts:
+- id: binance-spot-test04
+  name: Binance-spot-test04
+  connector: binance
+  email: test04@hummingbot.org
+  acct_type: sub
+  sub_name: test04
+  purpose: bot
+  wallet: ''
+  address: ''
+  network: ''
+  note: ''
+  secret_file: binance.yml
+  bots: all
+  default: true
+- id: lighter-perps-1
+  name: lighter-perps-1
+  connector: lighter_perpetual
+  email: ''
+  acct_type: main
+  sub_name: ''
+  purpose: bot
+  wallet: metamask
+  address: '0x32ab12345678901234567890123456789012ab42'
+  network: ethereum
+  note: ''
+  secret_file: lighter_perpetual.yml
+  bots: all
+  default: true
+- id: hyperliquid-spot
+  name: hyperliquid-spot
+  connector: hyperliquid
+  email: ''
+  acct_type: main
+  sub_name: ''
+  purpose: bot
+  wallet: metamask
+  address: ''
+  network: arbitrum
+  note: ''
+  secret_file: hyperliquid.yml
+  bots: all
+  default: true
+- id: grvt-perps
+  name: grvt-perps
+  connector: grvt_perpetual
+  email: ops@grvt.io
+  acct_type: main
+  sub_name: ''
+  purpose: bot
+  wallet: metamask
+  address: '0xabcdef1234567890abcdef1234567890abcdef12'
+  network: arbitrum
+  note: ''
+  secret_file: grvt_perpetual.yml
+  bots: all
+  default: true
+- id: derive-perps
+  name: derive-perps
+  connector: derive_perpetual
+  email: ''
+  acct_type: main
+  sub_name: ''
+  purpose: bot
+  wallet: rabby
+  address: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  network: arbitrum
+  note: ''
+  secret_file: derive_perpetual.yml
+  bots: all
+  default: true
+"""
+
 
 class LabelParser(HTMLParser):
     """Reads account groups, label chips, identity lines and labelled venue cells."""
@@ -2200,6 +2279,7 @@ class LabelParser(HTMLParser):
         self._market = None
         self._bal = None
         self._capture = None
+        self._identity_text = ""
         self._chip_target = None
         self._chip_text = ""
 
@@ -2224,6 +2304,8 @@ class LabelParser(HTMLParser):
                 "title": "",
                 "chips": [],
                 "identity": "",
+                "identity_lines": [],
+                "addr_titles": [],
                 "code": "",
                 "section": self._group["purpose"] if self._group else "",
             }
@@ -2235,7 +2317,7 @@ class LabelParser(HTMLParser):
         elif self._account is not None and tag == "code" and self.inside_class("p", "acct-id"):
             self._capture = ("account_code", self._account)
         elif tag == "tr" and self._market is None and self.inside("tbody") and self.inside_class("section", "markets"):
-            self._market = {"venue": "", "chips": [], "identity": "", "code": ""}
+            self._market = {"venue": "", "chips": [], "identity": "", "identity_lines": [], "addr_titles": [], "code": ""}
             self.venues.append(self._market)
         elif self._market is not None and tag == "b":
             self._capture = ("market_venue", self._market)
@@ -2245,6 +2327,9 @@ class LabelParser(HTMLParser):
             target = self._account if self._account is not None and self.inside_class("article", "acct-card") else self._market
             if target is not None:
                 self._capture = ("identity", target)
+                self._identity_text = ""
+        elif tag == "span" and "addr" in classes and self._capture is not None and self._capture[0] == "identity":
+            self._capture[1]["addr_titles"].append(attributes.get("title") or "")
         elif tag == "span" and "chip" in classes:
             if self._account is not None and self.inside_class("article", "acct-card"):
                 self._chip_target = self._account
@@ -2267,11 +2352,17 @@ class LabelParser(HTMLParser):
             self._chip_target = None
             self._chip_text = ""
         if self._capture is not None:
+            kind, target = self._capture
             closing = {
                 "section_title": "h2", "account_title": "h2", "account_code": "code",
                 "market_venue": "b", "market_code": "code", "identity": "p", "dt": "dt",
-            }[self._capture[0]]
+            }[kind]
             if tag == closing:
+                if kind == "identity":
+                    line = self._identity_text.strip()
+                    target["identity_lines"].append(line)
+                    target["identity"] = "\n".join(target["identity_lines"])
+                    self._identity_text = ""
                 self._capture = None
         while self.stack:
             open_tag = self.stack.pop()[0]
@@ -2294,12 +2385,15 @@ class LabelParser(HTMLParser):
             return
         if self._capture is None:
             return
+        if self._capture[0] == "identity":
+            self._identity_text += data
+            return
         text = data.strip()
         if not text:
             return
         kind, target = self._capture
-        if kind in {"section_title", "account_title", "identity"}:
-            target[{"section_title": "title", "account_title": "title", "identity": "identity"}[kind]] += text
+        if kind in {"section_title", "account_title"}:
+            target[{"section_title": "title", "account_title": "title"}[kind]] += text
         elif kind in {"market_venue", "market_code"}:
             target[{"market_venue": "venue", "market_code": "code"}[kind]] += text
         elif kind == "account_code":
@@ -2383,9 +2477,103 @@ class AccountLabelsTest(unittest.TestCase):
         self.assertEqual(server.identity_text(rows["binance-spot-test04"]), "test04@hummingbot.org")
         self.assertEqual(server.identity_text(rows["lighter-perps-1"]), "metamask")
         self.assertEqual(
-            server.identity_text({"wallet": "0x23456789012345678901234567890123456723fe"}),
-            "0x23...23fe",
+            server.identity_text({"wallet": "metamask", "address": "0x23456789012345678901234567890123456723fe"}),
+            "0x23...23fe metamask",
         )
+        self.assertEqual(
+            server.identity_text({"wallet": "metamask", "address": "0x" + "aa" * 32}),
+            "metamask",
+        )
+
+    def test_load_account_labels_keeps_only_valid_public_wallet_address(self):
+        fixtures = [
+            ("lighter_perpetual", "0x32ab12345678901234567890123456789012ab42"),
+            ("hyperliquid", "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"),
+            ("derive_perpetual", "0x" + "ab" * 32),
+            ("dydx", "0x12345678"),
+            ("kucoin", "0x" + "a" * 39),
+        ]
+        lines = ["schema: 1", "accounts:"]
+        for index, (connector, address) in enumerate(fixtures):
+            lines += [
+                f"- id: row-{index}",
+                f"  connector: {connector}",
+                "  wallet: metamask",
+                f"  address: '{address}'",
+                "  default: true",
+            ]
+        path = self.write_labels("\n".join(lines) + "\n")
+        with mock.patch.object(server, "ACCOUNT_LABELS_PATH", path):
+            rows = server.load_account_labels()
+        self.assertEqual(
+            [row["address"] for row in rows],
+            [fixtures[0][1], fixtures[1][1], "", "", ""],
+        )
+
+    def test_wallet_address_display_on_accounts_and_dashboard(self):
+        path = self.write_labels(WALLET_ADDRESS_FIXTURE)
+        with mock.patch.object(server, "ACCOUNT_LABELS_PATH", path):
+            labels = server.load_account_labels()
+        by_id = {row["id"]: row for row in labels}
+        lighter_address = "0x32ab12345678901234567890123456789012ab42"
+        grvt_address = "0xabcdef1234567890abcdef1234567890abcdef12"
+        key_address = "0x" + "aa" * 32
+        self.assertEqual(by_id["lighter-perps-1"]["address"], lighter_address)
+        self.assertEqual(by_id["grvt-perps"]["address"], grvt_address)
+        self.assertEqual(by_id["derive-perps"]["address"], "")
+        self.assertEqual(by_id["hyperliquid-spot"]["address"], "")
+        self.assertEqual(by_id["binance-spot-test04"]["address"], "")
+
+        expected = [
+            ("lighter_perpetual", ["0x32...ab42 metamask"], [lighter_address]),
+            ("hyperliquid", ["metamask"], []),
+            ("grvt_perpetual", ["ops@grvt.io", "0xab...ef12 metamask"], [grvt_address]),
+            ("derive_perpetual", ["rabby"], []),
+            ("binance", ["test04@hummingbot.org"], []),
+        ]
+        legs = [
+            ("Lighter", "lighter_perpetual", "BNB-USDC"),
+            ("Hyperliquid", "hyperliquid", "ETH-USDT"),
+            ("GRVT", "grvt_perpetual", "BNB-USDT"),
+            ("Derive", "derive_perpetual", "ETH-USDT"),
+            ("Binance", "binance", "SOL-USDT"),
+        ]
+        row = make_row("hb1", style="Perps XEMM", script="perp.py", legs=legs)
+        row["legs"] = [dict(leg, label=server.match_account_label(leg["account"], labels)) for leg in row["legs"]]
+        dashboard_html = server.page([row], "")
+        dashboard = parse_labels(dashboard_html)
+        self.assertEqual(
+            [(venue["venue"], venue["identity_lines"], venue["addr_titles"]) for venue in dashboard.venues],
+            [
+                ("Lighter", ["0x32...ab42 metamask"], [lighter_address]),
+                ("Hyperliquid", ["metamask"], []),
+                ("GRVT", ["ops@grvt.io", "0xab...ef12 metamask"], [grvt_address]),
+                ("Derive", ["rabby"], []),
+                ("Binance", ["test04@hummingbot.org"], []),
+            ],
+        )
+
+        account_rows = [
+            {
+                "venue": venue,
+                "account": account,
+                "assets": [],
+                "unavailable": False,
+                "bots": ["hb1"],
+            }
+            for venue, account, _pair in legs
+        ]
+        labelled = server.apply_account_labels(account_rows, labels)
+        accounts_html = server.accounts_page(labelled, "")
+        accounts = parse_labels(accounts_html)
+        cards = {card["account"]: card for card in accounts.accounts}
+        for account, lines, titles in expected:
+            self.assertEqual(cards[account]["identity_lines"], lines)
+            self.assertEqual(cards[account]["addr_titles"], titles)
+
+        for html_text in (dashboard_html.decode(), accounts_html.decode()):
+            self.assertNotIn(key_address, html_text)
+            self.assertIn('.identity .addr { font-family: ui-monospace', html_text)
 
     def test_dashboard_labeled_venues_replace_raw_ids_with_chips_and_identity(self):
         labels = self.load_fixture()

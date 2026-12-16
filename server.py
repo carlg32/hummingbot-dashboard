@@ -48,7 +48,7 @@ VENUE_NAMES = {
     "derive": "Derive",
 }
 NETWORK_SHORT = {"ethereum": "eth", "solana": "sol", "avalanche": "avax"}
-ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{8,}$")
+ADDRESS_RE = re.compile(r"^(?:0x[0-9a-fA-F]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})$")
 PAIR_RE = re.compile(r"^[A-Z0-9]{2,15}-[A-Z0-9]{2,15}$")
 CONNECTOR_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 SECRET_WORDS = ("password", "secret", "api_key", "private", "token", "credential", "passphrase")
@@ -247,7 +247,7 @@ def label_for(name: str, labels: dict[str, dict[str, str]]) -> tuple[str, str]:
 
 ACCOUNT_LABEL_KEYS = {
     "id", "name", "connector", "email", "acct_type", "sub_name", "purpose",
-    "wallet", "network", "note", "secret_file", "bots", "default", "updated_utc",
+    "wallet", "address", "network", "note", "secret_file", "bots", "default", "updated_utc",
 }
 
 
@@ -347,6 +347,9 @@ def load_account_labels() -> list[dict]:
         if purpose not in {"bot", "vault"}:
             purpose = "bot"
         default = row.get("default") is True and purpose != "vault"
+        address = str(row.get("address") or "").strip()
+        if not ADDRESS_RE.fullmatch(address):
+            address = ""
         clean.append(
             {
                 "id": str(row.get("id") or "").strip(),
@@ -357,6 +360,7 @@ def load_account_labels() -> list[dict]:
                 "sub_name": str(row.get("sub_name") or "").strip(),
                 "purpose": purpose,
                 "wallet": str(row.get("wallet") or "").strip(),
+                "address": address,
                 "network": str(row.get("network") or "").strip().lower(),
                 "note": str(row.get("note") or "").strip(),
                 "secret_file": str(row.get("secret_file") or "").strip(),
@@ -397,16 +401,34 @@ def account_chips(connector: str, label: dict) -> list[str]:
     return chips
 
 
-def identity_text(label: dict) -> str:
+def short_address(address: object) -> str:
+    value = str(address or "").strip()
+    if not ADDRESS_RE.fullmatch(value):
+        return ""
+    return f"{value[:4]}...{value[-4:]}"
+
+
+def identity_entries(label: dict) -> list[tuple[str, str, str]]:
+    """Email then wallet, each an identity line; wallet carries its valid full address."""
+    entries: list[tuple[str, str, str]] = []
     email = str(label.get("email") or "").strip()
     if email:
-        return email
+        entries.append(("email", email, ""))
     wallet = str(label.get("wallet") or "").strip()
-    if not wallet:
-        return ""
-    if ADDRESS_RE.fullmatch(wallet) and len(wallet) > 12:
-        return f"{wallet[:4]}...{wallet[-4:]}"
-    return wallet
+    if wallet:
+        address = str(label.get("address") or "").strip()
+        entries.append(("wallet", wallet, address if short_address(address) else ""))
+    return entries
+
+
+def identity_text(label: dict) -> str:
+    lines = []
+    for kind, value, address in identity_entries(label):
+        if kind == "wallet" and address:
+            lines.append(f"{short_address(address)} {value}")
+        else:
+            lines.append(value)
+    return "\n".join(lines)
 
 
 def chips_markup(connector: str, label: dict, small: bool = False) -> str:
@@ -420,10 +442,17 @@ def chips_markup(connector: str, label: dict, small: bool = False) -> str:
 
 
 def identity_markup(label: dict) -> str:
-    identity = identity_text(label)
-    if not identity:
-        return ""
-    return f'<p class="identity">{html.escape(identity)}</p>'
+    parts = []
+    for kind, value, address in identity_entries(label):
+        if kind == "wallet" and address:
+            content = (
+                f'<span class="addr" title="{html.escape(address)}">'
+                f"{html.escape(short_address(address))}</span> {html.escape(value)}"
+            )
+        else:
+            content = html.escape(value)
+        parts.append(f'<p class="identity">{content}</p>')
+    return "".join(parts)
 
 
 def account_purpose(row: dict) -> str:
@@ -2147,6 +2176,7 @@ p { margin: 0; color: var(--soft); font-size: 14px; }
   border-color: color-mix(in srgb, var(--xemm) 55%, var(--line));
 }
 .identity { margin-top: 4px; font-size: 12.5px; color: var(--soft); overflow-wrap: anywhere; }
+.identity .addr { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
 .chips-small { margin: 0 0 0 6px; gap: 4px; vertical-align: middle; }
 .chips-small .chip { padding: 1px 6px; font-size: 10px; text-transform: none; letter-spacing: 0; }
 .bal-row dt .chips-small { display: inline-flex; }
