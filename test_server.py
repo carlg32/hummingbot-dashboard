@@ -77,6 +77,11 @@ def setUpModule():
     patcher = mock.patch.object(server, "RUNS_ROOT", Path(_RUNS_FOLDER.name) / "none")
     patcher.start()
     unittest.addModuleCleanup(patcher.stop)
+    labels_patcher = mock.patch.object(
+        server, "ACCOUNT_LABELS_PATH", Path(_RUNS_FOLDER.name) / "none-account-labels.yml"
+    )
+    labels_patcher.start()
+    unittest.addModuleCleanup(labels_patcher.stop)
     unittest.addModuleCleanup(_RUNS_FOLDER.cleanup)
 
 
@@ -2003,6 +2008,386 @@ class RailAndAccountsTest(unittest.TestCase):
         )
         self.assertIn("<path ", multi)
         self.assertNotIn("<script", multi.lower())
+
+
+ACCOUNT_LABELS_FIXTURE = """\
+schema: 1
+updated_utc: '2026-12-15T13:55:00Z'
+accounts:
+- id: binance-spot-test04
+  name: Binance-spot-test04
+  connector: binance
+  email: test04@hummingbot.org
+  acct_type: sub
+  sub_name: test04
+  purpose: bot
+  wallet: ''
+  network: ''
+  note: ''
+  secret_file: binance.yml
+  bots: all
+  default: true
+- id: binance-perps-test04
+  name: Binance-perps-test04
+  connector: binance_perpetual
+  email: test04@hummingbot.org
+  acct_type: sub
+  sub_name: test04
+  purpose: bot
+  wallet: ''
+  network: ''
+  note: ''
+  secret_file: binance_perpetual.yml
+  bots: all
+  default: true
+- id: kucoin-test02
+  name: kucoin-test02
+  connector: kucoin
+  email: test02@hummingbot.org
+  acct_type: main
+  sub_name: ''
+  purpose: vault
+  wallet: ''
+  network: ''
+  note: ''
+  secret_file: ''
+  bots: all
+  default: false
+- id: lighter-perps-1
+  name: lighter-perps-1
+  connector: lighter_perpetual
+  email: ''
+  acct_type: main
+  sub_name: ''
+  purpose: bot
+  wallet: metamask
+  network: ethereum
+  note: ''
+  secret_file: lighter_perpetual.yml
+  bots: all
+  default: true
+"""
+
+
+class LabelParser(HTMLParser):
+    """Reads account groups, label chips, identity lines and labelled venue cells."""
+
+    def __init__(self):
+        super().__init__()
+        self.stack = []
+        self.sections = []
+        self.accounts = []
+        self.venues = []
+        self.balance_rows = []
+        self._group = None
+        self._account = None
+        self._market = None
+        self._bal = None
+        self._capture = None
+        self._chip_target = None
+        self._chip_text = ""
+
+    def inside(self, tag):
+        return any(item[0] == tag for item in self.stack)
+
+    def inside_class(self, tag, name):
+        return any(item[0] == tag and name in item[1] for item in self.stack)
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        classes = (attributes.get("class") or "").split()
+        self.stack.append((tag, classes, attributes))
+        if tag == "section" and "acct-group" in classes:
+            self._group = {"purpose": attributes.get("data-purpose"), "title": "", "accounts": []}
+            self.sections.append(self._group)
+        elif tag == "h2" and "acct-group-title" in classes and self._group is not None:
+            self._capture = ("section_title", self._group)
+        elif tag == "article" and "acct-card" in classes:
+            self._account = {
+                "account": attributes.get("data-account") or "",
+                "title": "",
+                "chips": [],
+                "identity": "",
+                "code": "",
+                "section": self._group["purpose"] if self._group else "",
+            }
+            self.accounts.append(self._account)
+            if self._group is not None:
+                self._group["accounts"].append(self._account["account"])
+        elif tag == "h2" and self._account is not None and self.inside_class("article", "acct-card"):
+            self._capture = ("account_title", self._account)
+        elif self._account is not None and tag == "code" and self.inside_class("p", "acct-id"):
+            self._capture = ("account_code", self._account)
+        elif tag == "tr" and self._market is None and self.inside("tbody") and self.inside_class("section", "markets"):
+            self._market = {"venue": "", "chips": [], "identity": "", "code": ""}
+            self.venues.append(self._market)
+        elif self._market is not None and tag == "b":
+            self._capture = ("market_venue", self._market)
+        elif self._market is not None and tag == "code":
+            self._capture = ("market_code", self._market)
+        elif tag == "p" and "identity" in classes:
+            target = self._account if self._account is not None and self.inside_class("article", "acct-card") else self._market
+            if target is not None:
+                self._capture = ("identity", target)
+        elif tag == "span" and "chip" in classes:
+            if self._account is not None and self.inside_class("article", "acct-card"):
+                self._chip_target = self._account
+            elif self._market is not None:
+                self._chip_target = self._market
+            elif self._bal is not None:
+                self._chip_target = self._bal
+            self._chip_text = ""
+        elif tag == "div" and "bal-row" in classes:
+            self._bal = {"dt": "", "chips": []}
+            self.balance_rows.append(self._bal)
+        elif self._bal is not None and tag == "dt":
+            self._capture = ("dt", self._bal)
+
+    def handle_endtag(self, tag):
+        if tag == "span" and self._chip_target is not None:
+            chip = self._chip_text.strip()
+            if chip:
+                self._chip_target["chips"].append(chip)
+            self._chip_target = None
+            self._chip_text = ""
+        if self._capture is not None:
+            closing = {
+                "section_title": "h2", "account_title": "h2", "account_code": "code",
+                "market_venue": "b", "market_code": "code", "identity": "p", "dt": "dt",
+            }[self._capture[0]]
+            if tag == closing:
+                self._capture = None
+        while self.stack:
+            open_tag = self.stack.pop()[0]
+            if open_tag == tag:
+                break
+        if tag == "article" and self._account is not None:
+            self._account = None
+        if tag == "tr" and self._market is not None:
+            self._market = None
+        if tag == "div" and self._bal is not None and not any(
+            item[0] == "div" and "bal-row" in item[1] for item in self.stack
+        ):
+            self._bal = None
+        if tag == "section" and self._group is not None and not self.inside_class("section", "acct-group"):
+            self._group = None
+
+    def handle_data(self, data):
+        if self._chip_target is not None:
+            self._chip_text += data
+            return
+        if self._capture is None:
+            return
+        text = data.strip()
+        if not text:
+            return
+        kind, target = self._capture
+        if kind in {"section_title", "account_title", "identity"}:
+            target[{"section_title": "title", "account_title": "title", "identity": "identity"}[kind]] += text
+        elif kind in {"market_venue", "market_code"}:
+            target[{"market_venue": "venue", "market_code": "code"}[kind]] += text
+        elif kind == "account_code":
+            target["code"] += text
+        elif kind == "dt":
+            target["dt"] += text
+
+
+def parse_labels(html_text):
+    parser = LabelParser()
+    parser.feed(html_text.decode() if isinstance(html_text, bytes) else html_text)
+    return parser
+
+
+class AccountLabelsTest(unittest.TestCase):
+    """HUD-50: label chips on Dashboard and Accounts, split Bot and Vault, label-only Vault cards."""
+
+    def setUp(self):
+        server.BALANCE_CACHE.clear()
+        server.BALANCE_LOCKS.clear()
+        server.TRADING_CACHE.clear()
+        server.BRIDGE_FAIL_UNTIL.clear()
+        server.reset_page_cache()
+        self.addCleanup(server.BALANCE_CACHE.clear)
+        self.addCleanup(server.BALANCE_LOCKS.clear)
+        self.addCleanup(server.TRADING_CACHE.clear)
+        self.addCleanup(server.BRIDGE_FAIL_UNTIL.clear)
+        self.addCleanup(server.reset_page_cache)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.password = self.folder / "password"
+        self.password.write_text("hunter2\n", encoding="utf-8")
+
+    def write_labels(self, text=ACCOUNT_LABELS_FIXTURE):
+        path = self.folder / "labels.yml"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def load_fixture(self):
+        path = self.write_labels()
+        with mock.patch.object(server, "ACCOUNT_LABELS_PATH", path):
+            return server.load_account_labels()
+
+    def test_load_account_labels_reads_schema_one_file_and_missing_or_wrong_schema_is_empty(self):
+        rows = self.load_fixture()
+        self.assertEqual(
+            [row["id"] for row in rows],
+            ["binance-spot-test04", "binance-perps-test04", "kucoin-test02", "lighter-perps-1"],
+        )
+        lighter = rows[3]
+        self.assertEqual((lighter["wallet"], lighter["network"], lighter["default"]), ("metamask", "ethereum", True))
+        self.assertEqual((rows[2]["purpose"], rows[2]["default"]), ("vault", False))
+        with mock.patch.object(server, "ACCOUNT_LABELS_PATH", self.folder / "missing.yml"):
+            self.assertEqual(server.load_account_labels(), [])
+        bad = self.folder / "bad.yml"
+        bad.write_text("schema: 2\naccounts: []\n", encoding="utf-8")
+        with mock.patch.object(server, "ACCOUNT_LABELS_PATH", bad):
+            self.assertEqual(server.load_account_labels(), [])
+
+    def test_label_matching_prefers_default_then_single_row_and_never_invents(self):
+        default = {"id": "a", "connector": "binance", "default": True}
+        other = {"id": "b", "connector": "binance", "default": False}
+        lone = {"id": "c", "connector": "kucoin", "default": False}
+        ambiguous = [{"id": "d", "connector": "grvt", "default": False}, {"id": "e", "connector": "grvt", "default": False}]
+        labels = [default, other, lone] + ambiguous
+        self.assertIs(server.match_account_label("binance", labels), default)
+        self.assertIs(server.match_account_label("kucoin", labels), lone)
+        self.assertIsNone(server.match_account_label("grvt", labels))
+        self.assertIsNone(server.match_account_label("derive", labels))
+        self.assertIsNone(server.match_account_label("", labels))
+
+    def test_chips_and_identity_follow_label_fields(self):
+        rows = {row["id"]: row for row in self.load_fixture()}
+        self.assertEqual(server.account_chips("binance", rows["binance-spot-test04"]), ["spot", "sub"])
+        self.assertEqual(server.account_chips("binance_perpetual", rows["binance-perps-test04"]), ["perps", "sub"])
+        self.assertEqual(server.account_chips("lighter_perpetual", rows["lighter-perps-1"]), ["perps", "main", "eth"])
+        self.assertEqual(server.account_chips("kucoin", rows["kucoin-test02"]), ["spot", "main"])
+        self.assertEqual(server.short_network("solana"), "sol")
+        self.assertEqual(server.short_network("avalanche"), "avax")
+        self.assertEqual(server.identity_text(rows["binance-spot-test04"]), "test04@hummingbot.org")
+        self.assertEqual(server.identity_text(rows["lighter-perps-1"]), "metamask")
+        self.assertEqual(
+            server.identity_text({"wallet": "0x23456789012345678901234567890123456723fe"}),
+            "0x23...23fe",
+        )
+
+    def test_dashboard_labeled_venues_replace_raw_ids_with_chips_and_identity(self):
+        labels = self.load_fixture()
+        row = make_row(
+            "hb1", style="Perps XEMM", script="perp.py",
+            legs=[("Lighter", "lighter_perpetual", "BNB-USDC"), ("GRVT", "grvt_perpetual", "BNB-USDT"), ("Binance", "binance", "SOL-USDT")],
+        )
+        row["legs"] = [dict(leg, label=server.match_account_label(leg["account"], labels)) for leg in row["legs"]]
+        row["balances"] = {
+            "state": "ok",
+            "venues": [
+                {"venue": "Lighter", "account": "lighter_perpetual", "assets": [("USDC", "96.15")], "label": server.match_account_label("lighter_perpetual", labels)},
+                {"venue": "GRVT", "account": "grvt_perpetual", "assets": [("USDT", "128.40")], "label": None},
+            ],
+        }
+        parsed = parse_labels(server.page([row], ""))
+        self.assertEqual(
+            [(venue["venue"], venue["chips"], venue["identity"], venue["code"]) for venue in parsed.venues],
+            [
+                ("Lighter", ["perps", "main", "eth"], "metamask", ""),
+                ("GRVT", [], "", "grvt_perpetual"),
+                ("Binance", ["spot", "sub"], "test04@hummingbot.org", ""),
+            ],
+        )
+        self.assertEqual(
+            [(item["dt"].strip(), item["chips"]) for item in parsed.balance_rows],
+            [("Lighter", ["perps", "main", "eth"]), ("GRVT", [])],
+        )
+
+    def test_build_rows_attaches_labels_to_legs_and_balance_rows(self):
+        labels = self.load_fixture()
+        root = self.folder / "hb1"
+        write_instance(
+            root,
+            {"conf_perp_xemm_bnb_grvt_lighter.yml": HB1_PERP_XEMM},
+            {},
+            [("logs_conf_perp_xemm_bnb_grvt_lighter.log", 0)],
+        )
+        bridge = FakeBridge()
+
+        def fake_api(path):
+            return {
+                "/docker/active-containers": (200, [{"name": "hb1", "status": "running"}]),
+                "/accounts/": (200, []),
+                "/accounts/gateway/wallets": (503, None),
+                "/bot-orchestration/bot-runs": (200, {}),
+            }.get(path, (404, None))
+
+        with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server, "api_get", fake_api
+        ), mock.patch.object(server, "instance_root", lambda name: root if name == "hb1" else None), mock.patch.object(
+            server, "strategy_note", lambda name: "bot program not started"
+        ), mock.patch.object(server, "load_account_labels", lambda: labels), mock.patch.object(
+            server.subprocess, "run", bridge
+        ):
+            rows, _note = server.build_rows()
+        legs = {leg["account"]: leg["label"] for leg in rows[0]["legs"]}
+        self.assertIsNone(legs["grvt_perpetual"])
+        self.assertEqual(legs["lighter_perpetual"]["id"], "lighter-perps-1")
+        venues = {venue["account"]: venue["label"] for venue in rows[0]["balances"]["venues"]}
+        self.assertIsNone(venues["grvt_perpetual"])
+        self.assertEqual(venues["lighter_perpetual"]["id"], "lighter-perps-1")
+
+    def test_accounts_split_bot_and_vault_and_show_label_only_vault_cards(self):
+        labels = self.load_fixture()
+        bridge = FakeBridge(
+            connectors={
+                "hb1": ["binance_perpetual", "grvt_perpetual", "lighter_perpetual", "derive_perpetual"],
+                "hummingbot": ["binance"],
+            }
+        )
+
+        def fake_api(path):
+            return {
+                "/docker/active-containers": (
+                    200,
+                    [{"name": "hb1", "status": "running"}, {"name": "hummingbot", "status": "running"}],
+                ),
+            }.get(path, (404, None))
+
+        with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server, "api_get", fake_api
+        ), mock.patch.object(server, "load_account_labels", lambda: labels), mock.patch.object(
+            server.subprocess, "run", bridge
+        ), mock.patch.object(server, "instance_root", lambda name: None):
+            accounts, _note = server.build_accounts()
+        html = server.accounts_page(accounts, "")
+        parsed = parse_labels(html)
+        self.assertEqual(
+            [(section["purpose"], section["title"]) for section in parsed.sections],
+            [("bot", "Bot"), ("vault", "Vault")],
+        )
+        self.assertEqual(parsed.sections[0]["accounts"], ["binance", "binance_perpetual", "derive_perpetual", "grvt_perpetual", "hyperliquid", "lighter_perpetual"])
+        self.assertEqual(parsed.sections[1]["accounts"], ["kucoin"])
+        cards = {card["account"]: card for card in parsed.accounts}
+        self.assertEqual((cards["binance"]["title"], cards["binance"]["chips"], cards["binance"]["identity"]), ("Binance", ["spot", "sub"], "test04@hummingbot.org"))
+        self.assertEqual((cards["binance_perpetual"]["chips"], cards["binance_perpetual"]["identity"]), (["perps", "sub"], "test04@hummingbot.org"))
+        self.assertEqual((cards["lighter_perpetual"]["title"], cards["lighter_perpetual"]["chips"], cards["lighter_perpetual"]["identity"]), ("Lighter", ["perps", "main", "eth"], "metamask"))
+        self.assertEqual((cards["grvt_perpetual"]["chips"], cards["grvt_perpetual"]["code"]), ([], "grvt_perpetual"))
+        self.assertEqual((cards["derive_perpetual"]["chips"], cards["derive_perpetual"]["code"]), ([], "derive_perpetual"))
+        self.assertEqual((cards["kucoin"]["title"], cards["kucoin"]["chips"], cards["kucoin"]["identity"], cards["kucoin"]["code"]), ("KuCoin", ["spot", "main"], "test02@hummingbot.org", ""))
+        shell = parse_shell(html)
+        notes = {card["account"]: card["note"] for card in shell.accounts}
+        self.assertEqual(notes["derive_perpetual"], "Balances unavailable right now")
+        self.assertEqual(notes["kucoin"], "No non-zero balances reported")
+        self.assertTrue(notes["binance"].startswith("Reported by the exchanges"))
+
+    def test_key_backed_vault_card_moves_to_vault_without_a_duplicate_label_only_card(self):
+        labels = self.load_fixture()
+        rows = [
+            {"venue": "KuCoin", "account": "kucoin", "assets": [("USDT", "12.00")], "unavailable": False, "bots": ["hb1"]},
+        ]
+        labelled = server.apply_account_labels(rows, labels)
+        self.assertEqual(len(labelled), 1)
+        self.assertEqual(labelled[0]["label"]["id"], "kucoin-test02")
+        self.assertEqual(server.account_purpose(labelled[0]), "vault")
+        parsed = parse_labels(server.accounts_page(labelled, ""))
+        self.assertEqual([(section["purpose"], section["accounts"]) for section in parsed.sections], [("vault", ["kucoin"])])
 
 
 if __name__ == "__main__":

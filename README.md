@@ -5,7 +5,7 @@ A private page that lists running Hummingbot bots and connected venue accounts. 
 A left rail of large icons (a top bar on a phone) switches between two pages:
 
 - **Dashboard** (the default at `/`): today's bot cards
-- **Accounts** at `/accounts`: every connector Hummingbot has keys for, such as Binance, Hyperliquid, Evedex, GRVT, Lighter, dYdX and Derive, with the balances each exchange reports as a USDT total and a pie chart
+- **Accounts** at `/accounts`: every connector Hummingbot has keys for, such as Binance, Hyperliquid, Evedex, GRVT, Lighter, dYdX and Derive, with the balances each exchange reports as a USDT total and a pie chart, split into Bot and Vault sections
 
 The Dashboard page shows:
 
@@ -13,7 +13,7 @@ The Dashboard page shows:
 - phase: Initial Connector Test, Live Run Test, Production Run, or Unlabeled
 - trading style: Market making, XEMM, Spot XEMM, Perps XEMM, Arbitrage, Directional, or Unlabeled
 - trading numbers: the run number, with P&L, trading volume, fill count and duration from that run's review summary or, before a review, from the bot's strategy database, and an All Runs list of every finished run
-- venues and venue account names, each venue on the same row as its market pair
+- venues and venue account names, each venue on the same row as its market pair; a labeled venue shows its account chips and email or wallet identity instead of the raw connector id
 - account balances: each strategy venue's totals for the assets its pairs trade, as the connected exchange reports them
 - the account name, and the wallet only when the wallet service is connected
 
@@ -26,6 +26,8 @@ It listens on 127.0.0.1 port 8091. It is not meant to be opened on the public in
 It reads the Hummingbot API on the same machine, on port 8000. The API username and password are taken from the running hummingbot-api container when the page starts. They are not stored in this repository.
 
 Phase and style come from a labels file on the server. A sample is `bot-labels.example.yml`.
+
+Account identity comes from `/var/lib/openbot/account-labels/labels.yml` (schema 1), the file maintained by `labelctl.py`. The page only reads it; a missing or unreadable file leaves every card unlabeled. For a connector, the page uses the row marked default for that connector, or its single row when there is no default. A matched account shows chips: market `spot` or `perps` from the connector (`_perpetual` is perps), account `main` or `sub` from the label, and a short network chip when set (`ethereum` is `eth`, `solana` is `sol`, `avalanche` is `avax`). The identity line is the label email when set, otherwise the wallet app name (or a truncated `0x...` address when the value is an address). Accounts puts rows with purpose `vault` in the Vault section, shows a label-only Vault card when that label has no connector key, and keeps unlabeled connectors in the Bot section with their raw connector id.
 
 Venues and pairs come from the script settings of each bot's newest strategy run. One-off checks, scripts named `*_once.py`, are skipped unless nothing else has run. Values that look like secrets are left off the page.
 
@@ -56,7 +58,7 @@ The page reads these files and never writes to that folder. It groups them by co
 
 Each Dashboard card with a strategy shows its Balances under Venues: one row per venue in the strategy, listing only the non-zero balances for assets named by the strategy pairs (each pair's base and quote). Amounts are trimmed to two decimal places. Other coins the account holds, and zero balances, are left out. A venue with no key file on the host says No keys on this host. A venue whose key file exists but whose exchange refused the request, such as a failed login or a rate limit, says Unavailable instead of showing an empty wallet. A venue with nothing non-zero for the strategy pairs says no balance. A card with a script but no venue account says there is no strategy venue to ask.
 
-The Accounts page lists every connector key file across the running bot containers, using the bridge's password-free `connectors` command. A key file missing from the balances answer gets a card marked unavailable. A Total Balance at the top sums every card's USDT equivalent. Each card is titled by the venue name, shows the connector id, a prominent USDT total, and a colorful pie chart with a legend for balances worth at least $1. Dust under $1 stays in the card total and off the chart. Stables (USDT, USDC, USD, FDUSD, USDE, DAI) count as $1; other assets use the latest bot fill price in one of those quotes from the strategy SQLite files. Assets with no known fill price are left out of the USDT total and the pie, and the card says so. The same ten-minute cache and bridge call serve both pages, so opening Accounts after Dashboard does not multiply exchange requests for a container that was already fetched.
+The Accounts page lists every connector key file across the running bot containers, using the bridge's password-free `connectors` command. A key file missing from the balances answer gets a card marked unavailable. A Total Balance at the top sums every card's USDT equivalent. Each card is titled by the venue name, shows the connector id when unlabeled (otherwise the account chips and identity line), a prominent USDT total, and a colorful pie chart with a legend for balances worth at least $1. Dust under $1 stays in the card total and off the chart. Stables (USDT, USDC, USD, FDUSD, USDE, DAI) count as $1; other assets use the latest bot fill price in one of those quotes from the strategy SQLite files. Assets with no known fill price are left out of the USDT total and the pie, and the card says so. The same ten-minute cache and bridge call serve both pages, so opening Accounts after Dashboard does not multiply exchange requests for a container that was already fetched.
 
 They come from the host bridge mounted inside each bot's container. `hb_bridge.py balances` is the same code path as the Hummingbot client's `balance` command; it decrypts every connector that has keys and asks each exchange, and the Dashboard card then keeps only the strategy's venues. `hb_bridge.py connectors` lists the connector key files without a password and without calling an exchange; Accounts calls it once per bot, and a Dashboard card calls it only when a strategy venue is missing from the balances answer, to tell a missing key file from an exchange refusal. The page makes one balances call per bot, whether or not the bot program is running, since the bridge needs the client password rather than a live strategy. Asking the bridge for just the strategy venues would take an edit to `hb_bridge.py` on the host, which this change does not make.
 
