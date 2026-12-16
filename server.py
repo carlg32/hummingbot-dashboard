@@ -431,14 +431,13 @@ def identity_text(label: dict) -> str:
     return "\n".join(lines)
 
 
-def chips_markup(connector: str, label: dict, small: bool = False) -> str:
+def chips_markup(connector: str, label: dict) -> str:
     chips = account_chips(connector, label)
     pieces = []
     for index, chip in enumerate(chips):
         css = "chip chip-market" if index == 0 else "chip"
         pieces.append(f'<span class="{css}">{html.escape(chip)}</span>')
-    wrapper = "chips chips-small" if small else "chips"
-    return f'<span class="{wrapper}">{"".join(pieces)}</span>'
+    return f'<span class="chips">{"".join(pieces)}</span>'
 
 
 def identity_markup(label: dict) -> str:
@@ -1667,8 +1666,6 @@ def balances_strip(balances: dict | None) -> str:
     rows = []
     for venue in venues:
         label = html.escape(venue.get("venue") or "Venue")
-        if venue.get("label"):
-            label += chips_markup(venue.get("account") or "", venue["label"], small=True)
         if venue.get("no_keys"):
             rows.append(
                 f'<div class="bal-row"><dt>{label}</dt><dd class="bal-none">No keys on this host</dd></div>'
@@ -1997,9 +1994,6 @@ def build_rows() -> tuple[list[dict], str]:
                 [leg["pair"] for leg in legs if leg.get("pair")],
             )
         )
-        leg_labels = {leg["account"]: leg.get("label") for leg in legs if leg.get("account")}
-        for venue in (row["balances"] or {}).get("venues") or []:
-            venue["label"] = leg_labels.get(venue.get("account"))
         return row
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -2177,9 +2171,6 @@ p { margin: 0; color: var(--soft); font-size: 14px; }
 }
 .identity { margin-top: 4px; font-size: 12.5px; color: var(--soft); overflow-wrap: anywhere; }
 .identity .addr { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
-.chips-small { margin: 0 0 0 6px; gap: 4px; vertical-align: middle; }
-.chips-small .chip { padding: 1px 6px; font-size: 10px; text-transform: none; letter-spacing: 0; }
-.bal-row dt .chips-small { display: inline-flex; }
 .acct { margin-top: 7px; color: var(--muted); font-size: 13px; }
 .total-balance {
   margin: 0; padding: 16px 20px 18px; background: var(--card);
