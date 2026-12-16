@@ -2582,13 +2582,6 @@ class AccountLabelsTest(unittest.TestCase):
             legs=[("Lighter", "lighter_perpetual", "BNB-USDC"), ("GRVT", "grvt_perpetual", "BNB-USDT"), ("Binance", "binance", "SOL-USDT")],
         )
         row["legs"] = [dict(leg, label=server.match_account_label(leg["account"], labels)) for leg in row["legs"]]
-        row["balances"] = {
-            "state": "ok",
-            "venues": [
-                {"venue": "Lighter", "account": "lighter_perpetual", "assets": [("USDC", "96.15")], "label": server.match_account_label("lighter_perpetual", labels)},
-                {"venue": "GRVT", "account": "grvt_perpetual", "assets": [("USDT", "128.40")], "label": None},
-            ],
-        }
         parsed = parse_labels(server.page([row], ""))
         self.assertEqual(
             [(venue["venue"], venue["chips"], venue["identity"], venue["code"]) for venue in parsed.venues],
@@ -2598,12 +2591,9 @@ class AccountLabelsTest(unittest.TestCase):
                 ("Binance", ["spot", "sub"], "test04@hummingbot.org", ""),
             ],
         )
-        self.assertEqual(
-            [(item["dt"].strip(), item["chips"]) for item in parsed.balance_rows],
-            [("Lighter", ["perps", "main", "eth"]), ("GRVT", [])],
-        )
 
-    def test_build_rows_attaches_labels_to_legs_and_balance_rows(self):
+    def test_dashboard_balance_rows_show_venue_name_without_account_chips(self):
+        """Balances rows carry no chips: the Venues rows above already show them for the same account."""
         labels = self.load_fixture()
         root = self.folder / "hb1"
         write_instance(
@@ -2629,13 +2619,15 @@ class AccountLabelsTest(unittest.TestCase):
         ), mock.patch.object(server, "load_account_labels", lambda: labels), mock.patch.object(
             server.subprocess, "run", bridge
         ):
-            rows, _note = server.build_rows()
+            rows, note = server.build_rows()
         legs = {leg["account"]: leg["label"] for leg in rows[0]["legs"]}
         self.assertIsNone(legs["grvt_perpetual"])
         self.assertEqual(legs["lighter_perpetual"]["id"], "lighter-perps-1")
-        venues = {venue["account"]: venue["label"] for venue in rows[0]["balances"]["venues"]}
-        self.assertIsNone(venues["grvt_perpetual"])
-        self.assertEqual(venues["lighter_perpetual"]["id"], "lighter-perps-1")
+        parsed = parse_labels(server.page(rows, note))
+        self.assertEqual(
+            [(item["dt"].strip(), item["chips"]) for item in parsed.balance_rows],
+            [("GRVT", []), ("Lighter", [])],
+        )
 
     def test_accounts_split_bot_and_vault_and_show_label_only_vault_cards(self):
         labels = self.load_fixture()
