@@ -46,6 +46,10 @@ Intents:
   inside the trading window, so a perps card with no run summary matches the review
   net P&L; millisecond rows stay as written, and payments before the first order stay
   out in each unit.
+- HUD-45 fixes 2-4: Accounts lists every connector key file the bridge's password-free
+  connectors command reports and marks key files missing from balances Unavailable;
+  a strategy venue with no key file says No keys on this host, one whose exchange
+  refused it still says Unavailable, and one with nothing non-zero says no balance.
 """
 
 import json
@@ -1130,10 +1134,11 @@ class MoneyFormatTest(unittest.TestCase):
 class FakeBridge:
     """Stands in for docker exec, answering the way hb_bridge.py does."""
 
-    def __init__(self, totals=None, fail=None, delay=0.0):
+    def __init__(self, totals=None, fail=None, delay=0.0, connectors=None):
         self.totals = BRIDGE_TOTALS if totals is None else totals
         self.fail = fail
         self.delay = delay
+        self.connectors = connectors
         self.calls = []
 
     def __call__(self, argv, **kwargs):
@@ -1150,6 +1155,15 @@ class FakeBridge:
             body = json.dumps({"ok": False, "error": "login failed: InvalidPasswordError"})
             return subprocess.CompletedProcess(argv, 0, body, "")
         container = argv[3]
+        if argv[-1] == "connectors":
+            if self.connectors is None:
+                keys = sorted((self.totals.get(container) or {}).keys())
+            elif isinstance(self.connectors, dict):
+                keys = list(self.connectors.get(container, []))
+            else:
+                keys = list(self.connectors)
+            body = json.dumps({"ok": True, "connectors": keys})
+            return subprocess.CompletedProcess(argv, 0, body, "")
         body = json.dumps({"ok": True, "balances": self.totals.get(container, {})})
         return subprocess.CompletedProcess(argv, 0, body, "")
 
@@ -1275,7 +1289,7 @@ class BalancesTest(unittest.TestCase):
 
         self.assertEqual(card["balances"]["rows"], [["GRVT", "10.00 USDT"]])
 
-    def test_a_venue_whose_balances_are_all_zero_shows_no_amounts(self):
+    def test_a_venue_whose_balances_are_all_zero_says_no_balance(self):
         totals = {"hb1": {"grvt_perpetual": {"USDC": "0.000000"}}}
         balances = self.fetch(
             FakeBridge(totals=totals), connectors=("grvt_perpetual",), pairs=("BNB-USDC",)
@@ -1283,19 +1297,34 @@ class BalancesTest(unittest.TestCase):
 
         card = parse([make_row("hb1", style="Perps XEMM", script="perp.py", balances=balances)]).cards[0]
 
-        self.assertEqual(card["balances"]["rows"], [])
-        self.assertEqual(card["balances"]["note"], "No non-zero balances reported")
+        self.assertEqual(card["balances"]["rows"], [["GRVT", "no balance"]])
+        self.assertTrue(card["balances"]["note"].startswith("Reported by the exchanges · as of "))
 
     def test_a_venue_the_exchange_refused_says_unavailable(self):
         totals = {"hb1": {"grvt_perpetual": {"USDT": "128.40"}}}
+        bridge = FakeBridge(totals=totals, connectors={"hb1": ["grvt_perpetual", "lighter_perpetual"]})
 
-        balances = self.fetch(FakeBridge(totals=totals))
+        balances = self.fetch(bridge)
 
         card = parse([make_row("hb1", style="Perps XEMM", script="perp.py", balances=balances)]).cards[0]
         self.assertEqual(
             card["balances"]["rows"],
             [["GRVT", "128.40 USDT"], ["Lighter", "Unavailable"]],
         )
+
+    def test_a_venue_without_a_key_file_says_no_keys_on_this_host(self):
+        # HUD-45 fix 3: a missing key file is not an exchange refusal.
+        totals = {"hb1": {"grvt_perpetual": {"USDT": "128.40"}}}
+        bridge = FakeBridge(totals=totals, connectors={"hb1": ["grvt_perpetual"]})
+
+        balances = self.fetch(bridge)
+
+        card = parse([make_row("hb1", style="Perps XEMM", script="perp.py", balances=balances)]).cards[0]
+        self.assertEqual(
+            card["balances"]["rows"],
+            [["GRVT", "128.40 USDT"], ["Lighter", "No keys on this host"]],
+        )
+        self.assertTrue(balances["venues"][1]["no_keys"])
 
     def test_a_card_with_no_strategy_venue_asks_no_exchange(self):
         bridge = FakeBridge()
@@ -1734,7 +1763,10 @@ class RailAndAccountsTest(unittest.TestCase):
             [card["title"] for card in shell.accounts],
             ["Binance", "Binance", "GRVT", "Hyperliquid", "Lighter"],
         )
-        self.assertEqual(len(bridge.calls), 2)
+        self.assertEqual(len(bridge.calls), 4)
+        self.assertEqual(
+            sum(1 for call in bridge.calls if call["argv"][-1] == "connectors"), 2
+        )
 
     def test_accounts_reuses_the_dashboard_bridge_cache(self):
         bridge = FakeBridge()
@@ -1762,7 +1794,9 @@ class RailAndAccountsTest(unittest.TestCase):
             server.build_rows()
             server.build_accounts()
 
-        self.assertEqual(len(bridge.calls), 1)
+        self.assertEqual(
+            [call["argv"][-1] for call in bridge.calls], ["balances", "connectors"]
+        )
 
     def test_accounts_runs_one_bridge_at_a_time_and_still_lists_every_container(self):
         # On the live 4-core host, five bridges started together all hit the kill timeout,
@@ -1801,11 +1835,47 @@ class RailAndAccountsTest(unittest.TestCase):
             accounts, _note = server.build_accounts()
 
         self.assertEqual(running["most"], 1)
-        self.assertEqual(len(answer.calls), 5)
+        self.assertEqual(len(answer.calls), 10)
+        self.assertEqual(
+            sum(1 for call in answer.calls if call["argv"][-1] == "connectors"), 5
+        )
         self.assertEqual(
             sorted(row["account"] for row in accounts),
             sorted(f"binance_{name}" for name in totals),
         )
+
+    def test_accounts_lists_every_key_file_and_marks_missing_ones_unavailable(self):
+        # HUD-45 fix 2: key files missing from balances still get a row, as unavailable.
+        totals = {"hb1": {"grvt_perpetual": {"USDT": "10"}}}
+        key_files = {"hb1": ["derive_perpetual", "dydx_v4_perpetual", "grvt_perpetual"]}
+        bridge = FakeBridge(totals=totals, connectors=key_files)
+
+        def fake_api(path):
+            return {
+                "/docker/active-containers": (200, [{"name": "hb1", "status": "running"}]),
+            }.get(path, (404, None))
+
+        with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server, "api_get", fake_api
+        ), mock.patch.object(server.subprocess, "run", bridge), mock.patch.object(
+            server, "instance_root", lambda name: None
+        ):
+            accounts, _note = server.build_accounts()
+
+        by_account = {row["account"]: row for row in accounts}
+        self.assertEqual(sorted(by_account), sorted(key_files["hb1"]))
+        self.assertTrue(by_account["derive_perpetual"]["unavailable"])
+        self.assertEqual(by_account["derive_perpetual"]["assets"], [])
+        self.assertTrue(by_account["dydx_v4_perpetual"]["unavailable"])
+        self.assertFalse(by_account["grvt_perpetual"]["unavailable"])
+        connectors_calls = [call for call in bridge.calls if call["argv"][-1] == "connectors"]
+        self.assertEqual(len(connectors_calls), 1)
+        self.assertEqual(connectors_calls[0]["input"], "")
+        shell = parse_shell(server.accounts_page(accounts, ""))
+        notes = {card["account"]: card["note"] for card in shell.accounts}
+        self.assertEqual(notes["derive_perpetual"], "Balances unavailable right now")
+        self.assertEqual(notes["dydx_v4_perpetual"], "Balances unavailable right now")
+        self.assertTrue(notes["grvt_perpetual"].startswith("Reported by the exchanges"))
 
     def test_handler_serves_dashboard_by_default_and_accounts_at_its_path(self):
         handler = server.Handler.__new__(server.Handler)
