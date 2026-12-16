@@ -29,6 +29,10 @@ Intents:
   card and a Total Balance at the top, prices stables at $1 and other assets at the
   latest bot fill in a stable quote, and turns the left rail's Dashboard and Accounts
   labels into larger icon links that keep accessible names.
+- HUD-54: Vault (and other) account cards price non-stable holdings such as BTC from the
+  local Hummingbot API market rate when no bot fill exists, include every asset worth more
+  than $1 in the pie, legend, card total and page Total Balance, and name assets that still
+  have no price source instead of guessing.
 - HUD-27: page requests serve the last known Dashboard/Accounts snapshot at once with
   a background refresh and an age caption; a container whose bridge keeps failing is
   not retried until the backoff elapses, and last good balances are kept.
@@ -1147,7 +1151,12 @@ class FakeBridge:
         self.calls = []
 
     def __call__(self, argv, **kwargs):
-        self.calls.append({"argv": list(argv), "input": kwargs.get("input")})
+        argv = list(argv)
+        # Only stand in for hb_bridge.py docker exec; docker inspect for API creds and
+        # other host commands must not be counted as bridge balance/connector calls.
+        if not argv or argv[-1] not in {"balances", "balance", "connectors", "strategies", "status"}:
+            return subprocess.CompletedProcess(argv, 1, "", "not bridge")
+        self.calls.append({"argv": argv, "input": kwargs.get("input")})
         if self.delay:
             time.sleep(self.delay)
         if self.fail == "timeout":
@@ -1964,7 +1973,7 @@ class RailAndAccountsTest(unittest.TestCase):
         self.assertNotIn("BNB", legend_text)  # under $1 off the legend
         self.assertNotIn("WLFI", legend_text)  # unpriced off the legend
         self.assertIn("under $1 included in the total", shell.accounts[0]["note"])
-        self.assertIn("without a fill price left out of the total", shell.accounts[0]["note"])
+        self.assertIn("without a price source left out of the total", shell.accounts[0]["note"])
         self.assertEqual(shell.accounts[0]["from"], [])
         self.assertNotIn(">From<", html)
         self.assertIn("<svg class=\"pie\"", html)
@@ -2388,6 +2397,89 @@ class AccountLabelsTest(unittest.TestCase):
         self.assertEqual(server.account_purpose(labelled[0]), "vault")
         parsed = parse_labels(server.accounts_page(labelled, ""))
         self.assertEqual([(section["purpose"], section["accounts"]) for section in parsed.sections], [("vault", ["kucoin"])])
+
+    def test_vault_card_includes_btc_over_one_dollar_from_market_rate(self):
+        # HUD-54: vault non-stables use market USDT rates when bots never filled them.
+        labels = self.load_fixture()
+        bridge = FakeBridge(
+            totals={
+                "hummingbot": {
+                    "kucoin": {"BTC": "0.05", "USDT": "100.00", "WLFI": "5.00"},
+                }
+            },
+            connectors={"hummingbot": ["kucoin"]},
+        )
+
+        def fake_api(path):
+            if path == "/docker/active-containers":
+                return 200, [{"name": "hummingbot", "status": "running"}]
+            if path == "/market-data/pool-prices":
+                return 200, {"quote_token": "USDT", "prices_count": 1, "prices": {"BTC-USDT": "50000"}}
+            if path.startswith("/market-data/"):
+                return 200, {}
+            return 404, None
+
+        def fake_post(path, payload):
+            # Pool already priced BTC; leftover symbols such as WLFI stay unpriced.
+            if path in {"/market-data/rates", "/market-data/prices"}:
+                return 200, {"rates": {}, "prices": {}}
+            self.fail(f"unexpected market POST {path} {payload}")
+
+        with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server, "api_get", fake_api
+        ), mock.patch.object(server, "api_post", fake_post), mock.patch.object(
+            server, "load_account_labels", lambda: labels
+        ), mock.patch.object(server.subprocess, "run", bridge), mock.patch.object(
+            server, "instance_root", lambda name: None
+        ), mock.patch.object(server, "collect_fill_prices", lambda names: {}):
+            accounts, _note = server.build_accounts()
+        self.assertEqual(len(accounts), 1)
+        self.assertEqual(server.account_purpose(accounts[0]), "vault")
+        valuation = accounts[0]["valuation"]
+        # 0.05 BTC * 50000 + 100 USDT = 2600; WLFI stays unpriced with no source.
+        self.assertEqual(valuation["total"], Decimal("2600.00"))
+        self.assertEqual([item["symbol"] for item in valuation["slices"]], ["BTC", "USDT"])
+        self.assertEqual(valuation["unpriced"], [("WLFI", "5.00")])
+
+        html = server.accounts_page(accounts, "").decode()
+        shell = parse_shell(html)
+        self.assertEqual(shell.total_value, "$2,600.00")
+        vault = next(card for card in shell.accounts if card["account"] == "kucoin")
+        self.assertEqual(vault["total"], "$2,600.00USDT equivalent")
+        legend = " ".join(vault["legend"])
+        self.assertIn("BTC", legend)
+        self.assertIn("USDT", legend)
+        self.assertNotIn("WLFI", legend)
+        self.assertIn("without a price source left out of the total", vault["note"])
+        self.assertIn("WLFI", vault["note"])
+
+    def test_market_prices_fill_gaps_and_never_guess(self):
+        # HUD-54: pool rates price missing bases; empty answers leave the asset unpriced.
+        posts = []
+
+        def fake_post(path, payload):
+            posts.append((path, payload))
+            return 200, {"rates": {}, "prices": {}}
+
+        with mock.patch.object(
+            server,
+            "api_get",
+            side_effect=lambda path: (
+                (200, {"prices": {"ETH-USDT": "2000", "BTC-USDC": "45000"}})
+                if path == "/market-data/pool-prices"
+                else (200, {})
+            ),
+        ), mock.patch.object(server, "api_post", side_effect=fake_post):
+            prices = server.collect_market_prices({"BTC", "ETH", "NOPE"})
+        self.assertTrue(posts)  # NOPE still asks the market; BTC/ETH came from the pool
+        self.assertEqual(prices["ETH"], Decimal("2000"))
+        self.assertEqual(prices["BTC"], Decimal("45000"))
+        self.assertNotIn("NOPE", prices)
+
+        with mock.patch.object(server, "api_get", return_value=(500, None)), mock.patch.object(
+            server, "api_post", return_value=(500, None)
+        ):
+            self.assertEqual(server.collect_market_prices({"BTC"}), {})
 
 
 if __name__ == "__main__":
