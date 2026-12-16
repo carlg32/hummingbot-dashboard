@@ -179,6 +179,35 @@ def api_get(path: str) -> tuple[int, object]:
     return status, body
 
 
+def api_post(path: str, payload: dict) -> tuple[int, object]:
+    """JSON POST to the local Hummingbot API with the same basic auth as api_get."""
+    username, password = api_credentials()
+    token = base64.b64encode(f"{username}:{password}".encode()).decode()
+    body_bytes = json.dumps(payload).encode()
+    request = urllib.request.Request(
+        API_BASE + path,
+        data=body_bytes,
+        headers={
+            "Authorization": "Basic " + token,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=12) as response:
+            raw = response.read(200_000)
+            status = response.status
+    except urllib.error.HTTPError as exc:
+        raw = exc.read(20_000)
+        status = exc.code
+    try:
+        body = json.loads(raw.decode(errors="replace") or "null")
+    except json.JSONDecodeError:
+        body = None
+    return status, body
+
+
 def load_labels() -> dict[str, dict[str, str]]:
     labels: dict[str, dict[str, str]] = {}
     if not LABELS_PATH.exists():
@@ -979,10 +1008,11 @@ def normalize_asset(symbol: str) -> str:
 
 
 def unit_price_usdt(symbol: str, fill_prices: dict[str, Decimal]) -> Decimal | None:
-    """USDT price of one unit: stables at $1, otherwise the latest bot fill in a $1 quote.
+    """USDT price of one unit: stables at $1, otherwise a price from the given map.
 
-    No live ticker or outside network call is used. An asset the bots never filled in a
-    stable quote has no price here and is left out of USDT totals and the pie.
+    The map is filled from bot fills first, then the local Hummingbot API market rates
+    for anything still missing. An asset with no entry has no price here and is left out
+    of USDT totals and the pie so the card can say so instead of guessing.
     """
     key = normalize_asset(symbol)
     if not key:
@@ -1036,6 +1066,90 @@ def collect_fill_prices(container_names: list[str]) -> dict[str, Decimal]:
     return {asset: pair[1] for asset, pair in latest.items()}
 
 
+def _take_usdt_prices(price_map: object, assets: set[str], found: dict[str, Decimal]) -> None:
+    """Copy positive ASSET-USDT/USDC/USD prices from a pair->price map into found."""
+    if not isinstance(price_map, dict):
+        return
+    for asset in assets:
+        if asset in found:
+            continue
+        for quote in ("USDT", "USDC", "USD"):
+            raw = price_map.get(f"{asset}-{quote}")
+            if raw is None:
+                continue
+            try:
+                price = Decimal(str(raw))
+            except Exception:
+                continue
+            if price > 0:
+                found[asset] = price
+                break
+
+
+def collect_market_prices(assets: set[str]) -> dict[str, Decimal]:
+    """USDT unit prices from the local Hummingbot API for assets with no bot fill.
+
+    Uses the shared ticker pool when it already has a pair, then asks Binance public
+    prices for any still missing. Failures leave the asset unpriced so the card notes
+    the missing source rather than inventing a value.
+    """
+    wanted = {asset for asset in assets if asset and asset not in PAR_QUOTES}
+    if not wanted:
+        return {}
+    found: dict[str, Decimal] = {}
+    try:
+        status, body = api_get("/market-data/pool-prices")
+    except Exception as exc:
+        logger.warning("market pool prices unavailable: %s", type(exc).__name__)
+        status, body = 0, None
+    if status == 200 and isinstance(body, dict):
+        _take_usdt_prices(body.get("prices"), wanted, found)
+    missing = sorted(asset for asset in wanted if asset not in found)
+    if missing:
+        # Warm the public ticker pool so rates and pool-prices can resolve common pairs.
+        try:
+            api_get("/market-data/tickers?connectors=binance")
+        except Exception as exc:
+            logger.warning("market tickers unavailable: %s", type(exc).__name__)
+        try:
+            status, body = api_post(
+                "/market-data/rates",
+                {"trading_pairs": [f"{asset}-USDT" for asset in missing]},
+            )
+        except Exception as exc:
+            logger.warning("market rates unavailable: %s", type(exc).__name__)
+            status, body = 0, None
+        if status == 200 and isinstance(body, dict):
+            rates = body.get("rates") or {}
+            if isinstance(rates, dict):
+                for asset in list(missing):
+                    raw = rates.get(f"{asset}-USDT")
+                    if raw is None:
+                        continue
+                    try:
+                        price = Decimal(str(raw))
+                    except Exception:
+                        continue
+                    if price > 0:
+                        found[asset] = price
+        missing = sorted(asset for asset in wanted if asset not in found)
+    if missing:
+        try:
+            status, body = api_post(
+                "/market-data/prices",
+                {
+                    "connector_name": "binance",
+                    "trading_pairs": [f"{asset}-USDT" for asset in missing],
+                },
+            )
+        except Exception as exc:
+            logger.warning("market connector prices unavailable: %s", type(exc).__name__)
+            status, body = 0, None
+        if status == 200 and isinstance(body, dict):
+            _take_usdt_prices(body.get("prices"), set(missing), found)
+    return found
+
+
 def value_account_assets(
     assets: list[tuple[str, str]], fill_prices: dict[str, Decimal]
 ) -> dict:
@@ -1043,7 +1157,7 @@ def value_account_assets(
 
     The card total sums every priced asset, including those under $1. The pie and legend
     keep only slices of at least DUST_USDT. Unpriced assets are counted but left out of
-    both the total and the chart.
+    both the total and the chart so the card can name the missing price source.
     """
     priced: list[dict] = []
     unpriced: list[tuple[str, str]] = []
@@ -1863,10 +1977,11 @@ def build_accounts() -> tuple[list[dict], str]:
 
     The bridge decrypts each connector that has keys, so the Accounts page lists those
     venues (Binance, Hyperliquid, GRVT, and the rest) rather than only strategy legs.
-    Each row also carries a USDT valuation from stables at $1 and bot fill prices.
-    Containers are read in parallel, but their bridge runs take BRIDGE_SLOT one at a
-    time; each container still makes one call and shares BALANCE_CACHE with the
-    Dashboard path.
+    Each row also carries a USDT valuation from stables at $1, bot fill prices, and
+    local market rates for anything still missing (so vault holdings like BTC join the
+    card and page totals when priced above dust). Containers are read in parallel, but
+    their bridge runs take BRIDGE_SLOT one at a time; each container still makes one
+    call and shares BALANCE_CACHE with the Dashboard path.
     """
     status, containers = api_get("/docker/active-containers")
     if status != 200 or not isinstance(containers, list):
@@ -1907,8 +2022,17 @@ def build_accounts() -> tuple[list[dict], str]:
     fill_prices = collect_fill_prices(names)
     rows = merge_account_rows(collected)
     rows = apply_account_labels(rows, load_account_labels())
+    needed: set[str] = set()
     for row in rows:
-        row["valuation"] = value_account_assets(row.get("assets") or [], fill_prices)
+        for symbol, _amount in row.get("assets") or []:
+            key = normalize_asset(symbol)
+            if key and key not in PAR_QUOTES and key not in fill_prices:
+                needed.add(key)
+    # Fills win when both sources have a price; market rates only fill the gaps.
+    prices = dict(collect_market_prices(needed))
+    prices.update(fill_prices)
+    for row in rows:
+        row["valuation"] = value_account_assets(row.get("assets") or [], prices)
     return rows, ""
 
 
@@ -2452,7 +2576,7 @@ def account_card(row: dict) -> str:
             names = ", ".join(symbol for symbol, _amount in unpriced[:6])
             more = "" if len(unpriced) <= 6 else f" +{len(unpriced) - 6} more"
             notes.append(
-                f"{len(unpriced)} without a fill price left out of the total ({html.escape(names)}{more})"
+                f"{len(unpriced)} without a price source left out of the total ({html.escape(names)}{more})"
             )
         parts.append(f'<p class="bal-asof">{" &middot; ".join(notes)}</p></section>')
     parts.append("</article>")
