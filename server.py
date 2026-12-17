@@ -60,6 +60,11 @@ PAR_QUOTES = {"USDT", "USDC", "USD", "FDUSD", "USDE", "DAI"}
 BASE_ALIASES = {"USOL": "SOL", "UBTC": "BTC", "UETH": "ETH"}  # Hyperliquid spot names
 # Pie and legend hide slices under this USDT equivalent; the card total still counts them.
 DUST_USDT = Decimal("1")
+# Decimal places a shown amount keeps. Near $45,000 a BTC, two places showed 0.0064 BTC
+# (about $290) as 0.01 (about $455); five keep the shown amount within about $0.25.
+# Rounding is for display only: USDT values are always worked out from the exact amount.
+AMOUNT_PLACES = {"BTC": 5}
+DEFAULT_AMOUNT_PLACES = 2
 PIE_COLORS = (
     "#3fb8ae", "#8d9cf2", "#e3a04a", "#ec7a90", "#4cc38a",
     "#c084fc", "#38bdf8", "#f472b6", "#a3e635", "#fb923c",
@@ -1336,7 +1341,9 @@ def pie_legend(slices: list[dict]) -> str:
     for index, item in enumerate(slices):
         color = PIE_COLORS[index % len(PIE_COLORS)]
         symbol = html.escape(item["symbol"])
-        amount = html.escape(item["amount"])
+        # Chain wallet amounts skip the bridge's hide-when-zero filter, so a slice worth $1
+        # or more can round to zero here; it then shows as saved rather than blank.
+        amount = html.escape(shown_amount(item["symbol"], item["amount"]) or item["amount"])
         usdt = html.escape(money(item["usdt"]))
         rows.append(
             "<li>"
@@ -1368,19 +1375,28 @@ def pair_assets(pairs: list[str] | tuple[str, ...]) -> frozenset[str]:
     return frozenset(assets)
 
 
-def balance_amount(value: object) -> str:
-    """A bridge amount trimmed to two decimal places, or nothing when zero or not a number.
-    The bridge prints Decimals as strings, which can arrive in exponent form."""
+def shown_amount(symbol: str, value: object) -> str:
+    """An amount rounded to its asset's places (AMOUNT_PLACES), or nothing when it shows as zero
+    or is not a number. The bridge prints Decimals as strings, which can arrive in exponent form."""
     text = str(value).strip()
     if not AMOUNT_RE.fullmatch(text):
         return ""
-    amount = Decimal(text)
-    if amount == 0:
+    places = AMOUNT_PLACES.get(normalize_asset(symbol), DEFAULT_AMOUNT_PLACES)
+    rounded = Decimal(text).quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+    if rounded == 0:
         return ""
-    plain = format(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f")
-    if Decimal(plain) == 0:
+    return format(rounded, "f")
+
+
+def exact_amount(symbol: str, value: object) -> str:
+    """A bridge amount unrounded, in plain notation, or nothing when it would show as zero.
+
+    Cards price this text, so it must never be the rounded one. A balance too small to show
+    at its asset's places is left out, as the cards have always hidden it.
+    """
+    if not shown_amount(symbol, value):
         return ""
-    return plain
+    return format(Decimal(str(value).strip()), "f")
 
 
 def bridge_password() -> str:
@@ -1506,8 +1522,10 @@ def connector_assets(assets: object) -> tuple[list[tuple[str, str]], bool]:
         return [], True
     clean = []
     for symbol, value in assets.items():
-        amount = balance_amount(value)
-        if not amount or not isinstance(symbol, str) or not symbol.strip():
+        if not isinstance(symbol, str) or not symbol.strip():
+            continue
+        amount = exact_amount(symbol, value)
+        if not amount:
             continue
         clean.append((symbol.strip(), amount))
     clean.sort(key=lambda item: item[0].upper())
@@ -1743,7 +1761,8 @@ def balances_strip(balances: dict | None) -> str:
             rows.append(f'<div class="bal-row"><dt>{label}</dt><dd class="bal-none">no balance</dd></div>')
             continue
         assets = " &middot; ".join(
-            f"{html.escape(amount)} {html.escape(symbol)}" for symbol, amount in venue["assets"]
+            f"{html.escape(shown_amount(symbol, amount))} {html.escape(symbol)}"
+            for symbol, amount in venue["assets"]
         )
         rows.append(f'<div class="bal-row"><dt>{label}</dt><dd>{assets}</dd></div>')
     age = cache_caption(balances.get("fetched_at"))
