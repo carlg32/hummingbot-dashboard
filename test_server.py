@@ -2277,6 +2277,72 @@ accounts:
   default: true
 """
 
+SUB_ACCOUNT_NAME_FIXTURE = """\
+schema: 1
+updated_utc: '2026-12-17T15:39:00Z'
+accounts:
+- id: binance-spot-test04
+  name: Binance-spot-test04
+  connector: binance
+  email: test04@hummingbot.org
+  acct_type: sub
+  sub_name: test04
+  purpose: bot
+  fund_type: test
+  wallet: ''
+  address: ''
+  network: ''
+  note: ''
+  secret_file: binance.yml
+  bots: all
+  default: true
+- id: binance-perps-test04
+  name: Binance-perps-test04
+  connector: binance_perpetual
+  email: ''
+  acct_type: sub
+  sub_name: test04
+  purpose: bot
+  fund_type: test
+  wallet: ''
+  address: ''
+  network: ''
+  note: ''
+  secret_file: binance_perpetual.yml
+  bots: all
+  default: true
+- id: kucoin-sub-hbfund1
+  name: kucoin-sub-hbfund1
+  connector: kucoin_spot_2
+  email: ''
+  acct_type: sub
+  sub_name: ''
+  purpose: bot
+  fund_type: test
+  wallet: ''
+  address: ''
+  network: ''
+  note: ''
+  secret_file: kucoin_spot_2.yml
+  bots: all
+  default: false
+- id: kucoin-main
+  name: KuCoin main
+  connector: kucoin
+  email: ''
+  acct_type: main
+  sub_name: ''
+  purpose: vault
+  fund_type: prod
+  wallet: ''
+  address: ''
+  network: ''
+  note: ''
+  secret_file: ''
+  bots: all
+  default: false
+"""
+
 CHAIN_WALLET_FIXTURE = """\
 schema: 1
 updated_utc: '2026-12-16T07:00:00Z'
@@ -2678,6 +2744,32 @@ class AccountLabelsTest(unittest.TestCase):
         for html_text in (dashboard_html.decode(), accounts_html.decode()):
             self.assertNotIn(key_address, html_text)
             self.assertIn('.identity .addr { font-family: ui-monospace', html_text)
+
+    def test_accounts_sub_account_without_email_shows_its_name_in_the_email_line(self):
+        """The ask: on Accounts, an exchange sub account with no email shows its name like an email."""
+        path = self.write_labels(SUB_ACCOUNT_NAME_FIXTURE)
+        with mock.patch.object(server, "ACCOUNT_LABELS_PATH", path):
+            labels = server.load_account_labels()
+        rows = [
+            {"venue": venue, "account": account, "assets": [], "unavailable": False, "bots": ["hb1"]}
+            for venue, account in [
+                ("Binance", "binance"),
+                ("Binance", "binance_perpetual"),
+                ("KuCoin", "kucoin_spot_2"),
+                ("KuCoin", "kucoin"),
+            ]
+        ]
+        parsed = parse_labels(server.accounts_page(server.apply_account_labels(rows, labels), ""))
+        cards = {card["account"]: card for card in parsed.accounts}
+        self.assertEqual(
+            {account: (card["chips"], card["identity_lines"]) for account, card in cards.items()},
+            {
+                "binance": (["spot", "sub", "test"], ["test04@hummingbot.org"]),
+                "binance_perpetual": (["perps", "sub", "test"], ["test04"]),
+                "kucoin_spot_2": (["spot", "sub", "test"], ["kucoin-sub-hbfund1"]),
+                "kucoin": (["spot", "main", "prod"], []),
+            },
+        )
 
     def test_dashboard_labeled_venues_replace_raw_ids_with_chips_and_identity(self):
         labels = self.load_fixture()
