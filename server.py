@@ -463,12 +463,27 @@ def short_address(address: object) -> str:
     return f"{value[:4]}...{value[-4:]}"
 
 
-def identity_entries(label: dict) -> list[tuple[str, str, str]]:
-    """Email then wallet, each an identity line; wallet carries its valid full address."""
+def sub_account_name(label: dict) -> str:
+    """A sub account's own name, else its label name; blank for a main account.
+
+    labelctl.py allows sub_name only on sub rows and may leave it blank, so name is the fallback.
+    """
+    if str(label.get("acct_type") or "").strip().lower() != "sub":
+        return ""
+    return str(label.get("sub_name") or "").strip() or str(label.get("name") or "").strip()
+
+
+def identity_entries(label: dict, sub_name_line: bool = False) -> list[tuple[str, str, str]]:
+    """Email then wallet, each an identity line; wallet carries its valid full address.
+
+    With sub_name_line, a sub account with no email shows its name where the email would be.
+    """
     entries: list[tuple[str, str, str]] = []
     email = str(label.get("email") or "").strip()
     if email:
         entries.append(("email", email, ""))
+    elif sub_name_line and (name := sub_account_name(label)):
+        entries.append(("name", name, ""))
     wallet = str(label.get("wallet") or "").strip()
     if wallet:
         address = str(label.get("address") or "").strip()
@@ -494,9 +509,9 @@ def chips_markup(connector: str, label: dict) -> str:
     return f'<span class="chips">{"".join(pieces)}</span>'
 
 
-def identity_markup(label: dict) -> str:
+def identity_markup(label: dict, sub_name_line: bool = False) -> str:
     parts = []
-    for kind, value, address in identity_entries(label):
+    for kind, value, address in identity_entries(label, sub_name_line=sub_name_line):
         if kind == "wallet" and address:
             content = (
                 f'<span class="addr" title="{html.escape(address)}">'
@@ -2648,7 +2663,7 @@ def account_card(row: dict) -> str:
     row_label = row.get("label")
     if row_label:
         parts.append(chips_markup(row.get("account") or "", row_label))
-        parts.append(identity_markup(row_label))
+        parts.append(identity_markup(row_label, sub_name_line=True))
     elif account:
         parts.append(f'<p class="acct-id"><code>{account}</code></p>')
     parts.append("</div>")
