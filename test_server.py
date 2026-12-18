@@ -63,6 +63,9 @@ Intents:
 - HUD-64 captain's ask: each label's fund type, test or prod as labelctl.py stores it in
   fund_type, shows as a chip on Accounts cards and Dashboard venue cells, test and prod
   in different colors; a blank fund type shows no chip, and Balances rows stay chip-free.
+- HUD-67 captain's ask: BTC amounts show five decimals instead of two (a KuCoin vault's
+  BTC under 0.01 read 0.01, nearly doubling its dollar value), and USDT values and totals
+  come from the unrounded amount, not the shown one.
 """
 
 import json
@@ -1308,6 +1311,17 @@ class BalancesTest(unittest.TestCase):
         self.assertNotIn("WLFI", shown)
         self.assertNotIn("BNB", shown)
 
+    def test_btc_balance_shows_five_places(self):
+        # HUD-67: two places showed 0.00642318 BTC as 0.01, half again its value.
+        totals = {"hummingbot": {"binance": {"BTC": "0.00642318", "USDT": "1250.40"}}}
+        balances = self.fetch(
+            FakeBridge(totals=totals), container="hummingbot", connectors=("binance",), pairs=("BTC-USDT",)
+        )
+
+        card = parse([make_row("hummingbot", style="Directional", script="btc.py", balances=balances)]).cards[0]
+
+        self.assertEqual(card["balances"]["rows"], [["Binance", "0.00642 BTC · 1250.40 USDT"]])
+
     def test_a_traded_asset_with_zero_balance_is_left_out(self):
         # HUD-22: zero balances stay hidden even when the asset is on a pair.
         totals = {"hb1": {"grvt_perpetual": {"BNB": "0.000000", "USDT": "10"}}}
@@ -1784,11 +1798,11 @@ class RailAndAccountsTest(unittest.TestCase):
         by_account = {row["account"]: row for row in accounts}
         self.assertEqual(
             by_account["binance"]["assets"],
-            [("BNB", "1.23"), ("SOL", "12.50"), ("USDT", "350.00")],
+            [("BNB", "1.234"), ("SOL", "12.5"), ("USDT", "350")],
         )
         # Dust filtered on Dashboard bot cards still appears on Accounts.
         self.assertIn(("USD1", "9.99"), by_account["hyperliquid"]["assets"])
-        self.assertIn(("WLFI", "100.00"), by_account["lighter_perpetual"]["assets"])
+        self.assertIn(("WLFI", "100"), by_account["lighter_perpetual"]["assets"])
         self.assertEqual(
             [card["title"] for card in shell.accounts],
             ["Binance", "Binance", "GRVT", "Hyperliquid", "Lighter"],
@@ -2942,6 +2956,46 @@ class AccountLabelsTest(unittest.TestCase):
         self.assertIn("BTC", legend)
         self.assertIn("USDT", legend)
         self.assertNotIn("WLFI", legend)
+
+    def test_vault_btc_shows_five_places_and_is_priced_from_the_exact_amount(self):
+        # HUD-67: two places showed a vault's 0.00642318 BTC as 0.01 and priced it at $455.
+        labels = self.load_fixture()
+        bridge = FakeBridge(
+            totals={"hummingbot": {"kucoin": {"BTC": "0.00642318", "USDT": "1250.40"}}},
+            connectors={"hummingbot": ["kucoin"]},
+        )
+
+        def fake_api(path):
+            if path == "/docker/active-containers":
+                return 200, [{"name": "hummingbot", "status": "running"}]
+            if path == "/market-data/pool-prices":
+                return 200, {"quote_token": "USDT", "prices_count": 1, "prices": {"BTC-USDT": "45500"}}
+            if path.startswith("/market-data/"):
+                return 200, {}
+            return 404, None
+
+        with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server, "api_get", fake_api
+        ), mock.patch.object(server, "api_post", lambda path, payload: self.fail(path)), mock.patch.object(
+            server, "load_account_labels", lambda: labels
+        ), mock.patch.object(server.subprocess, "run", bridge), mock.patch.object(
+            server, "instance_root", lambda name: None
+        ), mock.patch.object(server, "collect_fill_prices", lambda names: {}):
+            accounts, _note = server.build_accounts()
+
+        self.assertEqual(server.account_purpose(accounts[0]), "vault")
+        valuation = accounts[0]["valuation"]
+        btc = next(item for item in valuation["slices"] if item["symbol"] == "BTC")
+        # 0.00642318 * 45500 = 292.25469; 0.01 * 45500 would be 455.
+        self.assertEqual(btc["usdt"], Decimal("292.25469"))
+        self.assertEqual(valuation["total"], Decimal("1542.65469"))
+
+        shell = parse_shell(server.accounts_page(accounts, ""))
+        vault = next(card for card in shell.accounts if card["account"] == "kucoin")
+        self.assertIn("BTC 0.00642 $292.25", vault["legend"])
+        self.assertIn("USDT 1250.40 $1,250.40", vault["legend"])
+        self.assertEqual(vault["total"], "$1,542.65USDT equivalent")
+        self.assertEqual(shell.total_value, "$1,542.65")
 
     def test_market_prices_fill_gaps_and_never_guess(self):
         # HUD-54: pool rates price missing bases; empty answers leave the asset unpriced.
