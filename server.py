@@ -13,7 +13,9 @@ import html
 import json
 import logging
 import math
+import os
 import re
+import signal
 import sqlite3
 import subprocess
 import threading
@@ -48,7 +50,7 @@ VENUE_NAMES = {
     "evedex": "Evedex",
     "derive": "Derive",
 }
-NETWORK_SHORT = {"ethereum": "eth", "solana": "sol", "avalanche": "avax"}
+NETWORK_SHORT = {"ethereum": "eth", "solana": "sol", "avalanche": "avax", "evm": "multi-chain"}
 # labelctl.py accepts only these; a blank fund type means not known yet and shows no chip.
 FUND_TYPES = ("test", "prod")
 ADDRESS_RE = re.compile(r"^(?:0x[0-9a-fA-F]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})$")
@@ -70,6 +72,9 @@ PIE_COLORS = (
     "#c084fc", "#38bdf8", "#f472b6", "#a3e635", "#fb923c",
 )
 SQLITE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.sqlite$")
+# Trade files of one-off connector tests (conf_spot_binance_once.sqlite and the like). Their
+# test orders are not a strategy run, so a live run never counts them.
+ONE_OFF_TRADE_FILE_RE = re.compile(r"_once\.sqlite$")
 MANILA = timezone(timedelta(hours=8))
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 TRADING_CACHE: dict[str, tuple[int, int, dict]] = {}
@@ -392,6 +397,94 @@ def load_wallet_balances() -> dict:
     if not isinstance(rows, dict):
         return {}
     return {key: row for key, row in rows.items() if isinstance(key, str) and isinstance(row, dict)}
+
+
+WALLET_REFRESH_LOCK = threading.Lock()
+WALLET_REFRESH_STATE = {"last": 0.0}
+WALLET_REFRESH_TIMEOUT = 90
+
+
+def _run_wallet_command(argv: list[str], timeout: int) -> tuple[int, str]:
+    """Run a wallet helper in its own process group so a timeout kills walletbal.py too.
+
+    runuser starts the script as another user; killing only runuser would leave the
+    script running and the next refresh queued behind it.
+    """
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        _out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        except ProcessLookupError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+        raise
+    return proc.returncode, err or ""
+
+
+def _log_wallet_failure(message: str, rc: int, err: str) -> None:
+    detail = " ".join((err or "").split())[:300]
+    logger.warning("%s: rc=%s%s", message, rc, f" ({detail})" if detail else "")
+
+
+def refresh_wallet_balances() -> None:
+    """Re-read the Vault wallets' public balances, at most once per BALANCE_TTL.
+
+    It runs in a background thread during Accounts builds, so a slow chain call never
+    holds up the page. walletbal.py runs as the file owner, keeps the last good read when
+    a chain call fails, and writes atomically. The ACL mask is restored as the file owner
+    too, never as root on a path other users can replace. Skipped when the script or
+    labels are missing. Never raises: a failed refresh keeps the old file.
+    """
+    script = ACCOUNT_LABELS_PATH.with_name("walletbal.py")
+    if not script.is_file() or not ACCOUNT_LABELS_PATH.is_file():
+        return
+    if not WALLET_REFRESH_LOCK.acquire(blocking=False):
+        return
+    try:
+        now = time.monotonic()
+        last = WALLET_REFRESH_STATE["last"]
+        if last and now - last < BALANCE_TTL:
+            return
+        WALLET_REFRESH_STATE["last"] = now
+        try:
+            rc, err = _run_wallet_command(
+                ["runuser", "-u", "hummingbot", "--", "/usr/bin/python3", str(script),
+                 "--labels", str(ACCOUNT_LABELS_PATH), "--out", str(WALLET_BALANCES_PATH)],
+                WALLET_REFRESH_TIMEOUT,
+            )
+        except Exception as exc:  # timeout or missing tool: keep the last file
+            logger.warning("wallet balances refresh failed: %s", type(exc).__name__)
+            return
+        if rc != 0:
+            _log_wallet_failure("wallet balances refresh failed", rc, err)
+            return
+        try:
+            # A rewrite zeroes the ACL mask; restore it as the file owner, never as root.
+            rc, err = _run_wallet_command(
+                ["runuser", "-u", "hummingbot", "--", "setfacl", "-m", "m::rw",
+                 str(WALLET_BALANCES_PATH)],
+                10,
+            )
+        except Exception as exc:
+            logger.warning("wallet balances ACL restore failed: %s", type(exc).__name__)
+            return
+        if rc != 0:
+            _log_wallet_failure("wallet balances ACL restore failed", rc, err)
+    finally:
+        WALLET_REFRESH_LOCK.release()
 
 
 def same_public_address(left: str, right: str) -> bool:
@@ -1032,6 +1125,7 @@ def live_run(root: Path, end_ms: int) -> dict | None:
     Every trade file in the container's data folder counts, close-outs included, chosen
     by time and not by whether its settings file is still in conf/scripts. end_utc is
     written to the second, so a fill inside that second belongs to the reviewed run.
+    One-off connector-test files (*_once.sqlite) are left out: a test order is not a run.
     """
     data = root / "data"
     if not data.is_dir():
@@ -1040,6 +1134,8 @@ def live_run(root: Path, end_ms: int) -> dict | None:
     readings = []
     for path in sorted(data.glob("*.sqlite")):
         if not SQLITE_NAME_RE.fullmatch(path.name):
+            continue
+        if ONE_OFF_TRADE_FILE_RE.search(path.name):
             continue
         reading = cached_trade_file(path)
         if reading is not None:
@@ -2145,6 +2241,7 @@ def build_accounts() -> tuple[list[dict], str]:
         )
 
     collected: list[dict] = []
+    threading.Thread(target=refresh_wallet_balances, name="wallet-refresh", daemon=True).start()
     workers = min(8, max(1, len(names)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for part in pool.map(one_container, names):
@@ -2170,7 +2267,8 @@ def apply_account_labels(rows: list[dict], labels: list[dict]) -> list[dict]:
     """Attach matching labels to key-backed cards and add label-only Vault cards.
 
     A Vault row with a public address takes its assets from wallet-balances.json.
-    The page does not call the chain. Exchange vaults with no address stay empty.
+    The page never calls a chain itself; a background refresh runs walletbal.py.
+    Exchange vaults with no address stay empty.
     """
     matched_ids: set[str] = set()
     wallet_balances = load_wallet_balances()
