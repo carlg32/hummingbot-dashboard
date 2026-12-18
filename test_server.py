@@ -66,6 +66,11 @@ Intents:
 - HUD-67 captain's ask: BTC amounts show five decimals instead of two (a KuCoin vault's
   BTC under 0.01 read 0.01, nearly doubling its dollar value), and USDT values and totals
   come from the unrounded amount, not the shown one.
+- HUD-71 captain's choice (port live edits 1 to 3): an `evm` label network shows the
+  multi-chain chip; one-off `*_once.sqlite` trade files are not a live run; and an
+  Accounts build refreshes wallet balances in a background thread at most once per
+  window, runs walletbal.py in its own process group with a timeout that kills the
+  group, restores the ACL mask as the file owner with `m::rw`, and logs failures.
 """
 
 import json
@@ -1034,6 +1039,23 @@ class RunSummaryTest(unittest.TestCase):
         self.assertEqual(hb1["note"], "Last fill Dec 13, 9:35 PM \u00b7 USDT and USDC counted as $1")
         self.assertEqual(hb1["all_runs_link"], "All Runs")
         self.assertEqual(hb1["all_runs"], [RUN1_ROW])
+
+    def test_a_one_off_connector_test_file_is_not_a_live_run(self):
+        # A test order placed after the last summary is not a run, so the card keeps the
+        # reviewed run instead of showing the next run number as live.
+        self.write_hb1_trades()
+        for folder, body in HB1_RUN_SUMMARIES.items():
+            self.write_summary(folder, body)
+        make_trading_db(
+            self.hb1 / "data" / "conf_spot_binance_once.sqlite",
+            [("binance", "SOL", "USDT", 1797300000000, "BUY", 54_920_000, 600_000, 0)],
+            [("t", 1797300000000)],
+        )
+
+        hb1 = self.cards()["hb1"]
+
+        self.assertEqual(hb1["run"], "Run 2 · since Dec 13, 9:32 PM")
+        self.assertNotIn("live", hb1["run"])
 
     def test_a_new_summary_replaces_the_live_count(self):
         self.write_hb1_trades(run2_close_in_close_out_files=True)
@@ -2660,6 +2682,11 @@ class AccountLabelsTest(unittest.TestCase):
             self.assertEqual(server.account_chips("dydx", server.load_account_labels()[0]), ["spot", "main"])
         self.assertEqual(server.short_network("solana"), "sol")
         self.assertEqual(server.short_network("avalanche"), "avax")
+        self.assertEqual(server.short_network("evm"), "multi-chain")
+        evm_label = {**rows["lighter-perps-1"], "network": "evm"}
+        self.assertEqual(
+            server.account_chips("lighter_perpetual", evm_label), ["perps", "main", "test", "multi-chain"]
+        )
         self.assertEqual(server.identity_text(rows["binance-spot-test04"]), "test04@hummingbot.org")
         self.assertEqual(server.identity_text(rows["lighter-perps-1"]), "metamask")
         self.assertEqual(
@@ -3159,6 +3186,116 @@ class ChainWalletBalancesTest(unittest.TestCase):
         self.assertEqual(cards["SOL wallet"]["note"], "Balances unavailable right now")
         self.assertEqual(cards["KuCoin"]["note"], "No non-zero balances reported")
         self.assertEqual(shell.total_value, "$1,600.00")
+
+
+class WalletRefreshTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.labels = root / "labels.yml"
+        self.script = root / "walletbal.py"
+        self.balances = root / "wallet-balances.json"
+        self.labels.write_text("x", encoding="utf-8")
+        self.script.write_text("", encoding="utf-8")
+        self.balances.write_text("{}", encoding="utf-8")
+        for patch in (
+            mock.patch.object(server, "ACCOUNT_LABELS_PATH", self.labels),
+            mock.patch.object(server, "WALLET_BALANCES_PATH", self.balances),
+            mock.patch.dict(server.WALLET_REFRESH_STATE, {"last": 0.0}),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def fake_proc(self, returncode=0, err="", timeout=False):
+        proc = mock.Mock()
+        proc.pid = 4242
+        proc.returncode = returncode
+        if timeout:
+            proc.communicate.side_effect = [
+                subprocess.TimeoutExpired(["runuser"], server.WALLET_REFRESH_TIMEOUT),
+                ("", err),
+            ]
+        else:
+            proc.communicate.return_value = ("", err)
+        return proc
+
+    def test_the_wallet_read_runs_once_per_balance_ttl_as_the_file_owner(self):
+        proc = self.fake_proc()
+        with mock.patch.object(server.subprocess, "Popen", return_value=proc) as popen:
+            server.refresh_wallet_balances()
+            server.refresh_wallet_balances()
+        commands = [call.args[0] for call in popen.call_args_list]
+        self.assertEqual(len(commands), 2)
+        wallet_argv = commands[0]
+        self.assertEqual(wallet_argv[:5], ["runuser", "-u", "hummingbot", "--", "/usr/bin/python3"])
+        self.assertEqual(wallet_argv[wallet_argv.index("--labels") + 1], str(self.labels))
+        self.assertEqual(wallet_argv[wallet_argv.index("--out") + 1], str(self.balances))
+        self.assertEqual(
+            commands[1],
+            ["runuser", "-u", "hummingbot", "--", "setfacl", "-m", "m::rw", str(self.balances)],
+        )
+        for call in popen.call_args_list:
+            self.assertTrue(call.kwargs["start_new_session"])
+
+    def test_a_timed_out_wallet_read_kills_its_process_group_and_logs(self):
+        proc = self.fake_proc(timeout=True)
+        with mock.patch.object(server.subprocess, "Popen", return_value=proc) as popen, \
+                mock.patch.object(server.os, "killpg", create=True) as killpg, \
+                self.assertLogs("bot-page", "WARNING") as logged:
+            server.refresh_wallet_balances()
+        self.assertEqual(killpg.call_args.args[0], proc.pid)
+        self.assertIn("wallet balances refresh failed: TimeoutExpired", "\n".join(logged.output))
+        self.assertEqual(popen.call_count, 1)
+
+    def test_a_failed_wallet_read_logs_its_exit_and_never_raises(self):
+        proc = self.fake_proc(returncode=2, err="rpc timeout\n")
+        with mock.patch.object(server.subprocess, "Popen", return_value=proc) as popen, \
+                self.assertLogs("bot-page", "WARNING") as logged:
+            server.refresh_wallet_balances()
+        text = "\n".join(logged.output)
+        self.assertIn("wallet balances refresh failed: rc=2", text)
+        self.assertIn("rpc timeout", text)
+        self.assertEqual(popen.call_count, 1)
+
+    def test_a_failed_acl_restore_logs_and_never_raises(self):
+        procs = [self.fake_proc(), self.fake_proc(returncode=1, err="setfacl failed")]
+        with mock.patch.object(server.subprocess, "Popen", side_effect=procs) as popen, \
+                self.assertLogs("bot-page", "WARNING") as logged:
+            server.refresh_wallet_balances()
+        self.assertEqual(popen.call_count, 2)
+        self.assertIn("wallet balances ACL restore failed: rc=1", "\n".join(logged.output))
+
+    def test_nothing_runs_when_the_script_is_missing(self):
+        self.script.unlink()
+        with mock.patch.object(server.subprocess, "Popen") as popen:
+            server.refresh_wallet_balances()
+        popen.assert_not_called()
+
+    def test_an_accounts_build_does_not_wait_for_the_wallet_refresh(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_refresh():
+            started.set()
+            release.wait(5)
+
+        with mock.patch.object(server, "refresh_wallet_balances", slow_refresh), \
+                mock.patch.object(server, "api_get", lambda path: (200, [])), \
+                mock.patch.object(server, "collect_fill_prices", lambda names: {}), \
+                mock.patch.object(server, "collect_market_prices", lambda needed: {}), \
+                mock.patch.object(server, "load_account_labels", lambda: []):
+            began = time.monotonic()
+            accounts, note = server.build_accounts()
+            elapsed = time.monotonic() - began
+            self.assertLess(elapsed, 2)
+            self.assertTrue(started.wait(2))
+            self.assertFalse(release.is_set())
+            release.set()
+        self.assertEqual((accounts, note), ([], ""))
+        for thread in threading.enumerate():
+            if thread.name == "wallet-refresh":
+                thread.join(timeout=2)
 
 
 if __name__ == "__main__":
