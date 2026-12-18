@@ -1244,8 +1244,8 @@ def value_account_assets(
     """USDT values for one account's non-zero balances.
 
     The card total sums every priced asset, including those under $1. The pie and legend
-    keep only slices of at least DUST_USDT. Unpriced assets are counted but left out of
-    both the total and the chart so the card can name the missing price source.
+    keep only slices of at least DUST_USDT. Unpriced assets are listed but left out of
+    both the total and the chart.
     """
     priced: list[dict] = []
     unpriced: list[tuple[str, str]] = []
@@ -2665,8 +2665,6 @@ def account_card(row: dict) -> str:
         valuation = account_valuation(row)
         total = valuation.get("total") or Decimal(0)
         slices = valuation.get("slices") or []
-        dust = valuation.get("dust") or []
-        unpriced = valuation.get("unpriced") or []
         parts.append(
             f'<p class="acct-total">{html.escape(money(total))}'
             "<span>USDT equivalent</span></p>"
@@ -2685,26 +2683,7 @@ def account_card(row: dict) -> str:
             parts.append(
                 '<p class="pie-empty">No balances with a known USDT price to chart.</p>'
             )
-        if row.get("balance_source") == "chain":
-            notes = [
-                f"Read from the chain &middot; {chain_age(row.get('fetched_unix'))}"
-            ]
-        else:
-            notes = [
-                f"Reported by the exchanges &middot; {cache_caption(row.get('fetched_at'))}"
-            ]
-
-        if dust:
-            notes.append(
-                f"{len(dust)} under $1 included in the total, hidden from the chart"
-            )
-        if unpriced:
-            names = ", ".join(symbol for symbol, _amount in unpriced[:6])
-            more = "" if len(unpriced) <= 6 else f" +{len(unpriced) - 6} more"
-            notes.append(
-                f"{len(unpriced)} without a price source left out of the total ({html.escape(names)}{more})"
-            )
-        parts.append(f'<p class="bal-asof">{" &middot; ".join(notes)}</p></section>')
+        parts.append("</section>")
     parts.append("</article>")
     return "".join(parts)
 

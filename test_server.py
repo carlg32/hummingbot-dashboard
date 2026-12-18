@@ -2009,7 +2009,8 @@ class RailAndAccountsTest(unittest.TestCase):
         notes = {card["account"]: card["note"] for card in shell.accounts}
         self.assertEqual(notes["derive_perpetual"], "Balances unavailable right now")
         self.assertEqual(notes["dydx_v4_perpetual"], "Balances unavailable right now")
-        self.assertTrue(notes["grvt_perpetual"].startswith("Reported by the exchanges"))
+        totals = {card["account"]: card["total"] for card in shell.accounts}
+        self.assertEqual(totals["grvt_perpetual"], "$10.00USDT equivalent")
 
     def test_handler_serves_dashboard_by_default_and_accounts_at_its_path(self):
         handler = server.Handler.__new__(server.Handler)
@@ -2092,8 +2093,9 @@ class RailAndAccountsTest(unittest.TestCase):
         self.assertIn("USDT", legend_text)
         self.assertNotIn("BNB", legend_text)  # under $1 off the legend
         self.assertNotIn("WLFI", legend_text)  # unpriced off the legend
-        self.assertIn("under $1 included in the total", shell.accounts[0]["note"])
-        self.assertIn("without a price source left out of the total", shell.accounts[0]["note"])
+        # HUD-68: no footer line under the pie (source, age, dust or unpriced notes).
+        self.assertEqual(shell.accounts[0]["note"], "")
+        self.assertNotIn("Reported by the exchanges", html)
         self.assertEqual(shell.accounts[0]["from"], [])
         self.assertNotIn(">From<", html)
         self.assertIn("<svg class=\"pie\"", html)
@@ -2783,7 +2785,6 @@ class AccountLabelsTest(unittest.TestCase):
         notes = {card["account"]: card["note"] for card in shell.accounts}
         self.assertEqual(notes["derive_perpetual"], "Balances unavailable right now")
         self.assertEqual(notes["kucoin"], "No non-zero balances reported")
-        self.assertTrue(notes["binance"].startswith("Reported by the exchanges"))
 
     def test_key_backed_vault_card_moves_to_vault_without_a_duplicate_label_only_card(self):
         labels = self.load_fixture()
@@ -2849,8 +2850,6 @@ class AccountLabelsTest(unittest.TestCase):
         self.assertIn("BTC", legend)
         self.assertIn("USDT", legend)
         self.assertNotIn("WLFI", legend)
-        self.assertIn("without a price source left out of the total", vault["note"])
-        self.assertIn("WLFI", vault["note"])
 
     def test_market_prices_fill_gaps_and_never_guess(self):
         # HUD-54: pool rates price missing bases; empty answers leave the asset unpriced.
@@ -3010,11 +3009,9 @@ class ChainWalletBalancesTest(unittest.TestCase):
         self.assertEqual(cold["total"], "$1,250.00USDT equivalent")
         self.assertTrue(cold["has_pie"])
         self.assertEqual([item.split()[0] for item in cold["legend"]], ["ETH", "USDC"])
-        self.assertEqual(cold["note"], "Read from the chain · as of 2h ago")
         self.assertEqual(cards["Arbitrum wallet"]["note"], "No non-zero balances reported · as of 25 min ago")
         self.assertEqual(cards["SOL wallet"]["note"], "Balances unavailable right now")
         self.assertEqual(cards["KuCoin"]["note"], "No non-zero balances reported")
-        self.assertTrue(cards["Binance"]["note"].startswith("Reported by the exchanges"))
         self.assertEqual(shell.total_value, "$1,600.00")
 
 
