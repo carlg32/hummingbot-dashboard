@@ -89,9 +89,11 @@ BRIDGE_PASSWORD = Path("/etc/hummingbot-bridge/password")
 BRIDGE_SCRIPT = "/home/hummingbot/hb_bridge.py"  # mounted into every bot container
 # One balances run decrypts every connector and asks every exchange. On the live host that
 # often needs 16-22s; a 20s inner kill left every card blank after a restart (HUD-38).
+# Main's login step alone now takes ~40s (one decrypt per connector file), so the run needs
+# about 50s there; the page refreshes in the background, so a long limit blocks nobody.
 # Keep the client timeout a few seconds above the kill so docker exec is reaped cleanly.
-BRIDGE_TIMEOUT = 55
-BRIDGE_KILL_AFTER = 45  # ends the bridge inside the container before the client gives up
+BRIDGE_TIMEOUT = 150
+BRIDGE_KILL_AFTER = 140  # ends the bridge inside the container before the client gives up
 BALANCE_TTL = 600.0
 # After a bridge failure, skip that container until this elapses (and keep last good data).
 BRIDGE_FAIL_BACKOFF = 600.0
