@@ -76,6 +76,9 @@ Intents:
   container's name at the top right, such as hb2 on Bitget and Bybit while Spot XEMM
   runs; a stopped bot, a standby container, keys without a live strategy, and Vault
   cards show no mark.
+- Separate spot and perps bots on Accounts: bot-purpose cards split into Spot and Perps
+  groups by connector market (`_perpetual` is perps, otherwise spot); Vault stays its
+  own group; empty groups are omitted.
 """
 
 import json
@@ -1843,9 +1846,14 @@ class RailAndAccountsTest(unittest.TestCase):
         # Dust filtered on Dashboard bot cards still appears on Accounts.
         self.assertIn(("USD1", "9.99"), by_account["hyperliquid"]["assets"])
         self.assertIn(("WLFI", "100"), by_account["lighter_perpetual"]["assets"])
+        # Page order is Spot then Perps (each group still venue-sorted), not one flat venue sort.
         self.assertEqual(
             [card["title"] for card in shell.accounts],
-            ["Binance", "Binance", "GRVT", "Hyperliquid", "Lighter"],
+            ["Binance", "Hyperliquid", "Binance", "GRVT", "Lighter"],
+        )
+        self.assertEqual(
+            [card["account"] for card in shell.accounts],
+            ["binance", "hyperliquid", "binance_perpetual", "grvt_perpetual", "lighter_perpetual"],
         )
         self.assertEqual(len(bridge.calls), 4)
         self.assertEqual(
@@ -2630,7 +2638,7 @@ def parse_labels(html_text):
 
 
 class AccountLabelsTest(unittest.TestCase):
-    """HUD-50: label chips on Dashboard and Accounts, split Bot and Vault, label-only Vault cards."""
+    """HUD-50: label chips on Dashboard and Accounts, split Spot/Perps/Vault, label-only Vault cards."""
 
     def setUp(self):
         server.BALANCE_CACHE.clear()
@@ -2886,7 +2894,8 @@ class AccountLabelsTest(unittest.TestCase):
             [("GRVT", []), ("Lighter", [])],
         )
 
-    def test_accounts_split_bot_and_vault_and_show_label_only_vault_cards(self):
+    def test_accounts_split_spot_perps_and_vault_and_show_label_only_vault_cards(self):
+        # Separate spot and perps bots on Accounts: bot keys by market, Vault its own group.
         labels = self.load_fixture()
         bridge = FakeBridge(
             connectors={
@@ -2913,17 +2922,24 @@ class AccountLabelsTest(unittest.TestCase):
         parsed = parse_labels(html)
         self.assertEqual(
             [(section["purpose"], section["title"]) for section in parsed.sections],
-            [("bot", "Bot"), ("vault", "Vault")],
+            [("spot", "Spot"), ("perps", "Perps"), ("vault", "Vault")],
         )
-        self.assertEqual(parsed.sections[0]["accounts"], ["binance", "binance_perpetual", "derive_perpetual", "grvt_perpetual", "hyperliquid", "lighter_perpetual"])
-        self.assertEqual(parsed.sections[1]["accounts"], ["kucoin"])
+        self.assertEqual(parsed.sections[0]["accounts"], ["binance", "hyperliquid"])
+        self.assertEqual(
+            parsed.sections[1]["accounts"],
+            ["binance_perpetual", "derive_perpetual", "grvt_perpetual", "lighter_perpetual"],
+        )
+        self.assertEqual(parsed.sections[2]["accounts"], ["kucoin"])
         cards = {card["account"]: card for card in parsed.accounts}
         self.assertEqual((cards["binance"]["title"], cards["binance"]["chips"], cards["binance"]["identity"]), ("Binance", ["spot", "sub", "test"], "test04@hummingbot.org"))
+        self.assertEqual(cards["binance"]["section"], "spot")
         self.assertEqual((cards["binance_perpetual"]["chips"], cards["binance_perpetual"]["identity"]), (["perps", "sub", "test"], "test04@hummingbot.org"))
+        self.assertEqual(cards["binance_perpetual"]["section"], "perps")
         self.assertEqual((cards["lighter_perpetual"]["title"], cards["lighter_perpetual"]["chips"], cards["lighter_perpetual"]["identity"]), ("Lighter", ["perps", "main", "test", "eth"], "metamask"))
         self.assertEqual((cards["grvt_perpetual"]["chips"], cards["grvt_perpetual"]["code"]), ([], "grvt_perpetual"))
         self.assertEqual((cards["derive_perpetual"]["chips"], cards["derive_perpetual"]["code"]), ([], "derive_perpetual"))
         self.assertEqual((cards["kucoin"]["title"], cards["kucoin"]["chips"], cards["kucoin"]["identity"], cards["kucoin"]["code"]), ("KuCoin", ["spot", "main", "prod"], "test02@hummingbot.org", ""))
+        self.assertEqual(cards["kucoin"]["section"], "vault")
         self.assertEqual(
             {account: card["fund_chip"] for account, card in cards.items()},
             {
@@ -2936,6 +2952,49 @@ class AccountLabelsTest(unittest.TestCase):
         notes = {card["account"]: card["note"] for card in shell.accounts}
         self.assertEqual(notes["derive_perpetual"], "Balances unavailable right now")
         self.assertEqual(notes["kucoin"], "No non-zero balances reported")
+
+    def test_accounts_omits_empty_spot_or_perps_group(self):
+        # Separate spot and perps bots on Accounts: a market with no cards is left out.
+        rows = [
+            {
+                "venue": "Binance",
+                "account": "binance_perpetual",
+                "assets": [("USDT", "1")],
+                "unavailable": False,
+                "bots": ["hb1"],
+                "label": {
+                    "id": "bn-perps",
+                    "name": "Binance perps",
+                    "connector": "binance_perpetual",
+                    "purpose": "bot",
+                    "acct_type": "main",
+                    "fund_type": "test",
+                },
+            },
+            {
+                "venue": "KuCoin",
+                "account": "kucoin",
+                "assets": [],
+                "unavailable": False,
+                "bots": [],
+                "label": {
+                    "id": "kucoin-vault",
+                    "name": "KuCoin vault",
+                    "connector": "kucoin",
+                    "purpose": "vault",
+                    "acct_type": "main",
+                    "fund_type": "prod",
+                },
+            },
+        ]
+        parsed = parse_labels(server.accounts_page(rows, ""))
+        self.assertEqual(
+            [(section["purpose"], section["title"], section["accounts"]) for section in parsed.sections],
+            [("perps", "Perps", ["binance_perpetual"]), ("vault", "Vault", ["kucoin"])],
+        )
+        self.assertEqual(server.account_market("binance"), "spot")
+        self.assertEqual(server.account_market("binance_perpetual"), "perps")
+        self.assertEqual(server.account_market(""), "spot")
 
     def test_key_backed_vault_card_moves_to_vault_without_a_duplicate_label_only_card(self):
         labels = self.load_fixture()
@@ -3192,7 +3251,7 @@ class ChainWalletBalancesTest(unittest.TestCase):
         self.assertEqual(
             [(section["purpose"], [card["title"] for card in labelled.accounts if card["section"] == section["purpose"]])
              for section in labelled.sections],
-            [("bot", ["Binance"]), ("vault", ["KuCoin", "Cold wallet", "Arbitrum wallet", "SOL wallet"])],
+            [("spot", ["Binance"]), ("vault", ["KuCoin", "Cold wallet", "Arbitrum wallet", "SOL wallet"])],
         )
         shell = parse_shell(html)
         cards = {card["title"]: card for card in shell.accounts}

@@ -536,9 +536,14 @@ def short_network(network: str) -> str:
     return NETWORK_SHORT.get(value, value)
 
 
+def account_market(connector: str) -> str:
+    """spot or perps from the connector id; `_perpetual` is perps, everything else is spot."""
+    return "perps" if (connector or "").endswith("_perpetual") else "spot"
+
+
 def account_chip_parts(connector: str, label: dict) -> list[tuple[str, str]]:
     """(css class, text) for the market, main/sub, fund type and network chips of one label."""
-    market = "perps" if (connector or "").endswith("_perpetual") else "spot"
+    market = account_market(connector)
     acct_type = str(label.get("acct_type") or "main").strip().lower()
     parts = [("chip chip-market", market), ("chip", "sub" if acct_type == "sub" else "main")]
     fund_type = str(label.get("fund_type") or "").strip().lower()
@@ -2393,7 +2398,7 @@ p { margin: 0; color: var(--soft); font-size: 14px; }
 .problem { color: #ec7a90; margin-bottom: 18px; }
 .head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 18px; margin-bottom: 24px; }
 .acct-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); gap: 16px; align-items: stretch; }
-/* Total Balance takes the first account column; the Bot and Vault blocks below span every column. */
+/* Total Balance takes the first account column; Spot, Perps and Vault blocks below span every column. */
 .acct-grid > .total-balance { grid-column: 1; margin-bottom: 6px; }
 .acct-group { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 10px; }
 .acct-group-title {
@@ -2908,10 +2913,22 @@ def accounts_body(accounts: list[dict], problem: str, built_at: float | None = N
     if not accounts and not problem:
         body.append("<p>No connected accounts were reported right now.</p>")
     if accounts:
-        bot_rows = [row for row in accounts if account_purpose(row) == "bot"]
+        # Bot keys split by market (connector `_perpetual` → perps); Vault stays its own group.
+        spot_rows = [
+            row for row in accounts
+            if account_purpose(row) == "bot" and account_market(row.get("account") or "") == "spot"
+        ]
+        perps_rows = [
+            row for row in accounts
+            if account_purpose(row) == "bot" and account_market(row.get("account") or "") == "perps"
+        ]
         vault_rows = [row for row in accounts if account_purpose(row) == "vault"]
         groups = []
-        for purpose, title, rows in (("bot", "Bot", bot_rows), ("vault", "Vault", vault_rows)):
+        for purpose, title, rows in (
+            ("spot", "Spot", spot_rows),
+            ("perps", "Perps", perps_rows),
+            ("vault", "Vault", vault_rows),
+        ):
             if not rows:
                 continue
             groups.append(
