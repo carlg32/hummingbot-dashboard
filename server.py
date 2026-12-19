@@ -1723,6 +1723,40 @@ def accounts_from_reported(
     return rows
 
 
+def container_sort_key(name: str) -> tuple:
+    return (0, ORDER.index(name)) if name in ORDER else (1, name)
+
+
+def connectors_running_in(container_names: list[str]) -> dict[str, list[str]]:
+    """Map each strategy connector to the containers whose bot program is live on it.
+
+    A container counts only when its bot program is running (not sleep infinity).
+    Accounts uses this so a Bot card can show a green mark with the container name
+    only when that venue is in a live strategy, not merely because keys exist there.
+    """
+    names = [name for name in container_names if name and name not in HIDE]
+    if not names:
+        return {}
+
+    def one(name: str) -> list[str]:
+        if strategy_note(name):
+            return []
+        _script, legs = active_script(instance_root(name))
+        return [connector for connector, _pair in legs if connector]
+
+    by_connector: dict[str, list[str]] = {}
+    workers = min(8, max(1, len(names)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for name, connectors in zip(names, pool.map(one, names)):
+            for connector in connectors:
+                bucket = by_connector.setdefault(connector, [])
+                if name not in bucket:
+                    bucket.append(name)
+    for bots in by_connector.values():
+        bots.sort(key=container_sort_key)
+    return by_connector
+
+
 def merge_account_rows(rows: list[dict]) -> list[dict]:
     """One row per connector name across containers, keeping a usable balance when any bot has it."""
     by_key: dict[str, dict] = {}
@@ -1736,12 +1770,16 @@ def merge_account_rows(rows: list[dict]) -> list[dict]:
                 "assets": list(row["assets"]),
                 "unavailable": bool(row.get("unavailable")),
                 "bots": list(row.get("bots") or []),
+                "running_in": list(row.get("running_in") or []),
                 "fetched_at": row.get("fetched_at"),
             }
             continue
         for bot in row.get("bots") or []:
             if bot not in existing["bots"]:
                 existing["bots"].append(bot)
+        for bot in row.get("running_in") or []:
+            if bot not in existing["running_in"]:
+                existing["running_in"].append(bot)
         if existing.get("unavailable") and not row.get("unavailable"):
             existing["assets"] = list(row["assets"])
             existing["unavailable"] = False
@@ -2244,11 +2282,15 @@ def build_accounts() -> tuple[list[dict], str]:
     threading.Thread(target=refresh_wallet_balances, name="wallet-refresh", daemon=True).start()
     workers = min(8, max(1, len(names)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
+        running_future = pool.submit(connectors_running_in, names)
         for part in pool.map(one_container, names):
             collected.extend(part)
+        running_in = running_future.result()
     fill_prices = collect_fill_prices(names)
     rows = merge_account_rows(collected)
     rows = apply_account_labels(rows, load_account_labels())
+    for row in rows:
+        row["running_in"] = list(running_in.get(row.get("account") or "", []))
     needed: set[str] = set()
     for row in rows:
         for symbol, _amount in row.get("assets") or []:
@@ -2365,6 +2407,11 @@ p { margin: 0; color: var(--soft); font-size: 14px; }
   border-radius: 14px; box-shadow: var(--shadow);
 }
 .acct-card h2 { margin: 0; font: 24px/1.1 Georgia, serif; overflow-wrap: anywhere; }
+.acct-head {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+}
+.acct-head h2 { flex: 1 1 auto; min-width: 0; }
+.acct-head .tags { flex: 0 0 auto; margin-top: 3px; }
 .acct-id { margin-top: 6px; }
 .acct-id code { font: 12px/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--muted); }
 .chips { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 5px; }
@@ -2773,10 +2820,23 @@ def account_valuation(row: dict) -> dict:
 def account_card(row: dict) -> str:
     venue = html.escape(row.get("venue") or "Venue")
     account = html.escape(row.get("account") or "")
+    running_in = [
+        name for name in (row.get("running_in") or [])
+        if isinstance(name, str) and name.strip()
+    ]
     parts = [
         f'<article class="acct-card" data-account="{account}">',
-        f'<div class="top"><h2>{venue}</h2>',
+        '<div class="top"><div class="acct-head">',
+        f'<h2>{venue}</h2>',
     ]
+    # Bot section only: a live strategy venue gets a green dot and its container name
+    # at the top right (for example hb2 on Bitget and Bybit while Spot XEMM runs).
+    if running_in and account_purpose(row) == "bot":
+        parts.append('<div class="tags" aria-label="Running in container">')
+        for name in running_in:
+            parts.append(f'<span class="pill ok">{html.escape(name.strip())}</span>')
+        parts.append("</div>")
+    parts.append("</div>")
     row_label = row.get("label")
     if row_label:
         parts.append(chips_markup(row.get("account") or "", row_label))

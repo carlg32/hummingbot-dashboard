@@ -71,10 +71,16 @@ Intents:
   Accounts build refreshes wallet balances in a background thread at most once per
   window, runs walletbal.py in its own process group with a timeout that kills the
   group, restores the ACL mask as the file owner with `m::rw`, and logs failures.
+- HUD-74 captain's ask: on Accounts, each Bot section card whose connector is in a live
+  strategy (bot program running in its container) shows a green filled dot with that
+  container's name at the top right, such as hb2 on Bitget and Bybit while Spot XEMM
+  runs; a stopped bot, a standby container, keys without a live strategy, and Vault
+  cards show no mark.
 """
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import tempfile
@@ -1674,6 +1680,8 @@ class ShellParser(HTMLParser):
                     "has_pie": False,
                     "from": [],
                     "note": "",
+                    "running": [],
+                    "head_before_title": True,
                 }
             )
         card = self.accounts[-1] if self.accounts and self.inside_class("article", "acct-card") else None
@@ -1681,8 +1689,13 @@ class ShellParser(HTMLParser):
             self.text_target = ("total-label",)
         elif tag == "p" and "tb-value" in classes and self.inside_class("section", "total-balance"):
             self.text_target = ("total-value",)
+        elif card is not None and tag == "h2" and self.inside_class("div", "acct-head"):
+            self.text_target = ("account-title",)
+            card["head_before_title"] = False
         elif card is not None and tag == "h2":
             self.text_target = ("account-title",)
+        elif card is not None and tag == "span" and "pill" in classes and "ok" in classes:
+            self.text_target = ("account-running",)
         elif card is not None and tag == "p" and "acct-total" in classes:
             self.text_target = ("account-total",)
         elif card is not None and tag == "svg" and "pie" in classes:
@@ -1702,7 +1715,10 @@ class ShellParser(HTMLParser):
             open_tag = self.stack.pop()[0]
             if open_tag == tag:
                 break
-        if tag in {"a", "h2", "h3", "dd", "code", "p", "title", "li"}:
+        # Span ends clear only the running-pill capture; legend swatches stay nested in li.
+        if tag == "span" and self.text_target and self.text_target[0] == "account-running":
+            self.text_target = None
+        elif tag in {"a", "h2", "h3", "dd", "code", "p", "title", "li"}:
             self.text_target = None
             self.in_title = False
 
@@ -1719,6 +1735,8 @@ class ShellParser(HTMLParser):
             self.total_value += text
         elif kind == "account-title":
             self.accounts[-1]["title"] += text
+        elif kind == "account-running":
+            self.accounts[-1]["running"].append(text)
         elif kind == "account-total":
             self.accounts[-1]["total"] += text
         elif kind == "account-legend":
@@ -3296,6 +3314,161 @@ class WalletRefreshTest(unittest.TestCase):
         for thread in threading.enumerate():
             if thread.name == "wallet-refresh":
                 thread.join(timeout=2)
+
+
+class AccountsRunningDotTest(unittest.TestCase):
+    """HUD-74: green running dot and container name on live Bot account cards."""
+
+    def setUp(self):
+        server.BALANCE_CACHE.clear()
+        server.BALANCE_LOCKS.clear()
+        server.BRIDGE_FAIL_UNTIL.clear()
+        server.reset_page_cache()
+        self.addCleanup(server.BALANCE_CACHE.clear)
+        self.addCleanup(server.BALANCE_LOCKS.clear)
+        self.addCleanup(server.BRIDGE_FAIL_UNTIL.clear)
+        self.addCleanup(server.reset_page_cache)
+
+    def test_connectors_running_in_keeps_only_live_strategy_venues(self):
+        # HUD-74: Bitget/Bybit on hb2 while Spot XEMM runs; stopped hummingbot and
+        # standby hb3 mark nothing, even when keys exist on those containers.
+        notes = {"hb2": "", "hummingbot": "bot program not started", "hb3": ""}
+        legs = {
+            "hb2": [("bitget", "LUNC-USDT"), ("bybit", "LUNC-USDT")],
+            "hummingbot": [("binance", "RUNE-USDT"), ("gate_io", "RUNE-USDT")],
+            "hb3": [],
+        }
+
+        with mock.patch.object(server, "strategy_note", lambda name: notes.get(name, "")), mock.patch.object(
+            server, "instance_root", lambda name: Path(f"/tmp/{name}")
+        ), mock.patch.object(
+            server, "active_script", lambda root: ("script.yml", legs.get(root.name, []))
+        ):
+            running = server.connectors_running_in(["hb2", "hummingbot", "hb3"])
+
+        self.assertEqual(running, {"bitget": ["hb2"], "bybit": ["hb2"]})
+
+    def test_bot_cards_show_green_dot_and_container_at_top_right(self):
+        # HUD-74: Accounts Bot cards for a live strategy venue show a green ok pill with
+        # the container name at the top right of the title row; stopped venues and Vault
+        # cards stay plain.
+        rows = [
+            {
+                "venue": "Bitget",
+                "account": "bitget",
+                "assets": [("USDT", "64.99")],
+                "unavailable": False,
+                "bots": ["hb2"],
+                "running_in": ["hb2"],
+                "label": {
+                    "purpose": "bot",
+                    "connector": "bitget",
+                    "account_type": "sub",
+                    "fund_type": "test",
+                    "email": "hbuser1@hummingbot.org",
+                },
+            },
+            {
+                "venue": "Bybit",
+                "account": "bybit",
+                "assets": [("USDT", "71.53")],
+                "unavailable": False,
+                "bots": ["hb2"],
+                "running_in": ["hb2"],
+            },
+            {
+                "venue": "Binance",
+                "account": "binance",
+                "assets": [("USDT", "29.74")],
+                "unavailable": False,
+                "bots": ["hummingbot"],
+                "running_in": [],
+            },
+            {
+                "venue": "KuCoin",
+                "account": "kucoin_vault",
+                "assets": [("USDT", "100")],
+                "unavailable": False,
+                "bots": [],
+                "running_in": ["hb2"],
+                "label": {"purpose": "vault", "connector": "kucoin_vault", "name": "kucoin-test02"},
+                "label_only": True,
+            },
+        ]
+        html = server.accounts_page(rows, "").decode()
+        shell = parse_shell(html)
+        by_account = {card["account"]: card for card in shell.accounts}
+
+        self.assertEqual(by_account["bitget"]["running"], ["hb2"])
+        self.assertEqual(by_account["bybit"]["running"], ["hb2"])
+        self.assertEqual(by_account["binance"]["running"], [])
+        self.assertEqual(by_account["kucoin_vault"]["running"], [])
+        self.assertIn('class="acct-head"', html)
+        self.assertRegex(
+            html,
+            r'data-account="bitget"[\s\S]*?class="acct-head"[\s\S]*?<h2>Bitget</h2>'
+            r'[\s\S]*?aria-label="Running in container"[\s\S]*?class="pill ok">hb2</span>',
+        )
+        for account in ("binance", "kucoin_vault"):
+            match = re.search(
+                rf'<article class="acct-card" data-account="{account}">.*?</article>',
+                html,
+                re.S,
+            )
+            self.assertIsNotNone(match, account)
+            self.assertNotIn("pill ok", match.group(0), account)
+
+    def test_build_accounts_attaches_running_in_from_live_legs(self):
+        # HUD-74: build_accounts copies live strategy connectors onto each row.
+        bridge = FakeBridge(
+            totals={
+                "hb2": {"bitget": {"USDT": "10"}, "bybit": {"USDT": "11"}},
+                "hummingbot": {"binance": {"USDT": "12"}},
+            }
+        )
+
+        def fake_api(path):
+            return {
+                "/docker/active-containers": (
+                    200,
+                    [
+                        {"name": "hb2", "status": "running"},
+                        {"name": "hummingbot", "status": "running"},
+                    ],
+                ),
+            }.get(path, (404, None))
+
+        notes = {"hb2": "", "hummingbot": "bot program not started"}
+        legs = {
+            "hb2": [("bitget", "LUNC-USDT"), ("bybit", "LUNC-USDT")],
+            "hummingbot": [("binance", "RUNE-USDT")],
+        }
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        password = Path(folder.name) / "password"
+        password.write_text("hunter2\n", encoding="utf-8")
+
+        with mock.patch.object(server, "BRIDGE_PASSWORD", password), mock.patch.object(
+            server, "api_get", fake_api
+        ), mock.patch.object(server.subprocess, "run", bridge), mock.patch.object(
+            server, "strategy_note", lambda name: notes.get(name, "")
+        ), mock.patch.object(
+            server, "instance_root", lambda name: Path(f"/tmp/{name}")
+        ), mock.patch.object(
+            server, "active_script", lambda root: ("script.yml", legs.get(root.name, []))
+        ), mock.patch.object(
+            server, "collect_fill_prices", lambda names: {}
+        ), mock.patch.object(
+            server, "collect_market_prices", lambda needed: {}
+        ), mock.patch.object(
+            server, "load_account_labels", lambda: []
+        ):
+            accounts, _note = server.build_accounts()
+
+        by_account = {row["account"]: row for row in accounts}
+        self.assertEqual(by_account["bitget"]["running_in"], ["hb2"])
+        self.assertEqual(by_account["bybit"]["running_in"], ["hb2"])
+        self.assertEqual(by_account["binance"]["running_in"], [])
 
 
 if __name__ == "__main__":
