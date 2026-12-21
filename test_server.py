@@ -79,6 +79,14 @@ Intents:
 - Separate spot and perps bots on Accounts: bot-purpose cards split into Spot and Perps
   groups by connector market (`_perpetual` is perps, otherwise spot); Vault stays its
   own group; empty groups are omitted.
+- HUD-80 captain's ask (approved on HUD-81): each of Perps XEMM, Spot XEMM, Arbitrage,
+  Market Making and Perps Directional has its own page of today's bot cards unchanged,
+  typed from the labels file's style ignoring case (Directional reads Perps Directional;
+  anything else is untyped at /unlabeled). Dashboard is stats only: Total Balance and
+  account count equal to Accounts with Spot, Perps and Vault splits, Running/With data/
+  On standby counts, and five P&L tiles linking to their pages using each bot's latest
+  run P&L, skipping and counting runs whose P&L was not read; an Unlabeled strip shows
+  only when an untyped bot exists. Navigation is one Bots rail icon with named type tabs.
 """
 
 import json
@@ -273,9 +281,27 @@ class PageParser(HTMLParser):
         return any(item[0] == "section" and item[2].get("aria-label") == "Bots on Standby" for item in self.stack)
 
 
+TYPE_SLUGS = (
+    "perps-xemm", "spot-xemm", "arbitrage", "market-making",
+    "perps-directional", "unlabeled",
+)
+
+
 def parse(rows):
+    """Parse the cards and standby names as rendered by the bot type pages (HUD-80).
+
+    Each row belongs to exactly one type page, so feeding every type page collects
+    every card and standby list once while still exercising the real page renderer.
+    """
     parser = PageParser()
-    parser.feed(server.page(rows, "").decode())
+    for slug in TYPE_SLUGS:
+        parser.feed(server.type_page(slug, rows, "").decode())
+    return parser
+
+
+def parse_type(slug, rows, problem=""):
+    parser = PageParser()
+    parser.feed(server.type_page(slug, rows, problem).decode())
     return parser
 
 
@@ -990,9 +1016,7 @@ class RunSummaryTest(unittest.TestCase):
             server, "RUNS_ROOT", self.runs
         ):
             rows, _note = server.build_rows()
-        parser = PageParser()
-        parser.feed(server.page(rows, "").decode())
-        return {card["container"]: card["trade"] for card in parser.cards}
+        return {card["container"]: card["trade"] for card in parse(rows).cards}
 
     def test_runs_are_grouped_per_card_and_the_strip_shows_the_newest_with_its_own_numbers(self):
         self.write_hb1_trades()
@@ -1588,9 +1612,12 @@ class BalancesTest(unittest.TestCase):
                 handler.do_GET()
 
         self.assertEqual(len(seen), 1)
-        self.assertIn("Hummingbot bots", seen[0])
+        # HUD-80: `/` is the stats-only Dashboard; cards live on the type pages.
+        self.assertIn("Dashboard", seen[0])
         self.assertIn("Updated", seen[0])
-        self.assertIn("hb1", seen[0])
+        self.assertIn("Loading", seen[0])
+        self.assertNotIn('<article class="card"', seen[0])
+        self.assertNotIn("hb1", seen[0])
 
     def test_page_request_without_snapshot_returns_loading_shell(self):
         # HUD-27: first hit before the background build finishes is a short loading page.
@@ -1606,7 +1633,7 @@ class BalancesTest(unittest.TestCase):
         self.assertIn("Loading account balances", seen[0])
         self.assertIn('content="2"', seen[0])
         shell = parse_shell(seen[0])
-        self.assertTrue(shell.nav[1]["current"])
+        self.assertTrue(shell.nav[2]["current"])
 
     def test_a_missing_password_file_skips_the_call(self):
         bridge = FakeBridge()
@@ -1623,12 +1650,16 @@ class BalancesTest(unittest.TestCase):
         working = FakeBridge()
         with self.assertLogs("bot-page", level="WARNING") as captured:
             unavailable = self.fetch(failing)
-            unavailable_page = server.page(
-                [make_row("hb1", style="Perps XEMM", script="perp.py", balances=unavailable)], ""
+            unavailable_page = server.type_page(
+                "perps-xemm",
+                [make_row("hb1", style="Perps XEMM", script="perp.py", balances=unavailable)],
+                "",
             ).decode()
         ok = self.fetch(working)
-        live_page = server.page(
-            [make_row("hb1", style="Perps XEMM", script="perp.py", balances=ok)], ""
+        live_page = server.type_page(
+            "perps-xemm",
+            [make_row("hb1", style="Perps XEMM", script="perp.py", balances=ok)],
+            "",
         ).decode()
 
         self.assertEqual(unavailable, {"state": "unavailable"})
@@ -1645,8 +1676,13 @@ class ShellParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.nav = []
+        self.tabs = []
         self.accounts = []
         self.title = ""
+        self.heading = ""
+        self.summary = ""
+        self.type_skip = ""
+        self.empty_type = ""
         self.total_label = ""
         self.total_value = ""
         self.stack = []
@@ -1671,6 +1707,22 @@ class ShellParser(HTMLParser):
             )
         if tag == "svg" and self.nav and self.inside_rail():
             self.nav[-1]["has_svg"] = True
+        if tag == "a" and self.inside_type_tabs():
+            self.tabs.append(
+                {
+                    "href": attributes.get("href") or "",
+                    "label": attributes.get("aria-label") or "",
+                    "current": attributes.get("aria-current") == "page",
+                }
+            )
+        if tag == "h1" and not self.inside_class("article", "acct-card"):
+            self.text_target = ("heading",)
+        elif tag == "p" and "type-summary" in classes:
+            self.text_target = ("summary",)
+        elif tag == "p" and "type-skip" in classes:
+            self.text_target = ("type-skip",)
+        elif tag == "p" and "empty-type" in classes:
+            self.text_target = ("empty-type",)
         if tag == "section" and "total-balance" in classes:
             self.text_target = None
         if tag == "article" and "acct-card" in classes:
@@ -1721,7 +1773,7 @@ class ShellParser(HTMLParser):
         # Span ends clear only the running-pill capture; legend swatches stay nested in li.
         if tag == "span" and self.text_target and self.text_target[0] == "account-running":
             self.text_target = None
-        elif tag in {"a", "h2", "h3", "dd", "code", "p", "title", "li"}:
+        elif tag in {"a", "h1", "h2", "h3", "dd", "code", "p", "title", "li"}:
             self.text_target = None
             self.in_title = False
 
@@ -1729,6 +1781,19 @@ class ShellParser(HTMLParser):
         text = data.strip()
         if self.in_title:
             self.title += data
+        if self.text_target and self.text_target[0] in {
+            "heading", "summary", "type-skip", "empty-type",
+        }:
+            kind = self.text_target[0]
+            if kind == "heading":
+                self.heading += data
+            elif kind == "summary":
+                self.summary += data
+            elif kind == "type-skip":
+                self.type_skip += data
+            elif kind == "empty-type":
+                self.empty_type += data
+            return
         if not self.text_target or not text:
             return
         kind = self.text_target[0]
@@ -1752,6 +1817,9 @@ class ShellParser(HTMLParser):
 
     def inside_rail(self):
         return any(item[0] == "nav" and "rail" in item[1] for item in self.stack)
+
+    def inside_type_tabs(self):
+        return any(item[0] == "nav" and "type-tabs" in item[1] for item in self.stack)
 
     def inside_class(self, tag, name):
         return any(item[0] == tag and name in item[1] for item in self.stack)
@@ -1783,19 +1851,26 @@ class RailAndAccountsTest(unittest.TestCase):
         self.password = self.folder / "password"
         self.password.write_text("hunter2\n", encoding="utf-8")
 
-    def test_dashboard_default_keeps_bot_cards_and_marks_dashboard_current(self):
-        # HUD-24/26: `/` opens Dashboard; rail icons name Dashboard and Accounts; bot cards stay.
-        html = server.page(LIVE_ROWS, "").decode()
+    def test_dashboard_default_is_stats_only_and_marks_dashboard_current(self):
+        # HUD-24/26 kept the shell and icon rail; HUD-80 moves cards off `/` and adds Bots.
+        html = server.page(LIVE_ROWS, []).decode()
         shell = parse_shell(html)
         cards = parse(LIVE_ROWS)
 
         self.assertEqual(
             [(item["href"], item["label"], item["current"], item["has_svg"]) for item in shell.nav],
-            [("/", "Dashboard", True, True), ("/accounts", "Accounts", False, True)],
+            [
+                ("/", "Dashboard", True, True),
+                ("/perps-xemm", "Bots", False, True),
+                ("/accounts", "Accounts", False, True),
+            ],
         )
         self.assertTrue(all(item["title"] for item in shell.nav))
         self.assertIn('class="shell"', html)
         self.assertIn("@media (max-width: 720px)", html)
+        self.assertNotIn('<article class="card"', html)
+        self.assertNotIn("Bots on Standby", html)
+        # The same rows still render as today's cards on their type pages.
         self.assertEqual([card["container"] for card in cards.cards], ["hb1", "hummingbot"])
         self.assertEqual(cards.standby_names, ["hb2", "hb3", "hb4"])
 
@@ -1804,7 +1879,11 @@ class RailAndAccountsTest(unittest.TestCase):
 
         self.assertEqual(
             [(item["href"], item["label"], item["current"], item["has_svg"]) for item in shell.nav],
-            [("/", "Dashboard", False, True), ("/accounts", "Accounts", True, True)],
+            [
+                ("/", "Dashboard", False, True),
+                ("/perps-xemm", "Bots", False, True),
+                ("/accounts", "Accounts", True, True),
+            ],
         )
         self.assertIn("Accounts", shell.title)
 
@@ -2110,7 +2189,8 @@ class RailAndAccountsTest(unittest.TestCase):
             handler.do_GET()
         shell = parse_shell(seen[-1])
         self.assertFalse(shell.nav[0]["current"])
-        self.assertTrue(shell.nav[1]["current"])
+        self.assertFalse(shell.nav[1]["current"])
+        self.assertTrue(shell.nav[2]["current"])
         self.assertEqual(shell.accounts[0]["title"], "Binance")
 
     def test_accounts_page_shows_pie_totals_and_hides_from_and_dust(self):
@@ -2779,7 +2859,7 @@ class AccountLabelsTest(unittest.TestCase):
         ]
         row = make_row("hb1", style="Perps XEMM", script="perp.py", legs=legs)
         row["legs"] = [dict(leg, label=server.match_account_label(leg["account"], labels)) for leg in row["legs"]]
-        dashboard_html = server.page([row], "")
+        dashboard_html = server.type_page("perps-xemm", [row], "")
         dashboard = parse_labels(dashboard_html)
         self.assertEqual(
             [(venue["venue"], venue["identity_lines"], venue["addr_titles"]) for venue in dashboard.venues],
@@ -2847,7 +2927,7 @@ class AccountLabelsTest(unittest.TestCase):
             legs=[("Lighter", "lighter_perpetual", "BNB-USDC"), ("GRVT", "grvt_perpetual", "BNB-USDT"), ("Binance", "binance", "SOL-USDT")],
         )
         row["legs"] = [dict(leg, label=server.match_account_label(leg["account"], labels)) for leg in row["legs"]]
-        parsed = parse_labels(server.page([row], ""))
+        parsed = parse_labels(server.type_page("perps-xemm", [row], ""))
         self.assertEqual(
             [(venue["venue"], venue["chips"], venue["fund_chip"], venue["identity"], venue["code"]) for venue in parsed.venues],
             [
@@ -2888,7 +2968,9 @@ class AccountLabelsTest(unittest.TestCase):
         legs = {leg["account"]: leg["label"] for leg in rows[0]["legs"]}
         self.assertIsNone(legs["grvt_perpetual"])
         self.assertEqual(legs["lighter_perpetual"]["id"], "lighter-perps-1")
-        parsed = parse_labels(server.page(rows, note))
+        parsed = parse_labels(
+            b"".join(server.type_page(slug, rows, note) for slug in TYPE_SLUGS)
+        )
         self.assertEqual(
             [(item["dt"].strip(), item["chips"]) for item in parsed.balance_rows],
             [("GRVT", []), ("Lighter", [])],
@@ -3528,6 +3610,523 @@ class AccountsRunningDotTest(unittest.TestCase):
         self.assertEqual(by_account["bitget"]["running_in"], ["hb2"])
         self.assertEqual(by_account["bybit"]["running_in"], ["hb2"])
         self.assertEqual(by_account["binance"]["running_in"], [])
+
+
+def summary_trading(pnl, run=1):
+    return {
+        "state": "summary",
+        "run": run,
+        "start": 1797135601000,
+        "end": 1797136963000,
+        "duration": "13 min",
+        "pnl": pnl,
+        "volume": Decimal("10"),
+        "fills": 1,
+        "result": "ok",
+        "quote_note": "",
+        "previous": [],
+    }
+
+
+DASHBOARD_ROWS = [
+    make_row(
+        "hb1", phase="Live Run Test", style="Perps XEMM", script="perp.py",
+        trading=summary_trading(Decimal("0.0000"), run=4),
+    ),
+    make_row(
+        "hb2", phase="Live Run Test", style="Spot XEMM", script="spot2.py",
+        trading=summary_trading(Decimal("0.0100")),
+    ),
+    make_row(
+        "hb3", phase="Live Run Test", style="Spot XEMM", script="fund_once.py",
+        trading=summary_trading(Decimal("-0.0152")),
+    ),
+    make_row(
+        "hummingbot", phase="Live Run Test", style="Spot XEMM", script="spot.py",
+        trading=summary_trading(Decimal("0.4898"), run=2),
+    ),
+    make_row("hb4", style="Unlabeled", note="bot program not started"),
+]
+
+
+def dashboard_accounts():
+    return [
+        {
+            "venue": "Binance", "account": "binance",
+            "assets": [("USDT", "847.60")], "unavailable": False,
+            "bots": ["hummingbot"],
+        },
+        {
+            "venue": "GRVT", "account": "grvt_perpetual",
+            "assets": [("USDT", "711.04")], "unavailable": False,
+            "bots": ["hb1"],
+        },
+        {
+            "venue": "KuCoin", "account": "kucoin",
+            "assets": [("USDT", "4763.53")], "unavailable": False,
+            "bots": [],
+            "label": {"purpose": "vault", "connector": "kucoin", "name": "kucoin vault"},
+        },
+    ]
+
+
+class DashboardParser(HTMLParser):
+    """Reads the HUD-80 stats-only Dashboard: account tiles, bot counts, P&L tiles and strip."""
+
+    def __init__(self):
+        super().__init__()
+        self.title = ""
+        self.cards = 0
+        self.standby = False
+        self.dash_tiles = []
+        self.stats = {}
+        self.tiles = []
+        self.strip = None
+        self.stack = []
+        self.text_target = None
+        self._in_title = False
+        self._stat_label = ""
+        self._buf = ""
+        self._dash = None
+        self._tile = None
+        self._strip = None
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        classes = (attributes.get("class") or "").split()
+        self.stack.append((tag, classes, attributes))
+        if tag == "title":
+            self._in_title = True
+        if tag == "article" and "card" in classes:
+            self.cards += 1
+        if tag == "section" and attributes.get("aria-label") == "Bots on Standby":
+            self.standby = True
+        if tag == "section" and "dash-tile" in classes:
+            self._dash = {
+                "aria": attributes.get("aria-label") or "",
+                "label": "", "value": "", "splits": [],
+            }
+            self.dash_tiles.append(self._dash)
+        if self._dash is not None and tag == "p":
+            if "tb-label" in classes:
+                self.text_target = ("dash-label",)
+            elif "tb-value" in classes:
+                self.text_target = ("dash-value",)
+            elif "tb-split" in classes:
+                self._dash["splits"].append("")
+                self.text_target = ("dash-split",)
+        if tag == "dt" and any(t == "dl" and "stats" in c for t, c, _ in self.stack):
+            self._buf = ""
+            self.text_target = ("stat-dt",)
+        elif tag == "dd" and any(t == "dl" and "stats" in c for t, c, _ in self.stack):
+            self._buf = ""
+            self.text_target = ("stat-dd",)
+        if tag == "a" and "pnl-tile" in classes:
+            self._tile = {
+                "href": attributes.get("href") or "",
+                "type": attributes.get("data-type") or "",
+                "name": "", "value": "", "meta": "", "note": "",
+            }
+            self.tiles.append(self._tile)
+        if tag == "span" and self._tile is not None:
+            if "pnl-name" in classes:
+                self.text_target = ("tile-name",)
+            elif "pnl-value" in classes:
+                self.text_target = ("tile-value",)
+            elif "pnl-meta" in classes:
+                self.text_target = ("tile-meta",)
+            elif "pnl-note" in classes:
+                self.text_target = ("tile-note",)
+        if tag == "a" and "unlabeled-strip" in classes:
+            self._strip = {"href": attributes.get("href") or "", "text": ""}
+            self.strip = self._strip
+            self.text_target = ("strip",)
+
+    def handle_endtag(self, tag):
+        while self.stack:
+            open_tag = self.stack.pop()[0]
+            if open_tag == tag:
+                break
+        if tag == "title":
+            self._in_title = False
+        if self.text_target and self.text_target[0].startswith("dash-"):
+            self.text_target = None
+        if tag == "dt" and self.text_target == ("stat-dt",):
+            self._stat_label = " ".join(self._buf.split())
+            self.text_target = None
+        if tag == "dd" and self.text_target == ("stat-dd",):
+            self.stats[self._stat_label] = " ".join(self._buf.split())
+            self.text_target = None
+        if tag == "span" and self.text_target and self.text_target[0].startswith("tile-"):
+            self.text_target = None
+        if tag == "a" and self._strip is not None:
+            self._strip = None
+            self.text_target = None
+        if tag == "a" and self._tile is not None:
+            if not any(t == "a" and "pnl-tile" in c for t, c, _ in self.stack):
+                self._tile = None
+        if tag == "section" and self._dash is not None:
+            if not any(t == "section" and "dash-tile" in c for t, c, _ in self.stack):
+                self._dash = None
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title += data
+        if not self.text_target:
+            return
+        kind = self.text_target[0]
+        if kind in {"stat-dt", "stat-dd"}:
+            self._buf += data
+            return
+        if kind == "dash-label":
+            self._dash["label"] += data
+        elif kind == "dash-value":
+            self._dash["value"] += data
+        elif kind == "dash-split":
+            self._dash["splits"][-1] += data
+        elif kind.startswith("tile-"):
+            self._tile[kind[len("tile-"):]] += data
+        elif kind == "strip":
+            self._strip["text"] += data
+
+
+def parse_dashboard(html_bytes):
+    parser = DashboardParser()
+    parser.feed(html_bytes.decode() if isinstance(html_bytes, bytes) else html_bytes)
+    return parser
+
+
+def clean(text):
+    return " ".join((text or "").split())
+
+
+class DashboardAndTypePagesTest(unittest.TestCase):
+    """HUD-80: stats-only Dashboard and one page per bot type with named tabs."""
+
+    def setUp(self):
+        server.reset_page_cache()
+        self.addCleanup(server.reset_page_cache)
+
+    def test_dashboard_shows_account_splits_counts_and_five_pnl_tiles(self):
+        accounts = dashboard_accounts()
+        dash = parse_dashboard(server.page(DASHBOARD_ROWS, accounts, built_at=time.monotonic()))
+
+        self.assertEqual(dash.cards, 0)
+        self.assertFalse(dash.standby)
+        tiles = {tile["aria"]: tile for tile in dash.dash_tiles}
+        self.assertEqual(clean(tiles["Total balance"]["label"]), "Total Balance")
+        self.assertEqual(clean(tiles["Total balance"]["value"]), "$6,322.17")
+        self.assertEqual(
+            [clean(part) for part in tiles["Total balance"]["splits"]],
+            ["Spot $847.60 \u00b7 Perps $711.04", "Vault $4,763.53"],
+        )
+        self.assertEqual(clean(tiles["Accounts"]["label"]), "Accounts")
+        self.assertEqual(clean(tiles["Accounts"]["value"]), "3")
+        self.assertEqual(
+            [clean(part) for part in tiles["Accounts"]["splits"]],
+            ["1 spot \u00b7 1 perps", "1 vault"],
+        )
+        # The Accounts page reports the same Total Balance and Connected count.
+        accounts_shell = parse_shell(server.accounts_page(accounts, ""))
+        self.assertEqual(accounts_shell.total_value, clean(tiles["Total balance"]["value"]))
+        self.assertEqual(str(len(accounts_shell.accounts)), clean(tiles["Accounts"]["value"]))
+        self.assertEqual(dash.stats, {"Running": "5", "With data": "4", "On standby": "1"})
+
+        self.assertEqual(
+            [tile["type"] for tile in dash.tiles],
+            ["perps-xemm", "spot-xemm", "arbitrage", "market-making", "perps-directional"],
+        )
+        self.assertEqual(
+            [tile["name"] for tile in dash.tiles],
+            ["Perps XEMM", "Spot XEMM", "Arbitrage", "Market Making", "Perps Directional"],
+        )
+        self.assertEqual(
+            [tile["href"] for tile in dash.tiles],
+            ["/perps-xemm", "/spot-xemm", "/arbitrage", "/market-making", "/perps-directional"],
+        )
+        self.assertEqual(
+            [clean(tile["value"]) for tile in dash.tiles],
+            ["$0.0000", "+$0.4846", "\u2014", "\u2014", "\u2014"],
+        )
+        self.assertEqual(
+            [clean(tile["meta"]) for tile in dash.tiles],
+            ["1 bot", "3 bots", "No bots yet", "No bots yet", "No bots yet"],
+        )
+        self.assertIsNotNone(dash.strip)
+        self.assertEqual(dash.strip["href"], "/unlabeled")
+        self.assertIn("Unlabeled", clean(dash.strip["text"]))
+        self.assertIn("1 bot on standby: hb4", clean(dash.strip["text"]))
+
+    def test_dashboard_shows_loading_until_accounts_snapshot_exists(self):
+        dash = parse_dashboard(server.page(DASHBOARD_ROWS, None))
+        tiles = {tile["aria"]: tile for tile in dash.dash_tiles}
+        self.assertEqual(clean(tiles["Total balance"]["value"]), "Loading")
+        self.assertEqual(clean(tiles["Accounts"]["value"]), "Loading")
+        self.assertEqual(tiles["Total balance"]["splits"], [])
+        self.assertEqual(dash.stats["Running"], "5")
+
+    def test_unlabeled_strip_appears_only_when_an_untyped_bot_exists(self):
+        typed = [row for row in DASHBOARD_ROWS if row["bot"] != "hb4"]
+        dash = parse_dashboard(server.page(typed, []))
+        self.assertIsNone(dash.strip)
+
+    def test_each_type_page_shows_its_bots_header_pnl_and_standby_names(self):
+        rows = DASHBOARD_ROWS
+        perps_html = server.type_page("perps-xemm", rows, "")
+        perps = parse_type("perps-xemm", rows)
+        perps_shell = parse_shell(perps_html)
+        self.assertEqual([card["container"] for card in perps.cards], ["hb1"])
+        self.assertEqual(perps.standby_names, [])
+        self.assertEqual(clean(perps_shell.heading), "Perps XEMM")
+        self.assertEqual(clean(perps_shell.summary), "1 bot \u00b7 P&L $0.0000")
+        self.assertEqual(
+            [(item["href"], item["label"], item["current"], item["has_svg"]) for item in perps_shell.nav],
+            [
+                ("/", "Dashboard", False, True),
+                ("/perps-xemm", "Bots", True, True),
+                ("/accounts", "Accounts", False, True),
+            ],
+        )
+        self.assertIn(WALLET, perps_html.decode())
+
+        spot = parse_type("spot-xemm", rows)
+        spot_shell = parse_shell(server.type_page("spot-xemm", rows, ""))
+        self.assertEqual(
+            [card["container"] for card in spot.cards],
+            ["hb2", "hb3", "hummingbot"],
+        )
+        self.assertEqual(clean(spot_shell.heading), "Spot XEMM")
+        self.assertEqual(clean(spot_shell.summary), "3 bots \u00b7 P&L +$0.4846")
+        self.assertEqual(
+            [(item["href"], item["label"], item["current"]) for item in spot_shell.tabs],
+            [
+                ("/perps-xemm", "Perps XEMM", False),
+                ("/spot-xemm", "Spot XEMM", True),
+                ("/arbitrage", "Arbitrage", False),
+                ("/market-making", "Market Making", False),
+                ("/perps-directional", "Perps Directional", False),
+            ],
+        )
+
+        for slug, name in (
+            ("arbitrage", "Arbitrage"),
+            ("market-making", "Market Making"),
+            ("perps-directional", "Perps Directional"),
+        ):
+            with self.subTest(slug=slug):
+                parser = parse_type(slug, rows)
+                shell = parse_shell(server.type_page(slug, rows, ""))
+                self.assertEqual(parser.cards, [])
+                self.assertEqual(parser.standby_names, [])
+                self.assertEqual(clean(shell.heading), name)
+                self.assertEqual(clean(shell.summary), "0 bots \u00b7 P&L \u2014")
+                self.assertIn("No bot carries this type", clean(shell.empty_type))
+                self.assertIn(server.LABELS_PATH.as_posix(), shell.empty_type)
+                self.assertTrue(any(tab["current"] and tab["href"] == f"/{slug}" for tab in shell.tabs))
+
+        unlabeled = parse_type("unlabeled", rows)
+        unlabeled_shell = parse_shell(server.type_page("unlabeled", rows, ""))
+        self.assertEqual(unlabeled.cards, [])
+        self.assertEqual(unlabeled.standby_names, ["hb4"])
+        self.assertEqual(clean(unlabeled_shell.heading), "Unlabeled")
+        self.assertTrue(unlabeled_shell.nav[1]["current"])
+        self.assertFalse(any(tab["current"] for tab in unlabeled_shell.tabs))
+
+    def test_each_type_lists_only_its_own_standby_bots(self):
+        rows = [
+            make_row("hb1", style="Perps XEMM", script="perp.py"),
+            make_row("hb2", style="Spot XEMM", note="bot program not started"),
+            make_row("hb4", style="Unlabeled", note="bot program not started"),
+        ]
+        self.assertEqual(parse_type("spot-xemm", rows).standby_names, ["hb2"])
+        self.assertEqual(parse_type("perps-xemm", rows).standby_names, [])
+        self.assertEqual(parse_type("unlabeled", rows).standby_names, ["hb4"])
+
+    def test_pnl_sums_latest_run_and_skips_counts_unread_runs(self):
+        rows = [
+            make_row("hb1", style="Perps XEMM", script="a.py", trading=summary_trading(Decimal("0.2500"))),
+            make_row(
+                "hb5", style="Perps XEMM", script="b.py",
+                trading={"state": "summary", "run": 2, "pnl": None},
+            ),
+            make_row(
+                "hb6", style="Perps XEMM", script="c.py",
+                trading={"state": "unavailable", "excluded": 0},
+            ),
+            make_row(
+                "hb7", style="Perps XEMM", script="d.py",
+                trading={"state": "empty", "excluded": 0},
+            ),
+            make_row("hb2", style="Spot XEMM", script="e.py", trading=summary_trading(Decimal("-0.0152"))),
+            make_row("hb3", style="Spot XEMM", script="f.py", trading=summary_trading(Decimal("0.4898"))),
+            make_row("hb8", style="Spot XEMM", script="g.py", trading=summary_trading(Decimal("0.0100"))),
+            make_row(
+                "hb9", style="Spot XEMM", script="h.py",
+                trading={"state": "summary", "run": 3, "pnl": None},
+            ),
+        ]
+        dash = parse_dashboard(server.page(rows, []))
+        tiles = {tile["type"]: tile for tile in dash.tiles}
+        self.assertEqual(clean(tiles["perps-xemm"]["value"]), "+$0.2500")
+        self.assertEqual(clean(tiles["perps-xemm"]["meta"]), "4 bots")
+        self.assertEqual(clean(tiles["perps-xemm"]["note"]), "2 runs not read, left out")
+        self.assertEqual(clean(tiles["spot-xemm"]["value"]), "+$0.4846")
+        self.assertEqual(clean(tiles["spot-xemm"]["meta"]), "4 bots")
+        self.assertEqual(clean(tiles["spot-xemm"]["note"]), "1 run not read, left out")
+
+        perps_shell = parse_shell(server.type_page("perps-xemm", rows, ""))
+        self.assertEqual(clean(perps_shell.summary), "4 bots \u00b7 P&L +$0.2500")
+        self.assertEqual(clean(perps_shell.type_skip), "2 runs not read, left out")
+        spot_shell = parse_shell(server.type_page("spot-xemm", rows, ""))
+        self.assertEqual(clean(spot_shell.summary), "4 bots \u00b7 P&L +$0.4846")
+        self.assertEqual(clean(spot_shell.type_skip), "1 run not read, left out")
+
+    def test_style_matching_ignores_case_and_directional_reads_perps_directional(self):
+        cases = {
+            "Perps XEMM": "perps-xemm",
+            "perps xemm": "perps-xemm",
+            "Spot XEMM": "spot-xemm",
+            "spot xemm": "spot-xemm",
+            "Arbitrage": "arbitrage",
+            "Market making": "market-making",
+            "MARKET MAKING": "market-making",
+            "Directional": "perps-directional",
+            "Perps Directional": "perps-directional",
+            "XEMM": "unlabeled",
+            "Unlabeled": "unlabeled",
+            "": "unlabeled",
+            "Something else": "unlabeled",
+            None: "unlabeled",
+        }
+        for style, expected in cases.items():
+            with self.subTest(style=style):
+                self.assertEqual(server.bot_type(style), expected)
+
+        with tempfile.TemporaryDirectory() as folder:
+            labels = Path(folder) / "bot-labels.yml"
+            labels.write_text(
+                "hb1:\n  phase: Live Run Test\n  style: perps xemm\n"
+                "hb2:\n  phase: Live Run Test\n  style: DIRECTIONAL\n"
+                "hb3:\n  phase: Live Run Test\n  style: spot xemm\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(server, "LABELS_PATH", labels):
+                loaded = server.load_labels()
+        self.assertEqual(loaded["hb1"]["style"], "Perps XEMM")
+        self.assertEqual(loaded["hb2"]["style"], "Directional")
+        self.assertEqual(loaded["hb3"]["style"], "Spot XEMM")
+        self.assertEqual(server.bot_type(server.label_for("hb1", loaded)[1]), "perps-xemm")
+        self.assertEqual(server.bot_type(server.label_for("hb2", loaded)[1]), "perps-directional")
+        self.assertEqual(server.bot_type(server.label_for("hb3", loaded)[1]), "spot-xemm")
+
+    def test_navigation_is_one_bots_rail_icon_with_named_tabs(self):
+        page_html = server.type_page("spot-xemm", DASHBOARD_ROWS, "")
+        shell = parse_shell(page_html)
+        self.assertEqual(
+            [(item["href"], item["label"], item["current"], item["has_svg"]) for item in shell.nav],
+            [
+                ("/", "Dashboard", False, True),
+                ("/perps-xemm", "Bots", True, True),
+                ("/accounts", "Accounts", False, True),
+            ],
+        )
+        self.assertEqual(
+            [(item["href"], item["label"], item["current"]) for item in shell.tabs],
+            [
+                ("/perps-xemm", "Perps XEMM", False),
+                ("/spot-xemm", "Spot XEMM", True),
+                ("/arbitrage", "Arbitrage", False),
+                ("/market-making", "Market Making", False),
+                ("/perps-directional", "Perps Directional", False),
+            ],
+        )
+        dash_shell = parse_shell(server.page(DASHBOARD_ROWS, []))
+        self.assertFalse(any(item["current"] for item in dash_shell.nav if item["label"] == "Bots"))
+        self.assertEqual(dash_shell.tabs, [])
+        unlabeled_shell = parse_shell(server.type_page("unlabeled", DASHBOARD_ROWS, ""))
+        self.assertTrue(unlabeled_shell.nav[1]["current"])
+        self.assertFalse(any(tab["current"] for tab in unlabeled_shell.tabs))
+
+    def test_handler_serves_each_type_page_and_unlabeled_from_the_snapshot(self):
+        handler = server.Handler.__new__(server.Handler)
+        handler._send_html = lambda payload: seen.append(payload.decode())
+        handler.log_error = lambda *args: None
+        seen = []
+        server.PAGE_STATE["dashboard"]["rows"] = DASHBOARD_ROWS
+        server.PAGE_STATE["dashboard"]["problem"] = ""
+        server.PAGE_STATE["dashboard"]["built_at"] = time.monotonic()
+        expected = [
+            ("/perps-xemm", "Perps XEMM", ["hb1"]),
+            ("/spot-xemm", "Spot XEMM", ["hb2", "hb3", "hummingbot"]),
+            ("/arbitrage", "Arbitrage", []),
+            ("/market-making", "Market Making", []),
+            ("/perps-directional", "Perps Directional", []),
+            ("/unlabeled", "Unlabeled", []),
+        ]
+        for path, name, containers in expected:
+            with self.subTest(path=path):
+                seen.clear()
+                handler.path = path
+                with mock.patch.object(server, "schedule_page_refresh") as schedule, \
+                        mock.patch.object(server, "build_rows", side_effect=AssertionError("sync")), \
+                        mock.patch.object(server, "build_accounts", side_effect=AssertionError("sync")):
+                    handler.do_GET()
+                self.assertEqual([call.args[0] for call in schedule.call_args_list], ["dashboard"])
+                shell = parse_shell(seen[-1])
+                self.assertEqual(clean(shell.heading), name)
+                parser = PageParser()
+                parser.feed(seen[-1])
+                self.assertEqual([card["container"] for card in parser.cards], containers)
+
+    def test_type_page_first_visit_loads_with_rail_and_named_tabs(self):
+        handler = server.Handler.__new__(server.Handler)
+        seen = []
+        handler._send_html = lambda payload: seen.append(payload.decode())
+        handler.log_error = lambda *args: None
+        handler.path = "/arbitrage"
+        with mock.patch.object(server, "schedule_page_refresh") as schedule,                 mock.patch.object(server, "build_rows", side_effect=AssertionError("sync")),                 mock.patch.object(server, "build_accounts", side_effect=AssertionError("sync")):
+            handler.do_GET()
+        self.assertEqual([call.args[0] for call in schedule.call_args_list], ["dashboard"])
+        shell = parse_shell(seen[-1])
+        self.assertEqual(shell.heading, "Arbitrage")
+        self.assertTrue(shell.nav[1]["current"])
+        self.assertEqual(
+            [(tab["href"], tab["label"], tab["current"]) for tab in shell.tabs],
+            [
+                ("/perps-xemm", "Perps XEMM", False),
+                ("/spot-xemm", "Spot XEMM", False),
+                ("/arbitrage", "Arbitrage", True),
+                ("/market-making", "Market Making", False),
+                ("/perps-directional", "Perps Directional", False),
+            ],
+        )
+
+    def test_dashboard_visit_schedules_both_refreshes_and_shows_loading(self):
+        handler = server.Handler.__new__(server.Handler)
+        seen = []
+        handler._send_html = lambda payload: seen.append(payload.decode())
+        handler.log_error = lambda *args: None
+        server.PAGE_STATE["dashboard"]["rows"] = DASHBOARD_ROWS
+        server.PAGE_STATE["dashboard"]["problem"] = ""
+        server.PAGE_STATE["dashboard"]["built_at"] = time.monotonic()
+        server.PAGE_STATE["accounts"]["accounts"] = None
+        server.PAGE_STATE["accounts"]["problem"] = ""
+        server.PAGE_STATE["accounts"]["built_at"] = None
+        handler.path = "/"
+        with mock.patch.object(server, "schedule_page_refresh") as schedule, \
+                mock.patch.object(server, "build_rows", side_effect=AssertionError("sync")), \
+                mock.patch.object(server, "build_accounts", side_effect=AssertionError("sync")):
+            handler.do_GET()
+        self.assertEqual(
+            sorted(call.args[0] for call in schedule.call_args_list),
+            ["accounts", "dashboard"],
+        )
+        dash = parse_dashboard(seen[-1])
+        self.assertEqual(dash.cards, 0)
+        tiles = {tile["aria"]: tile for tile in dash.dash_tiles}
+        self.assertEqual(clean(tiles["Total balance"]["value"]), "Loading")
+        self.assertEqual(clean(tiles["Accounts"]["value"]), "Loading")
+        self.assertEqual(dash.stats["Running"], "5")
 
 
 if __name__ == "__main__":

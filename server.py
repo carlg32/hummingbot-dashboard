@@ -39,7 +39,37 @@ WALLET_BALANCES_PATH = ACCOUNT_LABELS_PATH.with_name("wallet-balances.json")
 HIDE = {"hummingbot-api", "hummingbot-postgres", "hummingbot-broker"}
 ORDER = ["hb1", "hb2", "hb3", "hb4", "hummingbot"]
 PHASES = {"Initial Connector Test", "Live Run Test", "Production Run", "Unlabeled"}
-STYLES = {"Market making", "XEMM", "Spot XEMM", "Perps XEMM", "Arbitrage", "Directional", "Unlabeled"}
+STYLE_CANONICAL = {
+    "market making": "Market making",
+    "xemm": "XEMM",
+    "spot xemm": "Spot XEMM",
+    "perps xemm": "Perps XEMM",
+    "arbitrage": "Arbitrage",
+    "directional": "Directional",
+    "perps directional": "Perps Directional",
+    "unlabeled": "Unlabeled",
+}
+STYLES = set(STYLE_CANONICAL.values())
+# Bot types in the dashboard's order; every other style is untyped.
+BOT_TYPES = (
+    ("perps-xemm", "Perps XEMM"),
+    ("spot-xemm", "Spot XEMM"),
+    ("arbitrage", "Arbitrage"),
+    ("market-making", "Market Making"),
+    ("perps-directional", "Perps Directional"),
+)
+BOT_TYPE_NAMES = dict(BOT_TYPES)
+UNLABELED_SLUG = "unlabeled"
+UNLABELED_NAME = "Unlabeled"
+TYPE_STYLE_MATCH = {
+    "perps xemm": "perps-xemm",
+    "spot xemm": "spot-xemm",
+    "arbitrage": "arbitrage",
+    "market making": "market-making",
+    "perps directional": "perps-directional",
+    # The labels file's older Directional name reads as Perps Directional.
+    "directional": "perps-directional",
+}
 VENUE_NAMES = {
     "grvt": "GRVT",
     "lighter": "Lighter",
@@ -248,8 +278,10 @@ def load_labels() -> dict[str, dict[str, str]]:
         value = clean_value(value)
         if key == "phase" and value in PHASES:
             labels[current]["phase"] = value
-        elif key == "style" and value in STYLES:
-            labels[current]["style"] = value
+        elif key == "style":
+            canonical = STYLE_CANONICAL.get(" ".join(value.lower().split()))
+            if canonical:
+                labels[current]["style"] = canonical
     return labels
 
 
@@ -258,6 +290,50 @@ def label_for(name: str, labels: dict[str, dict[str, str]]) -> tuple[str, str]:
     phase = item.get("phase") if item.get("phase") in PHASES else "Unlabeled"
     style = item.get("style") if item.get("style") in STYLES else "Unlabeled"
     return phase or "Unlabeled", style or "Unlabeled"
+
+
+def bot_type(style: object) -> str:
+    """One of BOT_TYPES' slugs, or unlabeled for anything outside the five types."""
+    key = " ".join(str(style or "").strip().lower().split())
+    return TYPE_STYLE_MATCH.get(key, UNLABELED_SLUG)
+
+
+def rows_for_type(rows: list[dict], slug: str) -> list[dict]:
+    return [row for row in rows if bot_type(row.get("style")) == slug]
+
+
+def pnl_sum(rows: list[dict]) -> tuple[Decimal, int]:
+    """Latest-run P&L for these bots, plus how many runs had no P&L read.
+
+    A bot with no run and no fills adds nothing; a run whose review left P&L null,
+    or whose trading numbers could not be read, is skipped and counted.
+    """
+    total = Decimal(0)
+    skipped = 0
+    for row in rows:
+        trading = row.get("trading") or {}
+        state = trading.get("state")
+        if state == "unavailable":
+            skipped += 1
+            continue
+        if state not in {"summary", "live", "ok"}:
+            continue
+        pnl = trading.get("pnl")
+        if pnl is None:
+            skipped += 1
+        else:
+            total += Decimal(pnl)
+    return total, skipped
+
+
+def bot_count_text(count: int) -> str:
+    return f"{count} bot" + ("" if count == 1 else "s")
+
+
+def skipped_note(skipped: int) -> str:
+    if not skipped:
+        return ""
+    return f"{skipped} run{'s' if skipped != 1 else ''} not read, left out"
 
 
 ACCOUNT_LABEL_KEYS = {
@@ -2574,6 +2650,64 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .pair { display: inline-block; padding: 4px 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--ink); font: 600 13px/1 ui-monospace, "Cascadia Mono", Consolas, monospace; }
 .foot { display: flex; flex-direction: column; gap: 12px; margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); }
 .foot .ctr code { font-size: 13.5px; font-weight: 600; color: var(--ink); }
+.type-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 22px; }
+.type-tabs a {
+  padding: 6px 14px; border: 1px solid var(--line); border-radius: 999px;
+  color: var(--soft); text-decoration: none; font-size: 13px; font-weight: 600;
+}
+.type-tabs a:hover { color: var(--ink); border-color: var(--muted); }
+.type-tabs a[aria-current="page"] {
+  color: var(--ink); background: var(--card); border-color: var(--xemm); box-shadow: var(--shadow);
+}
+.dash-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 16px; margin: 22px 0 24px; }
+.dash-tile {
+  padding: 16px 20px 18px; background: var(--card); border: 1px solid var(--line);
+  border-radius: 14px; box-shadow: var(--shadow);
+}
+.dash-tile .tb-label {
+  margin: 0; font: 600 12px/1.2 system-ui, sans-serif; letter-spacing: .08em;
+  text-transform: uppercase; color: var(--muted);
+}
+.dash-tile .tb-value {
+  margin: 6px 0 0; font: 600 32px/1.1 system-ui, sans-serif; font-variant-numeric: tabular-nums;
+  color: var(--ink); letter-spacing: -0.02em;
+}
+.dash-tile .tb-split { margin: 8px 0 0; font-size: 12.5px; color: var(--soft); }
+.pnl-heading {
+  margin: 0 0 10px; font: 600 12px/1.2 system-ui, sans-serif; letter-spacing: .08em;
+  text-transform: uppercase; color: var(--muted);
+}
+.pnl-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 12px; }
+.pnl-tile {
+  --acc: var(--unl); display: flex; flex-direction: column; gap: 6px; min-height: 116px;
+  padding: 14px 14px 12px; background: var(--card); border: 1px solid var(--line);
+  border-left: 4px solid var(--acc); border-radius: 12px; box-shadow: var(--shadow);
+  color: inherit; text-decoration: none;
+}
+.pnl-tile[data-type="perps-xemm"], .pnl-tile[data-type="spot-xemm"] { --acc: var(--xemm); }
+.pnl-tile[data-type="arbitrage"] { --acc: var(--arb); }
+.pnl-tile[data-type="market-making"] { --acc: var(--mm); }
+.pnl-tile[data-type="perps-directional"] { --acc: var(--dir); }
+.pnl-tile:hover { border-color: var(--muted); border-left-color: var(--acc); }
+.pnl-name { font-size: 13.5px; font-weight: 650; color: var(--ink); }
+.pnl-value { font: 600 22px/1.15 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); }
+.pnl-value.pos { color: var(--ok); }
+.pnl-value.neg { color: var(--bad); }
+.pnl-value.none { color: var(--muted); }
+.pnl-meta, .pnl-note { font-size: 12px; color: var(--muted); }
+.unlabeled-strip {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  margin-top: 18px; padding: 12px 16px; border: 1px dashed var(--line);
+  border-radius: 12px; color: var(--soft); text-decoration: none; font-size: 13.5px;
+}
+.unlabeled-strip:hover { color: var(--ink); border-color: var(--muted); }
+.unlabeled-strip .open { white-space: nowrap; color: var(--muted); }
+.type-summary { margin-top: 4px; font-size: 14px; color: var(--soft); }
+.type-skip { margin-top: 4px; font-size: 12.5px; color: var(--muted); }
+.empty-type {
+  margin-top: 8px; padding: 16px 18px; border: 1px dashed var(--line);
+  border-radius: 12px; color: var(--soft); font-size: 14px; overflow-wrap: anywhere;
+}
 .standby { margin-top: 16px; padding: 18px 20px 20px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
 .sb-head { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
 .sb-head h2 { margin: 0; font: 20px/1.15 Georgia, serif; }
@@ -2733,6 +2867,18 @@ def rail_icon(kind: str) -> str:
             '<rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>'
             "</svg>"
         )
+    if kind == "bots":
+        # Bot head with antenna and two eyes for the Bots section (type pages).
+        return (
+            '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
+            '<rect x="4" y="8" width="16" height="11" rx="3"/>'
+            '<path d="M12 8V5"/>'
+            '<circle cx="12" cy="4.2" r="1.3" fill="currentColor" stroke="none"/>'
+            '<circle cx="9" cy="13.5" r="1.3" fill="currentColor" stroke="none"/>'
+            '<circle cx="15" cy="13.5" r="1.3" fill="currentColor" stroke="none"/>'
+            '<path d="M9.5 16.5h5"/>'
+            "</svg>"
+        )
     # Wallet mark for Accounts.
     return (
         '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
@@ -2744,8 +2890,12 @@ def rail_icon(kind: str) -> str:
 
 
 def rail_nav(current: str) -> str:
-    """Left rail (top bar on a phone) with Dashboard and Accounts as large icons."""
-    items = (("dashboard", "/", "Dashboard"), ("accounts", "/accounts", "Accounts"))
+    """Left rail (top bar on a phone): Dashboard, Bots and Accounts as large icons."""
+    items = (
+        ("dashboard", "/", "Dashboard"),
+        ("bots", "/perps-xemm", "Bots"),
+        ("accounts", "/accounts", "Accounts"),
+    )
     links = []
     for key, href, label in items:
         current_attr = ' aria-current="page"' if key == current else ""
@@ -2757,7 +2907,19 @@ def rail_nav(current: str) -> str:
     return f'<nav class="rail" aria-label="Main">{"".join(links)}</nav>'
 
 
-def document(title: str, current: str, main: str) -> bytes:
+def type_tabs(current_slug: str) -> str:
+    """Named tabs for the five bot types, shown above every Bots page."""
+    links = []
+    for slug, name in BOT_TYPES:
+        current_attr = ' aria-current="page"' if slug == current_slug else ""
+        safe = html.escape(name)
+        links.append(
+            f'<a href="/{slug}" aria-label="{safe}"{current_attr}>{safe}</a>'
+        )
+    return f'<nav class="type-tabs" aria-label="Bot types">{"".join(links)}</nav>'
+
+
+def document(title: str, current: str, main: str, tabs: str = "") -> bytes:
     page = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -2770,6 +2932,7 @@ def document(title: str, current: str, main: str) -> bytes:
 <body class="shell">
 {rail_nav(current)}
 <main class="main">
+{tabs}
 {main}
 </main>
 </body>
@@ -2778,42 +2941,199 @@ def document(title: str, current: str, main: str) -> bytes:
     return page.encode()
 
 
-def dashboard_body(rows: list[dict], problem: str, built_at: float | None = None) -> str:
-    cards = [row for row in rows if not on_standby(row)]
+def account_totals(accounts: list[dict]) -> tuple[Decimal, dict, dict]:
+    """Total Balance, account counts and USDT totals split Spot, Perps and Vault.
+
+    The same classification as the Accounts page, so Dashboard's figures always agree
+    with the Accounts page's Total Balance and Connected count.
+    """
+    groups: dict[str, list[dict]] = {"spot": [], "perps": [], "vault": []}
+    for row in accounts:
+        if account_purpose(row) == "vault":
+            groups["vault"].append(row)
+        elif account_market(row.get("account") or "") == "perps":
+            groups["perps"].append(row)
+        else:
+            groups["spot"].append(row)
+    counts = {key: len(rows) for key, rows in groups.items()}
+    totals = {
+        key: sum(
+            (account_valuation(row).get("total") or Decimal(0)
+             for row in rows if not row.get("unavailable")),
+            Decimal(0),
+        )
+        for key, rows in groups.items()
+    }
+    return totals["spot"] + totals["perps"] + totals["vault"], counts, totals
+
+
+def dashboard_body(
+    rows: list[dict],
+    accounts: list[dict] | None,
+    problem: str = "",
+    accounts_problem: str = "",
+    built_at: float | None = None,
+) -> str:
+    """Stats only: account balances, bot counts and one P&L tile per bot type."""
+    with_data = [row for row in rows if not on_standby(row)]
     standby = [row for row in rows if on_standby(row)]
-    wallet = next((row.get("wallet") or "" for row in rows if row.get("wallet")), "")
-    body = ['<header class="head"><div><h1>Hummingbot bots</h1>']
+    untyped = rows_for_type(rows, UNLABELED_SLUG)
+    body = ['<header class="head"><div><h1>Dashboard</h1>']
     body.append("<p>Read only. This page cannot trade, start, or stop a bot. It refreshes every 10 minutes.</p>")
+    age = data_age_caption(built_at)
+    if age:
+        body.append(f'<p class="acct">{html.escape(age)}</p>')
+    body.append("</div></header>")
+    if problem:
+        body.append(f"<p class='problem'>{html.escape(problem)}</p>")
+    if not rows and not problem:
+        body.append("<p>No bot containers are running.</p>")
+    body.append(
+        '<dl class="stats">'
+        f"<div><dt>Running</dt><dd>{len(rows)}</dd></div>"
+        f'<div class="s-ok"><dt>With data</dt><dd>{len(with_data)}</dd></div>'
+        f'<div class="s-idle"><dt>On standby</dt><dd>{len(standby)}</dd></div>'
+        "</dl>"
+    )
+
+    accounts_ready = accounts is not None and not accounts_problem
+    if accounts_ready:
+        grand, counts, totals = account_totals(accounts or [])
+        total_value = money(grand)
+        count_value = str(len(accounts or []))
+        total_splits = (
+            f'<p class="tb-split">Spot {html.escape(money(totals["spot"]))}'
+            f' &middot; Perps {html.escape(money(totals["perps"]))}</p>'
+            f'<p class="tb-split">Vault {html.escape(money(totals["vault"]))}</p>'
+        )
+        count_splits = (
+            f'<p class="tb-split">{counts["spot"]} spot &middot; {counts["perps"]} perps</p>'
+            f'<p class="tb-split">{counts["vault"]} vault</p>'
+        )
+    else:
+        placeholder = "Unavailable" if accounts_problem else "Loading"
+        total_value = count_value = placeholder
+        total_splits = count_splits = ""
+    if accounts_problem:
+        body.append(f"<p class='problem'>{html.escape(accounts_problem)}</p>")
+    body.append(
+        '<div class="dash-cards">'
+        '<section class="dash-tile" aria-label="Total balance">'
+        '<p class="tb-label">Total Balance</p>'
+        f'<p class="tb-value">{html.escape(total_value)}</p>{total_splits}</section>'
+        '<section class="dash-tile" aria-label="Accounts">'
+        '<p class="tb-label">Accounts</p>'
+        f'<p class="tb-value">{html.escape(count_value)}</p>{count_splits}</section>'
+        "</div>"
+    )
+
+    body.append(
+        '<section class="pnl-section" aria-label="P&amp;L by bot type">'
+        '<h2 class="pnl-heading">P&amp;L by bot type</h2><div class="pnl-grid">'
+    )
+    for slug, name in BOT_TYPES:
+        type_rows = rows_for_type(rows, slug)
+        total, skipped = pnl_sum(type_rows)
+        if type_rows:
+            value = html.escape(money(total, signed=True))
+            tone = "pos" if total > 0 else "neg" if total < 0 else ""
+            meta = bot_count_text(len(type_rows))
+        else:
+            value = "&mdash;"
+            tone = "none"
+            meta = "No bots yet"
+        tone_attr = f' class="pnl-value {tone}"' if tone else ' class="pnl-value"'
+        skip_html = (
+            f'<span class="pnl-note">{html.escape(skipped_note(skipped))}</span>'
+            if skipped else ""
+        )
+        body.append(
+            f'<a class="pnl-tile" href="/{slug}" data-type="{slug}">'
+            f'<span class="pnl-name">{html.escape(name)}</span>'
+            f"<span{tone_attr}>{value}</span>"
+            f'<span class="pnl-meta">{html.escape(meta)}</span>{skip_html}</a>'
+        )
+    body.append("</div></section>")
+
+    if untyped:
+        untyped_standby = [row.get("bot") or "Unknown bot" for row in untyped if on_standby(row)]
+        if untyped_standby:
+            detail = (
+                f"Unlabeled &middot; {bot_count_text(len(untyped))} on standby: "
+                + ", ".join(html.escape(str(name)) for name in untyped_standby)
+            )
+        else:
+            detail = f"Unlabeled &middot; {bot_count_text(len(untyped))}"
+        body.append(
+            f'<a class="unlabeled-strip" href="/unlabeled">'
+            f"<span>{detail}</span>"
+            '<span class="open">Open list &rsaquo;</span></a>'
+        )
+    return "".join(body)
+
+
+def page(
+    rows: list[dict],
+    accounts: list[dict] | None,
+    problem: str = "",
+    accounts_problem: str = "",
+    built_at: float | None = None,
+) -> bytes:
+    """Dashboard (default): stat tiles only, inside the shared shell and left rail."""
+    return document(
+        "Dashboard · Hummingbot",
+        "dashboard",
+        dashboard_body(rows, accounts, problem=problem, accounts_problem=accounts_problem, built_at=built_at),
+    )
+
+
+def type_body(slug: str, rows: list[dict], problem: str = "", built_at: float | None = None) -> str:
+    name = BOT_TYPE_NAMES.get(slug, UNLABELED_NAME)
+    type_rows = rows_for_type(rows, slug)
+    cards = [row for row in type_rows if not on_standby(row)]
+    standby = [row for row in type_rows if on_standby(row)]
+    total, skipped = pnl_sum(type_rows)
+    wallet = next((row.get("wallet") or "" for row in rows if row.get("wallet")), "")
+    if type_rows:
+        summary = f"{bot_count_text(len(type_rows))} &middot; P&amp;L {html.escape(money(total, signed=True))}"
+    else:
+        summary = "0 bots &middot; P&amp;L &mdash;"
+    body = [f'<header class="head"><div><h1>{html.escape(name)}</h1>']
+    body.append("<p>Read only. This page cannot trade, start, or stop a bot. It refreshes every 10 minutes.</p>")
+    body.append(f'<p class="type-summary">{summary}</p>')
+    if skipped:
+        body.append(f'<p class="type-skip">{html.escape(skipped_note(skipped))}</p>')
     age = data_age_caption(built_at)
     if age:
         body.append(f'<p class="acct">{html.escape(age)}</p>')
     if rows and wallet:
         body.append(f'<p class="acct">{html.escape(wallet)}</p>')
-    body.append("</div>")
-    if rows:
-        body.append(
-            '<dl class="stats">'
-            f"<div><dt>Running</dt><dd>{len(rows)}</dd></div>"
-            f'<div class="s-ok"><dt>With data</dt><dd>{len(cards)}</dd></div>'
-            f'<div class="s-idle"><dt>On standby</dt><dd>{len(standby)}</dd></div>'
-            "</dl>"
-        )
-    body.append("</header>")
+    body.append("</div></header>")
     if problem:
         body.append(f"<p class='problem'>{html.escape(problem)}</p>")
-    if not rows and not problem:
-        body.append("<p>No bot containers are running.</p>")
-    if rows:
-        if cards:
-            body.append('<div class="grid">' + "".join(bot_card(row) for row in cards) + "</div>")
-        if standby:
-            body.append(standby_card(standby))
+    if not type_rows and not problem:
+        labels_file = LABELS_PATH.as_posix()
+        if slug == UNLABELED_SLUG:
+            message = f"No bot is untyped. Set a container's style in {labels_file}."
+        else:
+            message = f"No bot carries this type. Set a container's style in {labels_file}."
+        body.append(f'<p class="empty-type">{html.escape(message)}</p>')
+    if cards:
+        body.append('<div class="grid">' + "".join(bot_card(row) for row in cards) + "</div>")
+    if standby:
+        body.append(standby_card(standby))
     return "".join(body)
 
 
-def page(rows: list[dict], problem: str, built_at: float | None = None) -> bytes:
-    """Dashboard (default): today's bot cards inside the shared shell and left rail."""
-    return document("Hummingbot bots", "dashboard", dashboard_body(rows, problem, built_at=built_at))
+def type_page(slug: str, rows: list[dict], problem: str = "", built_at: float | None = None) -> bytes:
+    """One bot type's page (or the Unlabeled list), with today's bot cards unchanged."""
+    name = BOT_TYPE_NAMES.get(slug, UNLABELED_NAME)
+    return document(
+        f"{name} · Hummingbot",
+        "bots",
+        type_body(slug, rows, problem=problem, built_at=built_at),
+        tabs=type_tabs(slug),
+    )
 
 
 def account_valuation(row: dict) -> dict:
@@ -3028,7 +3348,7 @@ def schedule_page_refresh(kind: str, force: bool = False) -> None:
     ).start()
 
 
-def loading_page(current: str, title: str, heading: str, message: str) -> bytes:
+def loading_page(current: str, title: str, heading: str, message: str, tabs: str = "") -> bytes:
     """Immediate shell while the first background snapshot is still building."""
     main = (
         f'<header class="head"><div><h1>{html.escape(heading)}</h1>'
@@ -3047,6 +3367,7 @@ def loading_page(current: str, title: str, heading: str, message: str) -> bytes:
 <body class="shell">
 {rail_nav(current)}
 <main class="main">
+{tabs}
 {main}
 </main>
 </body>
@@ -3056,20 +3377,48 @@ def loading_page(current: str, title: str, heading: str, message: str) -> bytes:
 
 
 def serve_dashboard() -> bytes:
-    """Last known Dashboard HTML at once; bridge/SQLite/Docker work stays in the background."""
+    """Last known Dashboard HTML at once; a visit schedules both snapshots' refreshes."""
+    schedule_page_refresh("dashboard")
+    schedule_page_refresh("accounts")
+    with PAGE_CACHE_LOCK:
+        rows = PAGE_STATE["dashboard"]["rows"]
+        problem = PAGE_STATE["dashboard"]["problem"]
+        built_at = PAGE_STATE["dashboard"]["built_at"]
+        accounts = PAGE_STATE["accounts"]["accounts"]
+        accounts_problem = PAGE_STATE["accounts"]["problem"]
+    if rows is None and not problem:
+        return loading_page(
+            "dashboard",
+            "Dashboard · Hummingbot",
+            "Dashboard",
+            "Loading bot data…",
+        )
+    return page(
+        rows or [],
+        accounts,
+        problem=problem,
+        accounts_problem=accounts_problem,
+        built_at=built_at,
+    )
+
+
+def serve_type(slug: str) -> bytes:
+    """Last known bot type page HTML at once, from the Dashboard snapshot."""
     schedule_page_refresh("dashboard")
     with PAGE_CACHE_LOCK:
         rows = PAGE_STATE["dashboard"]["rows"]
         problem = PAGE_STATE["dashboard"]["problem"]
         built_at = PAGE_STATE["dashboard"]["built_at"]
+    name = BOT_TYPE_NAMES.get(slug, UNLABELED_NAME)
     if rows is None and not problem:
         return loading_page(
-            "dashboard",
-            "Hummingbot bots",
-            "Hummingbot bots",
+            "bots",
+            f"{name} · Hummingbot",
+            name,
             "Loading bot data…",
+            tabs=type_tabs(slug),
         )
-    return page(rows or [], problem, built_at=built_at)
+    return type_page(slug, rows or [], problem, built_at=built_at)
 
 
 def serve_accounts() -> bytes:
@@ -3089,6 +3438,10 @@ def serve_accounts() -> bytes:
     return accounts_page(accounts or [], problem, built_at=built_at)
 
 
+TYPE_PATHS = {"/" + slug: slug for slug, _name in BOT_TYPES}
+TYPE_PATHS["/" + UNLABELED_SLUG] = UNLABELED_SLUG
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0]
@@ -3097,6 +3450,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/accounts":
             self._send_html(serve_accounts())
+            return
+        if path in TYPE_PATHS:
+            self._send_html(serve_type(TYPE_PATHS[path]))
             return
         self.send_error(404)
 
