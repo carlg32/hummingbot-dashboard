@@ -113,6 +113,15 @@ Intents:
 - One venue on BTC Spot Directional cards: such a bot trades one pair on one venue, so its
   card drops the second venue and second Balance row that its controller's price-feed
   connector added, and its balance shows BTC and/or USDT. Other types keep every leg.
+- BTC Spot Directional card plan: /btc-spot-directional renders one full-width card
+  with daily BTC-USDT candles (30D default, 90D/1Y remembered in localStorage), round-mode
+  sell band, buy-back line, whole-number line, open-lot and closed-trade markers, BTC price
+  now with change since the daily open, Start capital = starting_btc x price, a P&L tile as
+  balances minus start capital, BTC and USDT balances with values and allocation, state
+  tiles (round mode, sold slices, loss stop, activity), mode chips, a Halted banner, a
+  Real orders or Dry run chip, Script and Container; Phase, Run, All Runs, Duration and the
+  Venues table leave this card only. Candles come from the local API with Binance public
+  klines fallback, cached ten minutes; missing state or candles cost only their part.
 """
 
 import http.client
@@ -476,8 +485,7 @@ max_global_drawdown_quote: null
 max_controller_drawdown_quote: null
 """
 
-HB6_BTC_MANAGER_CONTROLLER = """\
-id: btc_manager
+HB6_BTC_MANAGER_CONTROLLER = """id: btc_manager
 controller_name: btc_manager
 controller_type: generic
 connector_name: binance.test03
@@ -486,7 +494,57 @@ candles_connector: binance
 total_amount_quote: 1400
 dry_run: false         # REAL ORDERS
 check_balance: true
+state_file: /home/hummingbot/data/btc_manager_state.json
+starting_btc: 0.02979235   # SysAdmin read of 23 Dec 2026; must match a fresh read before the start
+slices: [0.4, 0.2, 0.2]
+rally_enabled: false
+dump_enabled: false    # failed its backtest kill number
+rsi_arm: [60, 65]
+rsi_cancel_drop: 5
+level_lookback_4h: 120
+level_spacing_atr: 1
+support_spacing_atr: 0.5
+min_gap_pct: 0.03
+approach_atr_1h: 1
+cancel_atr_4h: 1.5
+stop_atr_4h: 1.5
+time_stop_bars_4h: 84
+cooldown_hours: 48
+round_enabled: true     # sell under whole numbers, buy back on the pullback
+round_step: 10000       # 40k, 50k, 60k ...
+round_sell_below: [1200, 800, 400]   # 48,800 / 49,200 / 49,600 for 50,000
+round_buy_below: [3500, 3500, 3500]  # all back at 46,500
+round_stop_pct: 0.03    # 4h close above 51,500: buy back at market
+round_time_stop_bars_4h: 84
+round_skip_uptrend: false
+candle_sell: true       # red day or top wick at a whole number: sell what is left
+candle_buy_back: true   # long bottom wick: buy everything back
+candle_near: 1500       # day's high must come this close to the whole number
+candle_wick_share: 0.5  # wick is at least half of the day's range
+candle_min_range_atr: 0.7
+candle_min_gap_pct: 0.015
+dump_low_days: 20
+dump_step_atr_1d: 1
+run_stop_pct: 0.03
+fee_rate: 0.001
+min_notional: 10
+market_buffer: 0.002
 """
+
+# Real hb6 state read on Dec 23, 2026: no open slices or closed trades yet.
+HB6_BTC_STATE = """{"btc": 0.02979235, "usdt": 0.0, "lots": [], "cooldown": {"1": 0.0, "2": 0.0}, "round_off": {}, "dump": {"active": false, "steps": 0, "last_px": 0.0, "target": 0.0, "retry_ts": 0.0}, "loss_btc": 0.0, "halted": false, "halt_reason": "", "next_id": 4, "trades": [], "starting_btc": 0.02979235, "last_ts": {"3600": 1798041600, "14400": 1798041600, "86400": 1797984000}}
+"""
+
+# Real Binance daily klines (BTCUSDT, 1d, last 35 days ending Dec 23, 2026), captured once
+# so tests read realistic OHLCV without calling the network.
+BTC_KLINES = json.loads("""[[1795046400000,"63068.21000000","64080.80000000","61428.26000000","61986.73000000"],[1795132800000,"61986.73000000","62639.52000000","57778.35000000","58951.51000000"],[1795219200000,"58951.51000000","60996.00000000","55130.00000000","60215.77000000"],[1795305600000,"60215.78000000","61669.99000000","58768.51000000","61271.08000000"],[1795392000000,"61271.09000000","64603.12000000","60386.00000000","61270.93000000"],[1795478400000,"61270.92000000","61682.01000000","59260.00000000","59832.00000000"],[1795564800000,"59832.00000000","60568.01000000","57300.38000000","60458.01000000"],[1795651200000,"60458.00000000","61622.38000000","59915.00000000","60577.18000000"],[1795737600000,"60577.18000000","62248.91000000","58792.37000000","59923.10000000"],[1795824000000,"59923.10000000","60266.01000000","58934.56000000","59373.34000000"],[1795910400000,"59373.34000000","61000.00000000","58237.00000000","60013.02000000"],[1795996800000,"60013.02000000","60652.01000000","57873.00000000","59612.76000000"],[1796083200000,"59612.77000000","61500.00000000","59266.66000000","59696.32000000"],[1796169600000,"59696.32000000","60751.05000000","58800.00000000","58934.83000000"],[1796256000000,"58934.83000000","59639.82000000","50855.00000000","52853.16000000"],[1796342400000,"52853.16000000","53637.54000000","42000.00000000","45500.00000000"],[1796428800000,"45500.00000000","45937.50000000","40832.87000000","43078.71000000"],[1796515200000,"43077.93000000","47314.31000000","42938.99000000","46428.74000000"],[1796601600000,"46428.48000000","48766.96000000","45867.57000000","47428.06000000"],[1796688000000,"47427.88000000","48168.00000000","46191.05000000","47328.08000000"],[1796774400000,"47328.09000000","51100.24000000","46830.64000000","50433.05000000"],[1796860800000,"50431.94000000","50434.99000000","46693.00000000","46920.25000000"],[1796947200000,"46921.02000000","47441.16000000","45649.23000000","46962.88000000"],[1797033600000,"46962.88000000","48287.99000000","46941.81000000","47625.38000000"],[1797120000000,"47625.37000000","48745.12000000","47440.44000000","47601.21000000"],[1797206400000,"47601.21000000","48031.87000000","45055.00000000","45740.22000000"],[1797292800000,"45740.22000000","46185.45000000","43675.00000000","44306.35000000"],[1797379200000,"44306.36000000","45239.99000000","42507.00000000","44038.03000000"],[1797465600000,"44038.32000000","46493.32000000","43869.14000000","44843.37000000"],[1797552000000,"44843.36000000","46222.00000000","43817.80000000","45741.63000000"],[1797638400000,"45741.62000000","47478.00000000","45712.16000000","47076.66000000"],[1797724800000,"47076.65000000","47442.16000000","45738.00000000","46442.97000000"],[1797811200000,"46442.96000000","46472.66000000","44468.00000000","45047.52000000"],[1797897600000,"45047.52000000","49588.00000000","44640.09000000","48033.77000000"],[1797984000000,"48033.77000000","48146.68000000","46132.61000000","46950.40000000"]]
+""")
+
+
+BTC_CANDLES = [
+    {"ts": int(row[0]), "open": float(row[1]), "high": float(row[2]), "low": float(row[3]), "close": float(row[4])}
+    for row in BTC_KLINES
+]
 
 
 def write_instance(root, scripts, controllers, logs):
@@ -1571,44 +1629,6 @@ class BalancesTest(unittest.TestCase):
 
         self.assertEqual(card["balances"]["rows"], [["Binance", "0.00642 BTC · 1250.40 USDT"]])
 
-    def test_btc_spot_directional_card_shows_one_venue_and_its_btc_and_usdt(self):
-        # One venue on BTC Spot Directional cards: hb6 trades BTC-USDT on binance.test03,
-        # and its candles_connector (plain binance, no key file on hb6) is only a price feed.
-        root = self.folder / "hb6"
-        write_instance(
-            root, {"btc_manager.yml": HB6_BTC_MANAGER}, {"btc_manager.yml": HB6_BTC_MANAGER_CONTROLLER},
-            [("logs_btc_manager.log", 0)],
-        )
-        labels = self.folder / "bot-labels.yml"
-        live = {"BTC": "0.02979235", "USDT": "0", "BNB": "0.00071"}
-        after_first_slice = {"BTC": "0.01787541", "USDT": "554.62", "BNB": "0.00071"}
-        cases = (
-            ("BTC Spot Directional", live, [["Binance", "BTC-USDT"]], [["Binance", "0.02979 BTC"]]),
-            (
-                "BTC Spot Directional", after_first_slice,
-                [["Binance", "BTC-USDT"]], [["Binance", "0.01788 BTC · 554.62 USDT"]],
-            ),
-            (
-                "Perps Directional", live,
-                [["Binance", "BTC-USDT"], ["Binance", ""]],
-                [["Binance", "0.02979 BTC"], ["Binance", "No keys on this host"]],
-            ),
-        )
-        for style, answer, venues, balance_rows in cases:
-            with self.subTest(style=style, answer=answer):
-                server.BALANCE_CACHE.clear()
-                labels.write_text(f"hb6:\n  phase: Initial Connector Test\n  style: {style}\n", encoding="utf-8")
-                bridge = FakeBridge(
-                    totals={"hb6": {"binance.test03": answer}}, connectors={"hb6": ["binance.test03"]}
-                )
-                with mock.patch.object(server, "LABELS_PATH", labels):
-                    rows, note = self.build(bridge, [{"name": "hb6", "status": "running"}], {"hb6": root})
-                card = parse_type(server.bot_type(style), rows, note).cards[0]
-
-                self.assertEqual(card["container"], "hb6")
-                self.assertEqual(card["rows"], venues)
-                self.assertEqual(card["balances"]["rows"], balance_rows)
-
     def test_a_traded_asset_with_zero_balance_is_left_out(self):
         # HUD-22: zero balances stay hidden even when the asset is on a pair.
         totals = {"hb1": {"grvt_perpetual": {"BNB": "0.000000", "USDT": "10"}}}
@@ -1895,6 +1915,655 @@ class BalancesTest(unittest.TestCase):
             self.assertNotIn(secret, " ".join(call["argv"]))
         for text in (unavailable_page, live_page, "\n".join(captured.output)):
             self.assertNotIn(secret, text)
+
+
+class BtcCardParser(HTMLParser):
+    """Records rendered elements with their ancestors so tests assert card structure and text."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.elements = []
+        self.stack = []
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        classes = (attributes.get("class") or "").split()
+        element = {
+            "tag": tag,
+            "attrs": attributes,
+            "classes": classes,
+            "ancestors": [entry["element"] for entry in self.stack],
+            "text": "",
+        }
+        self.stack.append({"tag": tag, "element": element})
+        self.elements.append(element)
+
+    def handle_endtag(self, tag):
+        for index in range(len(self.stack) - 1, -1, -1):
+            if self.stack[index]["tag"] == tag:
+                del self.stack[index:]
+                break
+
+    def handle_data(self, data):
+        for entry in self.stack:
+            entry["element"]["text"] += data
+
+
+def parse_btc(html):
+    parser = BtcCardParser()
+    parser.feed(html.decode() if isinstance(html, bytes) else html)
+    return parser
+
+
+def btc_find(parser, tag=None, cls=None, anc_tag=None, anc_cls=None, anc_attrs=None):
+    found = []
+    for element in parser.elements:
+        if tag is not None and element["tag"] != tag:
+            continue
+        if cls is not None and cls not in element["classes"]:
+            continue
+        if anc_tag is not None or anc_cls is not None or anc_attrs is not None:
+            matched = False
+            for ancestor in element["ancestors"]:
+                if anc_tag is not None and ancestor["tag"] != anc_tag:
+                    continue
+                if anc_cls is not None and anc_cls not in ancestor["classes"]:
+                    continue
+                if anc_attrs is not None and any(
+                    str(ancestor["attrs"].get(key)) != str(value)
+                    for key, value in anc_attrs.items()
+                ):
+                    continue
+                matched = True
+                break
+            if not matched:
+                continue
+        found.append(element)
+    return found
+
+
+def btc_text(parser, tag=None, cls=None, anc_tag=None, anc_cls=None, anc_attrs=None):
+    return [
+        clean(element["text"])
+        for element in btc_find(parser, tag, cls, anc_tag, anc_cls, anc_attrs)
+    ]
+
+
+def btc_expected_usd(value: Decimal, signed: bool = False) -> str:
+    if value < 0:
+        return "\u2212$" + f"{abs(value):,.2f}"
+    if signed and value > 0:
+        return "+$" + f"{value:,.2f}"
+    return "$" + f"{value:,.2f}"
+
+
+BTC_ACCOUNT_LABELS = """\
+schema: 1
+accounts:
+  - id: binance-sub-test03
+    name: Binance sub test 03
+    connector: binance.test03
+    email: binance-sub-test03
+    acct_type: sub
+    fund_type: test
+    default: true
+"""
+
+
+class BtcCardTest(unittest.TestCase):
+    """The redesigned BTC Spot Directional card on its type page."""
+
+    def setUp(self):
+        server.BALANCE_CACHE.clear()
+        server.BALANCE_LOCKS.clear()
+        server.BRIDGE_FAIL_UNTIL.clear()
+        server.TRADING_CACHE.clear()
+        server.reset_btc_candles_cache()
+        server.reset_page_cache()
+        self.addCleanup(server.BALANCE_CACHE.clear)
+        self.addCleanup(server.BALANCE_LOCKS.clear)
+        self.addCleanup(server.BRIDGE_FAIL_UNTIL.clear)
+        self.addCleanup(server.TRADING_CACHE.clear)
+        self.addCleanup(server.reset_btc_candles_cache)
+        self.addCleanup(server.reset_page_cache)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.password = self.folder / "password"
+        self.password.write_text("hunter2\n", encoding="utf-8")
+
+    def hb6_root(self, state=HB6_BTC_STATE, controller=HB6_BTC_MANAGER_CONTROLLER):
+        root = self.folder / "hb6"
+        write_instance(
+            root,
+            {"btc_manager.yml": HB6_BTC_MANAGER},
+            {"btc_manager.yml": controller},
+            [("logs_btc_manager.log", 0)],
+        )
+        (root / "data").mkdir(parents=True, exist_ok=True)
+        if state is not None:
+            (root / "data" / "btc_manager_state.json").write_text(state, encoding="utf-8")
+        return root
+
+    def build_page(
+        self,
+        root,
+        answer=None,
+        fetch_candles=None,
+        style="BTC Spot Directional",
+        page_slug="btc-spot-directional",
+        reset_candles=True,
+    ):
+        if reset_candles:
+            server.reset_btc_candles_cache()
+            server.BALANCE_CACHE.clear()
+            server.BALANCE_LOCKS.clear()
+            server.BRIDGE_FAIL_UNTIL.clear()
+        labels = self.folder / "bot-labels.yml"
+        labels.write_text(
+            f"hb6:\n  phase: Initial Connector Test\n  style: {style}\n", encoding="utf-8"
+        )
+        account_labels = self.folder / "account-labels.yml"
+        account_labels.write_text(BTC_ACCOUNT_LABELS, encoding="utf-8")
+        if answer is None:
+            answer = {"BTC": "0.02979235", "USDT": "0"}
+        bridge = FakeBridge(
+            totals={"hb6": {"binance.test03": answer}},
+            connectors={"hb6": ["binance.test03"]},
+        )
+        if fetch_candles is None:
+            fetch_candles = lambda: list(BTC_CANDLES)
+
+        def fake_api(path):
+            return {
+                "/docker/active-containers": (200, [{"name": "hb6", "status": "running"}]),
+                "/accounts/": (200, []),
+                "/accounts/gateway/wallets": (503, None),
+                "/bot-orchestration/bot-runs": (200, {}),
+            }.get(path, (404, None))
+
+        with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server, "api_get", fake_api
+        ), mock.patch.object(server, "instance_root", lambda name: root), mock.patch.object(
+            server, "strategy_note", lambda name: ""
+        ), mock.patch.object(server.subprocess, "run", bridge), mock.patch.object(
+            server, "LABELS_PATH", labels
+        ), mock.patch.object(
+            server, "ACCOUNT_LABELS_PATH", account_labels
+        ), mock.patch.object(
+            server, "fetch_btc_candles", fetch_candles
+        ):
+            rows, note = server.build_rows()
+        page = server.type_page(page_slug, rows, note).decode()
+        return rows, page
+
+    def state_tiles(self, parser):
+        tiles = {}
+        for div in btc_find(parser, "div", cls="st"):
+            heading = clean(" ".join(
+                child["text"] for child in btc_find(parser, "h3") if div in child["ancestors"]
+            ))
+            value = clean(" ".join(
+                child["text"] for child in btc_find(parser, "p", cls="st-v") if div in child["ancestors"]
+            ))
+            sub = clean(" ".join(
+                child["text"] for child in btc_find(parser, "p", cls="st-s") if div in child["ancestors"]
+            ))
+            tiles[heading] = {"value": value, "sub": sub}
+        return tiles
+
+    def test_card_values_and_sections_come_from_hb6_real_settings_state_and_candles(self):
+        root = self.hb6_root()
+        rows, page = self.build_page(root)
+        self.assertEqual(len(rows), 1)
+        parser = parse_btc(page)
+        card = btc_find(parser, "article", cls="btc-card")
+        self.assertEqual(len(card), 1)
+        self.assertEqual(card[0]["attrs"].get("data-style"), "btc")
+        grids = btc_find(parser, "div", cls="grid")
+        self.assertTrue(grids)
+        self.assertTrue(all("btc-grid" in grid["classes"] for grid in grids))
+
+        latest = BTC_CANDLES[-1]
+        price = Decimal(str(latest["close"]))
+        starting_btc = Decimal("0.02979235")
+        start_capital = starting_btc * price
+        change_pct = abs((price - Decimal(str(latest["open"]))) / Decimal(str(latest["open"])) * 100)
+
+        self.assertEqual(btc_text(parser, "h2", anc_tag="article", anc_cls="btc-card"), ["BTC Spot Directional"])
+        self.assertEqual(btc_text(parser, "span", cls="pill"), ["Running"])
+        self.assertEqual(btc_text(parser, "span", cls="chip-real"), ["Real orders"])
+        venue = btc_find(parser, "div", cls="btc-venue")
+        self.assertEqual(len(venue), 1)
+        self.assertIn("Binance", clean(venue[0]["text"]))
+        self.assertIn("binance-sub-test03", clean(venue[0]["text"]))
+        self.assertIn("BTC-USDT", clean(venue[0]["text"]))
+        self.assertEqual(
+            btc_text(parser, "span", cls="chip", anc_cls="btc-venue"),
+            ["spot", "sub", "test"],
+        )
+        self.assertEqual(btc_text(parser, "span", cls="pair"), ["BTC-USDT"])
+        self.assertEqual(btc_text(parser, "strong", cls="btc-now-price"), [btc_expected_usd(price)])
+        change_text = btc_text(parser, "span", cls="btc-now-change")[0]
+        self.assertIn("\u25bc", change_text)
+        self.assertIn(f"{change_pct:.2f}%", change_text)
+        self.assertIn("since the 8:00 AM daily open", change_text)
+
+        headings = btc_text(parser, "h3", anc_tag="article", anc_cls="btc-card")
+        for wanted in (
+            "Start capital", "P&L", "Balances \u00b7 Binance", "Round mode",
+            "Sold, waiting to buy back", "Loss stop", "Activity", "Script", "Container",
+        ):
+            self.assertIn(wanted, headings)
+        for removed in ("Phase", "Trading", "Venues", "Pairs", "Duration", "All Runs"):
+            self.assertNotIn(removed, headings)
+        card_text = clean(card[0]["text"])
+        self.assertNotIn("Run #", card_text)
+        self.assertNotIn("Phase", card_text)
+
+        self.assertEqual(btc_text(parser, "p", cls="t-big"), [btc_expected_usd(start_capital)])
+        self.assertIn(
+            f"0.02979235 BTC at today's {btc_expected_usd(price)}",
+            btc_text(parser, "p", cls="t-sub", anc_cls="tile-start")[0],
+        )
+        pnl_tile = btc_find(parser, "section", cls="tile-pnl")[0]
+        pnl_mid = clean(" ".join(
+            child["text"] for child in btc_find(parser, "p", cls="t-mid") if pnl_tile in child["ancestors"]
+        ))
+        self.assertEqual(pnl_mid, "$0.000.00%")
+        self.assertEqual(
+            btc_text(parser, "p", cls="t-sub", anc_cls="tile-pnl"),
+            ["Balances minus start capital"],
+        )
+
+        balance_tile = btc_find(parser, "section", cls="tile-bal")[0]
+        self.assertEqual(
+            btc_text(parser, "h3", anc_tag="section", anc_cls="tile-bal"),
+            ["Balances \u00b7 Binance"],
+        )
+        self.assertEqual(
+            btc_text(parser, "dd", cls="qty", anc_cls="tile-bal"), ["0.02979", "0.00"]
+        )
+        self.assertEqual(
+            btc_text(parser, "dd", cls="val", anc_cls="tile-bal"),
+            [btc_expected_usd(start_capital), "$0.00"],
+        )
+        self.assertEqual(
+            btc_text(parser, "p", cls="t-total", anc_cls="tile-bal"),
+            [f"Total{btc_expected_usd(start_capital)}"],
+        )
+        self.assertEqual(
+            btc_text(parser, "p", cls="alloc-t", anc_cls="tile-bal"),
+            ["BTC 100%USDT 0%"],
+        )
+        self.assertTrue(
+            btc_text(parser, "p", cls="t-sub", anc_cls="tile-bal")[-1].startswith(
+                "Reported by the exchange \u00b7 "
+            )
+        )
+
+        tiles = self.state_tiles(parser)
+        self.assertEqual(
+            tiles["Round mode"],
+            {
+                "value": "Sells 48,800 \u00b7 49,200 \u00b7 49,600",
+                "sub": "Buy back 46,500 \u00b7 exits above 51,500",
+            },
+        )
+        self.assertEqual(
+            tiles["Sold, waiting to buy back"],
+            {
+                "value": "0 of 3 slices",
+                "sub": "Slices are 40% \u00b7 20% \u00b7 20% of the starting BTC",
+            },
+        )
+        self.assertEqual(
+            tiles["Loss stop"],
+            {
+                "value": "0.00% used of 3%",
+                "sub": "Halts and buys back at a 3% BTC loss",
+            },
+        )
+        self.assertEqual(
+            tiles["Activity"],
+            {
+                "value": "0 fills \u00b7 Volume \u2014",
+                "sub": "0 closed trades \u00b7 +0.00000 BTC",
+            },
+        )
+        self.assertEqual(
+            [(mode["classes"], clean(mode["text"])) for mode in btc_find(parser, "span", cls="mode")],
+            [
+                (["mode", "on"], "Round number"),
+                (["mode", "on"], "Daily candle sell"),
+                (["mode", "on"], "Wick buy-back"),
+                (["mode", "off"], "Rally off"),
+                (["mode", "off"], "Dump off"),
+            ],
+        )
+        self.assertEqual(
+            btc_text(parser, "code", anc_tag="footer", anc_cls="btc-foot"),
+            ["v2_with_controllers.py", "btc_manager.yml", "hb6"],
+        )
+
+    def test_pnl_is_balances_minus_start_capital_while_a_sold_slice_waits(self):
+        state = json.loads(HB6_BTC_STATE)
+        state["lots"] = [{
+            "slice": 1, "mode": "round", "btc": 0.01191694, "usdt": 591.0, "carry": 0.0,
+            "back": 0.0, "px": 49588.0, "buy_px": 46500.0, "level": 50000,
+            "stop_px": 51500.0, "exit": "",
+        }]
+        root = self.hb6_root(state=json.dumps(state))
+        answer = {"BTC": "0.01787541", "USDT": "554.62"}
+        _, page = self.build_page(root, answer=answer)
+        parser = parse_btc(page)
+        price = Decimal(str(BTC_CANDLES[-1]["close"]))
+        start_capital = Decimal("0.02979235") * price
+        total = Decimal("0.01787541") * price + Decimal("554.62")
+        pnl = total - start_capital
+        pnl_pct = pnl / start_capital * 100
+        pct_sign = "+" if pnl_pct > 0 else "−" if pnl_pct < 0 else ""
+        expected_text = (
+            f"{btc_expected_usd(pnl, signed=True)}{pct_sign}{abs(pnl_pct):.2f}%"
+        )
+        self.assertEqual(
+            clean(" ".join(btc_text(parser, "p", cls="t-mid", anc_cls="tile-pnl"))),
+            clean(expected_text),
+        )
+        self.assertEqual(
+            btc_text(parser, "dd", cls="val", anc_cls="tile-bal"),
+            [
+                btc_expected_usd(Decimal("0.01787541") * price),
+                btc_expected_usd(Decimal("554.62")),
+            ],
+        )
+        tiles = self.state_tiles(parser)
+        self.assertEqual(tiles["Sold, waiting to buy back"]["value"], "1 of 3 slices")
+
+    def test_halted_banner_round_off_loss_meter_trades_and_markers(self):
+        state = json.loads(HB6_BTC_STATE)
+        state.update(
+            halted=True,
+            halt_reason="run_stop",
+            round_off={"50000": 48000.0},
+            loss_btc=0.0002979235,
+            lots=[
+                {"slice": 1, "mode": "round", "btc": 0.01191694, "buy_px": 46500.0},
+                {"slice": 2, "mode": "round", "btc": 0.00595847, "buy_px": 45800.0},
+            ],
+            trades=[
+                {
+                    "slice": 1, "mode": "round", "sold_ts": 1797897600, "sell_px": 49588.0,
+                    "back_ts": 1797984000, "buy_px": 46132.61, "btc": 0.0119, "pnl_btc": 0.00100,
+                    "why": "support",
+                },
+                {
+                    "slice": 2, "mode": "round", "sold_ts": 1797811200, "sell_px": 46442.96,
+                    "back_ts": 1797984000, "buy_px": 45000.0, "btc": 0.0059, "pnl_btc": -0.00050,
+                    "why": "support",
+                },
+            ],
+        )
+        root = self.hb6_root(state=json.dumps(state))
+        _, page = self.build_page(root)
+        parser = parse_btc(page)
+        banner = btc_find(parser, "div", cls="btc-halt")
+        self.assertEqual(len(banner), 1)
+        self.assertEqual(btc_text(parser, "b", anc_cls="btc-halt"), ["Halted"])
+        self.assertEqual(btc_text(parser, "span", anc_cls="btc-halt"), ["run_stop"])
+        tiles = self.state_tiles(parser)
+        self.assertEqual(tiles["Round mode"]["value"], "Off until a pullback")
+        self.assertIn("Next whole 50,000", tiles["Round mode"]["sub"])
+        self.assertEqual(tiles["Sold, waiting to buy back"]["value"], "2 of 3 slices")
+        self.assertEqual(tiles["Loss stop"]["value"], "1.00% used of 3%")
+        meter = btc_find(parser, "div", cls="meter")[0]
+        meter_fill = btc_find(parser, "span", anc_cls="meter")[0]
+        self.assertIn("33.3%", meter_fill["attrs"].get("style", ""))
+        self.assertEqual(
+            tiles["Activity"]["sub"], "2 closed trades \u00b7 +0.00050 BTC"
+        )
+        self.assertTrue(btc_find(parser, "rect", cls="sell-band"))
+        self.assertTrue(btc_find(parser, "line", cls="buyback"))
+        self.assertTrue(btc_find(parser, "line", cls="whole"))
+        self.assertEqual(len(btc_find(parser, "polygon", cls="mark-sell")), 12)
+        self.assertEqual(len(btc_find(parser, "polygon", cls="mark-buy")), 12)
+        self.assertIn(
+            "Open buy 45,800",
+            " ".join(btc_text(parser, "text", cls="lvl")),
+        )
+        self.assertIn(
+            "Sold at 49,588.00",
+            " ".join(btc_text(parser, "title", anc_cls="mark-sell")),
+        )
+        self.assertIn(
+            "Bought back at 46,132.61",
+            " ".join(btc_text(parser, "title", anc_cls="mark-buy")),
+        )
+
+    def test_chart_has_three_ranges_default_30d_memory_markup_and_candle_tooltips(self):
+        root = self.hb6_root()
+        _, page = self.build_page(root)
+        parser = parse_btc(page)
+        buttons = btc_find(parser, "button", anc_cls="range")
+        self.assertEqual(
+            [(button["attrs"].get("data-range"), clean(button["text"])) for button in buttons],
+            [("30d", "30D"), ("90d", "90D"), ("1y", "1Y")],
+        )
+        self.assertEqual(
+            [button["attrs"].get("aria-pressed") for button in buttons],
+            ["true", "false", "false"],
+        )
+        panels = btc_find(parser, "div", cls="btc-range-panel")
+        self.assertEqual(
+            [(panel["attrs"].get("data-range"), "hidden" in panel["attrs"]) for panel in panels],
+            [("30d", False), ("90d", True), ("1y", True)],
+        )
+        for range_key in ("30d", "90d", "1y"):
+            self.assertTrue(
+                btc_find(
+                    parser, "svg", cls="btc-chart-wide",
+                    anc_tag="div", anc_cls="btc-range-panel", anc_attrs={"data-range": range_key},
+                )
+            )
+            self.assertTrue(
+                btc_find(
+                    parser, "svg", cls="btc-chart-narrow",
+                    anc_tag="div", anc_cls="btc-range-panel", anc_attrs={"data-range": range_key},
+                )
+            )
+        def chart_candles(range_key, chart_class):
+            return [
+                element for element in btc_find(parser, "g", cls="candle")
+                if any(
+                    ancestor["tag"] == "div" and ancestor["attrs"].get("data-range") == range_key
+                    for ancestor in element["ancestors"]
+                )
+                and any(
+                    ancestor["tag"] == "svg" and chart_class in ancestor["classes"]
+                    for ancestor in element["ancestors"]
+                )
+            ]
+        # The 30d drawings carry the last 30 daily candles; 90d and 1y carry all 35 available.
+        self.assertEqual(len(chart_candles("30d", "btc-chart-wide")), 30)
+        self.assertEqual(len(chart_candles("30d", "btc-chart-narrow")), 30)
+        self.assertEqual(len(chart_candles("90d", "btc-chart-wide")), 35)
+        self.assertEqual(len(chart_candles("90d", "btc-chart-narrow")), 35)
+        self.assertEqual(len(chart_candles("1y", "btc-chart-wide")), 35)
+        self.assertEqual(len(chart_candles("1y", "btc-chart-narrow")), 35)
+        latest = BTC_CANDLES[-1]
+        expected_tooltip = (
+            f"Dec 23 \u00b7 O {latest['open']:,.2f} H {latest['high']:,.2f} "
+            f"L {latest['low']:,.2f} C {latest['close']:,.2f}"
+        )
+        self.assertEqual(btc_text(parser, "title", anc_cls="candle")[-1], expected_tooltip)
+        readout = btc_text(parser, "p", cls="readout")[0]
+        self.assertIn("Dec 23", readout)
+        self.assertIn(f"O {latest['open']:,.0f}", readout)
+        self.assertIn(f"C {latest['close']:,.0f}", readout)
+        self.assertIn("Sell orders 48,800 \u2013 49,600", " ".join(btc_text(parser, "text", cls="lvl")))
+        self.assertIn("Buy back 46,500", " ".join(btc_text(parser, "text", cls="lvl")))
+        self.assertIn("50k", btc_text(parser, "text", cls="ax"))
+        first_ticks = [
+            element for element in btc_find(parser, "text", cls="ax")
+            if element["attrs"].get("text-anchor") == "start"
+        ]
+        self.assertEqual(len(first_ticks), 6)
+        self.assertTrue(all(float(element["attrs"].get("x", "0")) >= 0 for element in first_ticks))
+        self.assertEqual(
+            btc_text(parser, "text", cls="now-t")[0], f"{latest['close']:,.0f}"
+        )
+
+    def test_no_candles_keeps_rest_of_card_and_blanks_values_with_a_note(self):
+        root = self.hb6_root()
+        _, page = self.build_page(root, fetch_candles=lambda: [])
+        parser = parse_btc(page)
+        self.assertEqual(
+            btc_text(parser, "div", cls="btc-chart-empty"), ["Chart unavailable right now"]
+        )
+        self.assertFalse(btc_find(parser, "svg", cls="btc-chart-wide"))
+        self.assertEqual(btc_text(parser, "p", cls="t-big"), ["\u2014"])
+        self.assertEqual(
+            btc_text(parser, "p", cls="t-sub", anc_cls="tile-start"),
+            ["Price unavailable right now"],
+        )
+        self.assertEqual(
+            clean(" ".join(btc_text(parser, "p", cls="t-mid", anc_cls="tile-pnl"))), "\u2014"
+        )
+        self.assertEqual(
+            btc_text(parser, "p", cls="t-sub", anc_cls="tile-pnl"),
+            ["Price unavailable right now"],
+        )
+        self.assertEqual(btc_text(parser, "dd", cls="val", anc_cls="tile-bal"), ["\u2014", "\u2014"])
+        total = btc_find(parser, "p", cls="t-total", anc_cls="tile-bal")[0]
+        self.assertEqual(clean(total["text"]), "Total—")
+        self.assertTrue(
+            btc_text(parser, "p", cls="t-sub", anc_cls="tile-bal")[-1].startswith(
+                "Price unavailable right now"
+            )
+        )
+        self.assertEqual(
+            btc_text(parser, "code", anc_tag="footer", anc_cls="btc-foot"),
+            ["v2_with_controllers.py", "btc_manager.yml", "hb6"],
+        )
+
+    def test_missing_or_unreadable_state_file_says_state_is_unavailable(self):
+        for state in (None, "{not json"):
+            with self.subTest(state=state):
+                if (self.folder / "hb6").exists():
+                    import shutil
+                    shutil.rmtree(self.folder / "hb6")
+                root = self.hb6_root(state=state)
+                _, page = self.build_page(root)
+                parser = parse_btc(page)
+                self.assertTrue(btc_find(parser, "svg", cls="btc-chart-wide"))
+                tiles = self.state_tiles(parser)
+                self.assertEqual(tiles["Round mode"]["sub"], "State file not read")
+                self.assertEqual(tiles["Sold, waiting to buy back"]["sub"], "State file not read")
+                self.assertEqual(tiles["Loss stop"]["sub"], "State file not read")
+                self.assertEqual(tiles["Activity"]["sub"], "Closed trades unavailable")
+                self.assertTrue(btc_find(parser, "footer", cls="btc-foot"))
+
+    def test_candles_are_cached_ten_minutes_and_last_good_is_kept_on_failure(self):
+        calls = []
+
+        def fetch():
+            calls.append(1)
+            if len(calls) == 1:
+                return list(BTC_CANDLES)
+            raise RuntimeError("offline")
+
+        with mock.patch.object(server, "fetch_btc_candles", fetch):
+            first = server.load_btc_candles()
+            second = server.load_btc_candles()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(first["state"], "ok")
+            self.assertEqual(len(first["candles"]), len(BTC_CANDLES))
+            self.assertEqual(second["candles"], first["candles"])
+            with mock.patch.object(server, "BTC_CANDLES_TTL", 0.0):
+                third = server.load_btc_candles()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(third["state"], "ok")
+        self.assertEqual(len(third["candles"]), len(BTC_CANDLES))
+
+    def test_build_rows_fetches_candles_for_a_btc_bot_but_not_for_other_types(self):
+        root = self.hb6_root()
+        rows, page = self.build_page(root)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["btc_market"]["state"], "ok")
+        self.assertTrue(btc_find(parse_btc(page), "article", cls="btc-card"))
+
+        with mock.patch.object(
+            server, "load_btc_candles",
+            side_effect=AssertionError("candles fetched without a BTC bot"),
+        ):
+            _, other_page = self.build_page(
+                root, style="Perps XEMM", page_slug="perps-xemm",
+            )
+        self.assertFalse(btc_find(parse_btc(other_page), "article", cls="btc-card"))
+        self.assertFalse(btc_find(parse_btc(other_page), "div", cls="btc-grid"))
+
+    def test_fetch_uses_local_api_first_and_binance_public_klines_as_fallback(self):
+        api_rows = [
+            {
+                "timestamp": candle["ts"], "open": candle["open"], "high": candle["high"],
+                "low": candle["low"], "close": candle["close"], "volume": 1.0,
+            }
+            for candle in BTC_CANDLES[-5:]
+        ]
+        with mock.patch.object(server, "api_post", return_value=(200, api_rows)) as post, \
+                mock.patch.object(
+                    server.urllib.request, "urlopen",
+                    side_effect=AssertionError("fallback called when API answered"),
+                ):
+            got = server.fetch_btc_candles()
+        self.assertEqual([c["close"] for c in got], [c["close"] for c in BTC_CANDLES[-5:]])
+        path, payload = post.call_args.args
+        self.assertEqual(path, "/market-data/historical-candles")
+        self.assertEqual(payload["connector_name"], "binance")
+        self.assertEqual(payload["trading_pair"], "BTC-USDT")
+        self.assertEqual(payload["interval"], "1d")
+        self.assertIsInstance(payload["start_time"], int)
+        self.assertIsInstance(payload["end_time"], int)
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _limit=-1):
+                return json.dumps(BTC_KLINES).encode()
+
+        with mock.patch.object(server, "api_post", return_value=(500, None)), \
+                mock.patch.object(
+                    server.urllib.request, "urlopen", return_value=FakeResponse()
+                ) as urlopen:
+            got = server.fetch_btc_candles()
+        self.assertEqual(len(got), len(BTC_KLINES))
+        self.assertEqual(got[0]["ts"], int(BTC_KLINES[0][0]))
+        self.assertEqual(got[-1]["close"], float(BTC_KLINES[-1][4]))
+        self.assertIn("api.binance.com", urlopen.call_args.args[0].full_url)
+
+    def test_only_btc_pages_use_the_new_card_and_other_type_cards_keep_bot_card(self):
+        other_row = make_row(
+            "hb1", phase="Live Run Test", style="Perps XEMM",
+            legs=[("GRVT", "grvt_perpetual", "BNB-USDT")],
+            script="perp.py", trading=summary_trading(Decimal("0.1000")),
+        )
+        other_card = server.bot_card(other_row)
+        other_page = server.type_page("perps-xemm", [other_row], "").decode()
+        self.assertIn(other_card, other_page)
+        self.assertFalse(btc_find(parse_btc(other_page), "article", cls="btc-card"))
+        self.assertFalse(btc_find(parse_btc(other_page), "div", cls="btc-grid"))
+        other_parser = parse_btc(other_page)
+        self.assertIn("Phase", btc_text(other_parser, "h3", anc_tag="article", anc_cls="card"))
+        self.assertIn("Trading", btc_text(other_parser, "h3", anc_tag="article", anc_cls="card"))
+
+        root = self.hb6_root()
+        rows, btc_page = self.build_page(root)
+        self.assertIn(server.btc_bot_card(rows[0]), btc_page)
+        self.assertNotIn(server.bot_card(rows[0]), btc_page)
 
 
 class ShellParser(HTMLParser):
