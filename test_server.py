@@ -500,6 +500,17 @@ def write_instance(root, scripts, controllers, logs):
         os.utime(path, (stamp, stamp))
 
 
+class ContainerOrderTest(unittest.TestCase):
+    """Numbered slots come first in order, then hummingbot, then any unknown container."""
+
+    def test_hb5_and_hb6_sit_between_hb4_and_hummingbot(self):
+        names = ["other", "hummingbot", "hb6", "hb4", "hb1", "hb5", "hb3", "hb2"]
+        self.assertEqual(
+            sorted(names, key=server.container_sort_key),
+            ["hb1", "hb2", "hb3", "hb4", "hb5", "hb6", "hummingbot", "other"],
+        )
+
+
 class StandbyRuleTest(unittest.TestCase):
     def test_blank_settings_go_on_standby(self):
         self.assertTrue(server.on_standby(make_row("hb2", note="bot program not started")))

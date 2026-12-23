@@ -45,7 +45,7 @@ LABELS_PATH = Path("/var/lib/openbot/bot-labels.yml")
 ACCOUNT_LABELS_PATH = Path("/var/lib/openbot/account-labels/labels.yml")
 WALLET_BALANCES_PATH = ACCOUNT_LABELS_PATH.with_name("wallet-balances.json")
 HIDE = {"hummingbot-api", "hummingbot-postgres", "hummingbot-broker"}
-ORDER = ["hb1", "hb2", "hb3", "hb4", "hummingbot"]
+ORDER = ["hb1", "hb2", "hb3", "hb4", "hb5", "hb6", "hummingbot"]
 PHASES = {"Initial Connector Test", "Live Run Test", "Production Run", "Unlabeled"}
 STYLE_CANONICAL = {
     "market making": "Market making",
