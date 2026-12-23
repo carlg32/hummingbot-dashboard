@@ -106,6 +106,10 @@ Intents:
   Content-Type: application/json (else 415); other writes stay 405; a host name other
   than an IP or localhost gets 403 on every route; JSON answers are no-store. Notes and
   Tasks do not meta-refresh, and no sign-in is added.
+- HUD-92 captain's ask: Bots gains BTC Spot Directional the same way as the five types,
+  after Perps Directional: its own tab and page at /btc-spot-directional, typed from the
+  labels file's style ignoring case, and a Dashboard P&L tile like the others (bot count,
+  P&L, link to its page).
 """
 
 import http.client
@@ -313,10 +317,20 @@ class PageParser(HTMLParser):
         return any(item[0] == "section" and item[2].get("aria-label") == "Bots on Standby" for item in self.stack)
 
 
-TYPE_SLUGS = (
-    "perps-xemm", "spot-xemm", "arbitrage", "market-making",
-    "perps-directional", "unlabeled",
+# Dashboard tile and Bots tab order: HUD-80's five types, then HUD-92's BTC Spot Directional.
+BOT_TYPE_ORDER = (
+    ("perps-xemm", "Perps XEMM"),
+    ("spot-xemm", "Spot XEMM"),
+    ("arbitrage", "Arbitrage"),
+    ("market-making", "Market Making"),
+    ("perps-directional", "Perps Directional"),
+    ("btc-spot-directional", "BTC Spot Directional"),
 )
+TYPE_SLUGS = tuple(slug for slug, _name in BOT_TYPE_ORDER) + ("unlabeled",)
+
+
+def expected_tabs(current_slug):
+    return [(f"/{slug}", name, slug == current_slug) for slug, name in BOT_TYPE_ORDER]
 
 
 def parse(rows):
@@ -3911,7 +3925,7 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         server.reset_page_cache()
         self.addCleanup(server.reset_page_cache)
 
-    def test_dashboard_shows_account_splits_counts_and_five_pnl_tiles(self):
+    def test_dashboard_shows_account_splits_counts_and_a_pnl_tile_per_type(self):
         accounts = dashboard_accounts()
         dash = parse_dashboard(server.page(DASHBOARD_ROWS, accounts, built_at=time.monotonic()))
 
@@ -3937,24 +3951,16 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         self.assertEqual(dash.stats, {"Running": "5", "With data": "4", "On standby": "1"})
 
         self.assertEqual(
-            [tile["type"] for tile in dash.tiles],
-            ["perps-xemm", "spot-xemm", "arbitrage", "market-making", "perps-directional"],
-        )
-        self.assertEqual(
-            [tile["name"] for tile in dash.tiles],
-            ["Perps XEMM", "Spot XEMM", "Arbitrage", "Market Making", "Perps Directional"],
-        )
-        self.assertEqual(
-            [tile["href"] for tile in dash.tiles],
-            ["/perps-xemm", "/spot-xemm", "/arbitrage", "/market-making", "/perps-directional"],
+            [(tile["type"], tile["name"], tile["href"]) for tile in dash.tiles],
+            [(slug, name, f"/{slug}") for slug, name in BOT_TYPE_ORDER],
         )
         self.assertEqual(
             [clean(tile["value"]) for tile in dash.tiles],
-            ["$0.0000", "+$0.4846", "\u2014", "\u2014", "\u2014"],
+            ["$0.0000", "+$0.4846", "\u2014", "\u2014", "\u2014", "\u2014"],
         )
         self.assertEqual(
             [clean(tile["meta"]) for tile in dash.tiles],
-            ["1 bot", "3 bots", "No bots yet", "No bots yet", "No bots yet"],
+            ["1 bot", "3 bots", "No bots yet", "No bots yet", "No bots yet", "No bots yet"],
         )
         self.assertIsNotNone(dash.strip)
         self.assertEqual(dash.strip["href"], "/unlabeled")
@@ -4005,19 +4011,14 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         self.assertEqual(clean(spot_shell.summary), "3 bots \u00b7 P&L +$0.4846")
         self.assertEqual(
             [(item["href"], item["label"], item["current"]) for item in spot_shell.tabs],
-            [
-                ("/perps-xemm", "Perps XEMM", False),
-                ("/spot-xemm", "Spot XEMM", True),
-                ("/arbitrage", "Arbitrage", False),
-                ("/market-making", "Market Making", False),
-                ("/perps-directional", "Perps Directional", False),
-            ],
+            expected_tabs("spot-xemm"),
         )
 
         for slug, name in (
             ("arbitrage", "Arbitrage"),
             ("market-making", "Market Making"),
             ("perps-directional", "Perps Directional"),
+            ("btc-spot-directional", "BTC Spot Directional"),
         ):
             with self.subTest(slug=slug):
                 parser = parse_type(slug, rows)
@@ -4098,6 +4099,9 @@ class DashboardAndTypePagesTest(unittest.TestCase):
             "MARKET MAKING": "market-making",
             "Directional": "perps-directional",
             "Perps Directional": "perps-directional",
+            "BTC Spot Directional": "btc-spot-directional",
+            "btc spot directional": "btc-spot-directional",
+            "Spot Directional": "unlabeled",
             "XEMM": "unlabeled",
             "Unlabeled": "unlabeled",
             "": "unlabeled",
@@ -4113,7 +4117,8 @@ class DashboardAndTypePagesTest(unittest.TestCase):
             labels.write_text(
                 "hb1:\n  phase: Live Run Test\n  style: perps xemm\n"
                 "hb2:\n  phase: Live Run Test\n  style: DIRECTIONAL\n"
-                "hb3:\n  phase: Live Run Test\n  style: spot xemm\n",
+                "hb3:\n  phase: Live Run Test\n  style: spot xemm\n"
+                "hb5:\n  phase: Live Run Test\n  style: BTC  SPOT directional\n",
                 encoding="utf-8",
             )
             with mock.patch.object(server, "LABELS_PATH", labels):
@@ -4124,6 +4129,50 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         self.assertEqual(server.bot_type(server.label_for("hb1", loaded)[1]), "perps-xemm")
         self.assertEqual(server.bot_type(server.label_for("hb2", loaded)[1]), "perps-directional")
         self.assertEqual(server.bot_type(server.label_for("hb3", loaded)[1]), "spot-xemm")
+        self.assertEqual(loaded["hb5"]["style"], "BTC Spot Directional")
+        self.assertEqual(server.bot_type(server.label_for("hb5", loaded)[1]), "btc-spot-directional")
+
+    def test_btc_spot_directional_bot_gets_its_page_and_dashboard_tile(self):
+        # HUD-92: a BTC Spot Directional bot leaves Unlabeled for its own tab, page and tile.
+        btc = make_row(
+            "hb5", phase="Live Run Test", style="BTC Spot Directional",
+            legs=[("Binance", "binance", "BTC-USDT")], script="btc_spot_directional.py",
+            trading=summary_trading(Decimal("1.2340"), run=2),
+        )
+        rows = DASHBOARD_ROWS + [btc]
+
+        dash = parse_dashboard(server.page(rows, dashboard_accounts()))
+        tile = dash.tiles[-1]
+        self.assertEqual(
+            (tile["type"], tile["name"], tile["href"]),
+            ("btc-spot-directional", "BTC Spot Directional", "/btc-spot-directional"),
+        )
+        self.assertEqual(clean(tile["value"]), "+$1.23")
+        self.assertEqual(clean(tile["meta"]), "1 bot")
+        self.assertEqual(dash.stats["Running"], "6")
+        self.assertIn("Unlabeled \u00b7 1 bot on standby: hb4", clean(dash.strip["text"]))
+
+        seen = []
+        handler = direct_handler("/btc-spot-directional", lambda payload: seen.append(payload.decode()))
+        server.PAGE_STATE["dashboard"]["rows"] = rows
+        server.PAGE_STATE["dashboard"]["problem"] = ""
+        server.PAGE_STATE["dashboard"]["built_at"] = time.monotonic()
+        with mock.patch.object(server, "schedule_page_refresh"), \
+                mock.patch.object(server, "build_rows", side_effect=AssertionError("sync")):
+            handler.do_GET()
+        shell = parse_shell(seen[-1])
+        self.assertEqual(clean(shell.heading), "BTC Spot Directional")
+        self.assertEqual(clean(shell.summary), "1 bot \u00b7 P&L +$1.23")
+        self.assertTrue(shell.nav[1]["current"])
+        self.assertEqual(
+            [(tab["href"], tab["label"], tab["current"]) for tab in shell.tabs],
+            expected_tabs("btc-spot-directional"),
+        )
+        parser = PageParser()
+        parser.feed(seen[-1])
+        self.assertEqual([card["container"] for card in parser.cards], ["hb5"])
+        self.assertEqual(clean(parser.cards[0]["title"]), "BTC Spot Directional")
+        self.assertEqual(parse_type("unlabeled", rows).cards, [])
 
     def test_navigation_is_one_bots_rail_icon_with_named_tabs(self):
         page_html = server.type_page("spot-xemm", DASHBOARD_ROWS, "")
@@ -4140,13 +4189,7 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         )
         self.assertEqual(
             [(item["href"], item["label"], item["current"]) for item in shell.tabs],
-            [
-                ("/perps-xemm", "Perps XEMM", False),
-                ("/spot-xemm", "Spot XEMM", True),
-                ("/arbitrage", "Arbitrage", False),
-                ("/market-making", "Market Making", False),
-                ("/perps-directional", "Perps Directional", False),
-            ],
+            expected_tabs("spot-xemm"),
         )
         dash_shell = parse_shell(server.page(DASHBOARD_ROWS, []))
         self.assertFalse(any(item["current"] for item in dash_shell.nav if item["label"] == "Bots"))
@@ -4167,6 +4210,7 @@ class DashboardAndTypePagesTest(unittest.TestCase):
             ("/arbitrage", "Arbitrage", []),
             ("/market-making", "Market Making", []),
             ("/perps-directional", "Perps Directional", []),
+            ("/btc-spot-directional", "BTC Spot Directional", []),
             ("/unlabeled", "Unlabeled", []),
         ]
         for path, name, containers in expected:
@@ -4195,13 +4239,7 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         self.assertTrue(shell.nav[1]["current"])
         self.assertEqual(
             [(tab["href"], tab["label"], tab["current"]) for tab in shell.tabs],
-            [
-                ("/perps-xemm", "Perps XEMM", False),
-                ("/spot-xemm", "Spot XEMM", False),
-                ("/arbitrage", "Arbitrage", True),
-                ("/market-making", "Market Making", False),
-                ("/perps-directional", "Perps Directional", False),
-            ],
+            expected_tabs("arbitrage"),
         )
 
     def test_dashboard_visit_schedules_both_refreshes_and_shows_loading(self):
