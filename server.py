@@ -80,6 +80,8 @@ VENUE_NAMES = {
     "evedex": "Evedex",
     "derive": "Derive",
 }
+# Accounts leaves these venues' connectors (kucoin, kucoin_perpetual, kucoin_vault) off.
+HIDDEN_ACCOUNT_VENUES = {"kucoin"}
 NETWORK_SHORT = {"ethereum": "eth", "solana": "sol", "avalanche": "avax", "evm": "multi-chain"}
 # labelctl.py accepts only these; a blank fund type means not known yet and shows no chip.
 FUND_TYPES = ("test", "prod")
@@ -2372,6 +2374,12 @@ def build_accounts() -> tuple[list[dict], str]:
     fill_prices = collect_fill_prices(names)
     rows = merge_account_rows(collected)
     rows = apply_account_labels(rows, load_account_labels())
+    # Dropped here, after labels add label-only Vault cards, so the Total Balance, the
+    # Connected count and the Dashboard tiles that read these rows leave them out too.
+    rows = [
+        row for row in rows
+        if (row.get("account") or "").split("_", 1)[0] not in HIDDEN_ACCOUNT_VENUES
+    ]
     for row in rows:
         row["running_in"] = list(running_in.get(row.get("account") or "", []))
     needed: set[str] = set()
