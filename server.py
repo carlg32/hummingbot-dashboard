@@ -98,7 +98,8 @@ NETWORK_SHORT = {"ethereum": "eth", "solana": "sol", "avalanche": "avax", "evm":
 FUND_TYPES = ("test", "prod")
 ADDRESS_RE = re.compile(r"^(?:0x[0-9a-fA-F]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})$")
 PAIR_RE = re.compile(r"^[A-Z0-9]{2,15}-[A-Z0-9]{2,15}$")
-CONNECTOR_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
+# A second login on one venue is named <connector>.<account>, such as okx.hbot2.
+CONNECTOR_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}(?:\.[a-z0-9-]{1,40})?$")
 SECRET_WORDS = ("password", "secret", "api_key", "private", "token", "credential", "passphrase")
 SCALE = Decimal(1_000_000)  # TradeFill price, amount and trade_fee_in_quote are stored x 10^6
 PAR_QUOTES = {"USDT", "USDC", "USD", "FDUSD", "USDE", "DAI"}
@@ -777,7 +778,7 @@ def simple_yaml(path: Path) -> tuple[dict[str, str], dict[str, list[str]]]:
 
 
 def venue_name(connector: str) -> str:
-    token = connector.split("_", 1)[0]
+    token = connector.split(".", 1)[0].split("_", 1)[0]
     return VENUE_NAMES.get(token, token.capitalize())
 
 
@@ -818,6 +819,12 @@ def collect_markets(conf: Path, script_path: Path, seen: set[Path] | None = None
         child_legs, _child_script = collect_markets(conf, child, seen)
         legs.extend(child_legs)
     return legs, script_name
+
+
+def traded_venue(legs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """A BTC Spot Directional bot trades one pair on one venue. Its controller also names a
+    candles_connector, a price feed with no pair, which is neither a venue nor a balance to ask."""
+    return [leg for leg in legs if leg[1]][:1]
 
 
 def unique(items: list) -> list:
@@ -2293,6 +2300,8 @@ def build_rows() -> tuple[list[dict], str]:
         phase, style = label_for(name, labels)
         root = instance_root(name)
         script, legs = active_script(root)
+        if bot_type(style) == "btc-spot-directional":
+            legs = traded_venue(legs)
         note = strategy_note(name)
         settings = settings_name(script)
         trading = run_trading(root, name, settings, summaries) or trading_summary(root, settings)
