@@ -55,6 +55,7 @@ STYLE_CANONICAL = {
     "arbitrage": "Arbitrage",
     "directional": "Directional",
     "perps directional": "Perps Directional",
+    "btc spot directional": "BTC Spot Directional",
     "unlabeled": "Unlabeled",
 }
 STYLES = set(STYLE_CANONICAL.values())
@@ -65,6 +66,7 @@ BOT_TYPES = (
     ("arbitrage", "Arbitrage"),
     ("market-making", "Market Making"),
     ("perps-directional", "Perps Directional"),
+    ("btc-spot-directional", "BTC Spot Directional"),
 )
 BOT_TYPE_NAMES = dict(BOT_TYPES)
 UNLABELED_SLUG = "unlabeled"
@@ -75,6 +77,7 @@ TYPE_STYLE_MATCH = {
     "arbitrage": "arbitrage",
     "market making": "market-making",
     "perps directional": "perps-directional",
+    "btc spot directional": "btc-spot-directional",
     # The labels file's older Directional name reads as Perps Directional.
     "directional": "perps-directional",
 }
@@ -303,7 +306,7 @@ def label_for(name: str, labels: dict[str, dict[str, str]]) -> tuple[str, str]:
 
 
 def bot_type(style: object) -> str:
-    """One of BOT_TYPES' slugs, or unlabeled for anything outside the five types."""
+    """One of BOT_TYPES' slugs, or unlabeled for anything outside them."""
     key = " ".join(str(style or "").strip().lower().split())
     return TYPE_STYLE_MATCH.get(key, UNLABELED_SLUG)
 
@@ -2715,7 +2718,7 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .pnl-tile[data-type="perps-xemm"], .pnl-tile[data-type="spot-xemm"] { --acc: var(--xemm); }
 .pnl-tile[data-type="arbitrage"] { --acc: var(--arb); }
 .pnl-tile[data-type="market-making"] { --acc: var(--mm); }
-.pnl-tile[data-type="perps-directional"] { --acc: var(--dir); }
+.pnl-tile[data-type="perps-directional"], .pnl-tile[data-type="btc-spot-directional"] { --acc: var(--dir); }
 .pnl-tile:hover { border-color: var(--muted); border-left-color: var(--acc); }
 .pnl-name { font-size: 13.5px; font-weight: 650; color: var(--ink); }
 .pnl-value { font: 600 22px/1.15 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); }
@@ -2960,7 +2963,7 @@ def rail_nav(current: str) -> str:
 
 
 def type_tabs(current_slug: str) -> str:
-    """Named tabs for the five bot types, shown above every Bots page."""
+    """Named tabs for the bot types, shown above every Bots page."""
     links = []
     for slug, name in BOT_TYPES:
         current_attr = ' aria-current="page"' if slug == current_slug else ""

@@ -1,6 +1,6 @@
 ﻿# Copy to /var/lib/openbot/bot-labels.yml and edit the names.
 # phase: Initial Connector Test | Live Run Test | Production Run | Unlabeled
-# style: Perps XEMM | Spot XEMM | Arbitrage | Market Making | Perps Directional
+# style: Perps XEMM | Spot XEMM | Arbitrage | Market Making | Perps Directional | BTC Spot Directional
 # Anything else (including XEMM, Unlabeled and a missing label) is untyped and listed at /unlabeled.
 
 hb1:
