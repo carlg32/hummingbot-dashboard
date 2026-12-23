@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Private read-only list of Hummingbot containers.
+"""Private dashboard for Hummingbot containers, venue accounts, notes and tasks.
 
 Listens on 127.0.0.1 only. Reads the API password and the bridge's client password in
 memory and never writes either.
-GET requests only. No start, stop, or trade actions.
+Pages are read-only except Notes and Tasks, which save through JSON writes on /api/notes,
+/api/tags and /api/tasks into data/notes.db. No start, stop, or trade actions.
 """
 
 from __future__ import annotations
 
 import base64
 import html
+import ipaddress
 import json
 import logging
 import math
@@ -23,13 +25,19 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 HOST = "127.0.0.1"
 PORT = 8091
+DATA_DIR = Path(__file__).resolve().parent / "data"
+# Notes and tasks live in one SQLite file beside server.py; tests override this path.
+DEFAULT_NOTES_DB_PATH = DATA_DIR / "notes.db"
+NOTES_DB_PATH = DEFAULT_NOTES_DB_PATH
+NOTES_BACKUP_KEEP = 14
 API_BASE = "http://127.0.0.1:8000"
 DOCKER = "/usr/bin/docker"
 LABELS_PATH = Path("/var/lib/openbot/bot-labels.yml")
@@ -2486,6 +2494,7 @@ body.shell { display: flex; min-height: 100vh; align-items: stretch; }
   stroke-linecap: round; stroke-linejoin: round;
 }
 .rail a:hover { color: var(--ink); background: color-mix(in srgb, var(--card) 70%, transparent); }
+.rail-divider { flex: none; width: 28px; height: 1px; background: var(--line); margin: 2px 0; }
 .rail a[aria-current="page"] {
   color: var(--ink); background: var(--card); border-color: var(--line); box-shadow: var(--shadow);
 }
@@ -2743,6 +2752,7 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
     overflow-x: auto; -webkit-overflow-scrolling: touch;
   }
   .rail a { flex: 0 0 auto; }
+  .rail-divider { width: 1px; height: 28px; margin: 0 2px; }
   .main { padding: 20px 16px 32px; max-width: none; }
   .total-balance { max-width: none; }
 }
@@ -2898,6 +2908,25 @@ def rail_icon(kind: str) -> str:
             '<path d="M9.5 16.5h5"/>'
             "</svg>"
         )
+    if kind == "notes":
+        # The same folded-page mark cg-dashboard uses for Notes.
+        return (
+            '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
+            '<path d="M6 3h9l4 4v14H6z"/>'
+            '<path d="M15 3v4h4"/>'
+            '<path d="M9 12h7M9 16h5"/>'
+            "</svg>"
+        )
+    if kind == "tasks":
+        # The same checklist mark cg-dashboard uses for Tasks.
+        return (
+            '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
+            '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/>'
+            '<path d="M7.5 10l1.5 1.5L12 8.5"/>'
+            '<path d="M14 10h3.5"/>'
+            '<path d="M7.5 16h10"/>'
+            "</svg>"
+        )
     # Wallet mark for Accounts.
     return (
         '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
@@ -2909,14 +2938,18 @@ def rail_icon(kind: str) -> str:
 
 
 def rail_nav(current: str) -> str:
-    """Left rail (top bar on a phone): Dashboard, Bots and Accounts as large icons."""
+    """Left rail (top bar on a phone): Dashboard, Bots, Accounts, then Notes and Tasks."""
     items = (
         ("dashboard", "/", "Dashboard"),
         ("bots", "/perps-xemm", "Bots"),
         ("accounts", "/accounts", "Accounts"),
+        ("notes", "/notes", "Notes"),
+        ("tasks", "/tasks", "Tasks"),
     )
     links = []
     for key, href, label in items:
+        if key == "notes":
+            links.append('<span class="rail-divider" aria-hidden="true"></span>')
         current_attr = ' aria-current="page"' if key == current else ""
         safe = html.escape(label)
         links.append(
@@ -2938,22 +2971,31 @@ def type_tabs(current_slug: str) -> str:
     return f'<nav class="type-tabs" aria-label="Bot types">{"".join(links)}</nav>'
 
 
-def document(title: str, current: str, main: str, tabs: str = "") -> bytes:
+def document(
+    title: str,
+    current: str,
+    main: str,
+    tabs: str = "",
+    refresh: bool = True,
+    extra_css: str = "",
+    extra_body: str = "",
+) -> bytes:
+    meta_refresh = '<meta http-equiv="refresh" content="600">\n' if refresh else ""
+    tail = ("\n" + extra_body) if extra_body else ""
     page = f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="refresh" content="600">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+{meta_refresh}<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title)}</title>
-<style>{PAGE_STYLE}</style>
+<style>{PAGE_STYLE}{extra_css}</style>
 </head>
 <body class="shell">
 {rail_nav(current)}
 <main class="main">
 {tabs}
 {main}
-</main>
+</main>{tail}
 </body>
 </html>
 """
@@ -3296,6 +3338,2128 @@ def accounts_page(accounts: list[dict], problem: str, built_at: float | None = N
     return document("Accounts · Hummingbot", "accounts", accounts_body(accounts, problem, built_at=built_at))
 
 
+# --- Notes and Tasks storage (HUD-87) ---
+#
+# One SQLite file beside server.py holds notes, tags, note_tags and tasks. The
+# tables mirror cg-dashboard's personal.db columns, with categories hummingbot
+# and duma instead of personal and work. Foreign keys stay off in sqlite by
+# default, so deletes clear note_tags rows in code. Due dates are Philippine
+# days as typed, never converted. A daily copy named by Manila date is kept,
+# newest 14 only.
+
+NOTES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tags (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS note_tags (
+    note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+    tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (note_id, tag_id)
+);
+CREATE INDEX IF NOT EXISTS idx_note_tags_tag ON note_tags (tag_id);
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL,
+    due_date TEXT,
+    done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)),
+    done_at TEXT,
+    wip INTEGER NOT NULL DEFAULT 0 CHECK (wip IN (0, 1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_category_done ON tasks (category, done);
+"""
+
+NOTES_BACKUP_RE = re.compile(r"^notes-\d{4}-\d{2}-\d{2}\.db$")
+_NOTES_LOCK = threading.Lock()
+_NOTES_DB_READY: set[str] = set()
+
+MAX_NOTE_TITLE = 200
+MAX_NOTE_BODY = 100_000
+MAX_TAGS_PER_NOTE = 10
+NOTE_TAG_RE = re.compile(r"^[\w-]{1,32}$", re.UNICODE)
+TASK_CATEGORIES = ("hummingbot", "duma")
+TASK_CATEGORY_LABELS = {"hummingbot": "Hummingbot", "duma": "Duma"}
+MAX_TASK_TITLE = 200
+
+
+def notes_db_file() -> Path:
+    return Path(NOTES_DB_PATH)
+
+
+def notes_backup_dir(path: Path | None = None) -> Path:
+    return Path(path if path is not None else NOTES_DB_PATH).parent / "backups"
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def manila_today(now: datetime | None = None) -> str:
+    return (now or datetime.now(timezone.utc)).astimezone(MANILA).strftime("%Y-%m-%d")
+
+
+def notes_db_connect(path: Path | None = None) -> sqlite3.Connection:
+    """Open notes.db, creating its folder, tables and owner-only mode on first use."""
+    db_file = Path(path) if path is not None else notes_db_file()
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    fresh = not db_file.exists()
+    if fresh:
+        try:
+            fd = os.open(str(db_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+        except FileExistsError:
+            fresh = False
+    conn = sqlite3.connect(str(db_file), timeout=15)
+    conn.row_factory = sqlite3.Row
+    key = str(db_file)
+    if fresh or key not in _NOTES_DB_READY:
+        conn.executescript(NOTES_SCHEMA)
+        conn.commit()
+        _NOTES_DB_READY.add(key)
+    try:
+        os.chmod(str(db_file), 0o600)
+    except OSError:
+        pass
+    return conn
+
+
+def notes_backup_daily(now: datetime | None = None, path: Path | None = None) -> Path | None:
+    """Copy notes.db to backups/notes-<Manila date>.db once a day, keeping 14.
+
+    Uses sqlite's online backup so a write in progress cannot tear the copy, and
+    writes under a temporary name then renames. Returns None when there is no
+    database yet or today's copy already exists.
+    """
+    db_file = Path(path) if path is not None else notes_db_file()
+    folder = notes_backup_dir(db_file)
+    target = folder / ("notes-%s.db" % manila_today(now))
+    if not db_file.exists() or target.exists():
+        return None
+    folder.mkdir(parents=True, exist_ok=True)
+    partial = folder / (target.name + ".part")
+    partial.unlink(missing_ok=True)
+    src = sqlite3.connect(str(db_file), timeout=15)
+    try:
+        dst = sqlite3.connect(str(partial))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    os.replace(partial, target)
+    try:
+        os.chmod(str(target), 0o600)
+    except OSError:
+        pass
+    copies = sorted(p for p in folder.iterdir() if NOTES_BACKUP_RE.match(p.name))
+    for old in copies[:-NOTES_BACKUP_KEEP]:
+        old.unlink()
+    return target
+
+
+def start_notes_backup_thread(interval_s: float = 3600.0) -> threading.Thread:
+    """Hourly check rather than a 24-hour sleep, so a restart still makes today's copy."""
+    def loop() -> None:
+        wait = threading.Event().wait
+        while True:
+            try:
+                made = notes_backup_daily()
+                if made:
+                    logger.info("Backed up notes.db to %s", made)
+            except Exception:
+                logger.exception("notes.db backup failed")
+            wait(interval_s)
+
+    thread = threading.Thread(target=loop, name="notes-backup", daemon=True)
+    thread.start()
+    return thread
+
+
+def _normalize_tag(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    name = raw.strip().lstrip("#").lower()
+    name = re.sub(r"\s+", "-", name)
+    return name or None
+
+
+def _parse_tag_names(value: object) -> tuple[list[str] | None, str | None]:
+    if not isinstance(value, list):
+        return None, "tags must be a list of text"
+    if len(value) > MAX_TAGS_PER_NOTE:
+        return None, "a note can have up to %d tags" % MAX_TAGS_PER_NOTE
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            return None, "tags must be a list of text"
+        name = _normalize_tag(item)
+        if name is None or not NOTE_TAG_RE.match(name):
+            return None, "a tag is one word of up to 32 letters, numbers, - or _"
+        if name not in seen:
+            seen.add(name)
+            names.append(name)
+    names.sort()
+    return names, None
+
+
+def _parse_single_tag_name(body: object) -> tuple[str | None, str | None]:
+    if not isinstance(body, dict) or "name" not in body:
+        return None, "send a JSON object with name"
+    if not isinstance(body["name"], str):
+        return None, "name must be text"
+    name = _normalize_tag(body["name"])
+    if name is None or not NOTE_TAG_RE.match(name):
+        return None, "a tag is one word of up to 32 letters, numbers, - or _"
+    return name, None
+
+
+def _note_tags(conn: sqlite3.Connection, note_id: int) -> list[str]:
+    rows = conn.execute(
+        "SELECT t.name FROM note_tags nt JOIN tags t ON t.id = nt.tag_id "
+        "WHERE nt.note_id = ? ORDER BY t.name",
+        (note_id,),
+    ).fetchall()
+    return [r["name"] for r in rows]
+
+
+def _note_row(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "body": row["body"],
+        "pinned": bool(row["pinned"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "tags": _note_tags(conn, row["id"]),
+    }
+
+
+def _list_tag_rows(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        "SELECT t.id, t.name, COUNT(nt.note_id) AS count "
+        "FROM tags t LEFT JOIN note_tags nt ON nt.tag_id = t.id "
+        "GROUP BY t.id ORDER BY t.name"
+    ).fetchall()
+    return [{"id": r["id"], "name": r["name"], "count": int(r["count"])} for r in rows]
+
+
+def _ensure_tag_ids(conn: sqlite3.Connection, names: list[str]) -> list[int]:
+    ids: list[int] = []
+    now = utc_now()
+    for name in names:
+        row = conn.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()
+        if row is None:
+            cur = conn.execute(
+                "INSERT INTO tags (name, created_at) VALUES (?, ?)", (name, now)
+            )
+            ids.append(cur.lastrowid)
+        else:
+            ids.append(row["id"])
+    return ids
+
+
+def _set_note_tags(conn: sqlite3.Connection, note_id: int, names: list[str]) -> None:
+    conn.execute("DELETE FROM note_tags WHERE note_id = ?", (note_id,))
+    if not names:
+        return
+    ids = _ensure_tag_ids(conn, names)
+    conn.executemany(
+        "INSERT OR IGNORE INTO note_tags (note_id, tag_id) VALUES (?, ?)",
+        [(note_id, tag_id) for tag_id in ids],
+    )
+
+
+def _clean_note(body: object, require_content: bool) -> tuple[dict | None, str | None]:
+    if not isinstance(body, dict):
+        return None, "send a JSON object"
+    out: dict = {}
+    for key, limit in (("title", MAX_NOTE_TITLE), ("body", MAX_NOTE_BODY)):
+        if key in body:
+            if not isinstance(body[key], str):
+                return None, "%s must be text" % key
+            if len(body[key]) > limit:
+                return None, "%s is too long" % key
+            out[key] = body[key]
+    if "pinned" in body:
+        if not isinstance(body["pinned"], bool):
+            return None, "pinned must be true or false"
+        out["pinned"] = 1 if body["pinned"] else 0
+    if "tags" in body:
+        names, err = _parse_tag_names(body["tags"])
+        if err:
+            return None, err
+        out["tags"] = names
+    if require_content and not (
+        out.get("title", "").strip() or out.get("body", "").strip()
+    ):
+        return None, "a note needs a title or text"
+    return out, None
+
+
+def _notes_listing() -> tuple[list[dict], list[dict]]:
+    with _NOTES_LOCK:
+        conn = notes_db_connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM notes ORDER BY pinned DESC, updated_at DESC, id DESC"
+            ).fetchall()
+            return [_note_row(conn, row) for row in rows], _list_tag_rows(conn)
+        finally:
+            conn.close()
+
+
+def list_notes() -> list[dict]:
+    notes, _tags = _notes_listing()
+    return notes
+
+
+def list_tags() -> list[dict]:
+    with _NOTES_LOCK:
+        conn = notes_db_connect()
+        try:
+            return _list_tag_rows(conn)
+        finally:
+            conn.close()
+
+
+def create_note(body: object) -> tuple[int, dict]:
+    data, err = _clean_note(body, True)
+    if err:
+        return 400, {"error": err}
+    now = utc_now()
+    tags = data.get("tags", [])
+    with _NOTES_LOCK:
+        conn = notes_db_connect()
+        try:
+            cur = conn.execute(
+                "INSERT INTO notes (title, body, pinned, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (data.get("title", ""), data.get("body", ""), data.get("pinned", 0), now, now),
+            )
+            note_id = cur.lastrowid
+            _set_note_tags(conn, note_id, tags)
+            conn.commit()
+            row = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+            return 201, _note_row(conn, row)
+        finally:
+            conn.close()
+
+
+def update_note(note_id: int, body: object) -> tuple[int, dict]:
+    data, err = _clean_note(body, False)
+    if err:
+        return 400, {"error": err}
+    with _NOTES_LOCK:
+        conn = notes_db_connect()
+        try:
+            current = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+            if current is None:
+                return 404, {"error": "note not found"}
+            merged = {
+                "title": current["title"],
+                "body": current["body"],
+                "pinned": current["pinned"],
+            }
+            if "title" in data:
+                merged["title"] = data["title"]
+            if "body" in data:
+                merged["body"] = data["body"]
+            if "pinned" in data:
+                merged["pinned"] = data["pinned"]
+            if not (merged["title"].strip() or merged["body"].strip()):
+                return 400, {"error": "a note needs a title or text"}
+            old_tags = _note_tags(conn, note_id)
+            new_tags = data["tags"] if "tags" in data else old_tags
+            content_changed = (
+                merged["title"] != current["title"]
+                or merged["body"] != current["body"]
+                or new_tags != old_tags
+            )
+            updated_at = utc_now() if content_changed else current["updated_at"]
+            conn.execute(
+                "UPDATE notes SET title = ?, body = ?, pinned = ?, updated_at = ? WHERE id = ?",
+                (merged["title"], merged["body"], merged["pinned"], updated_at, note_id),
+            )
+            if "tags" in data:
+                _set_note_tags(conn, note_id, new_tags)
+            conn.commit()
+            row = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+            return 200, _note_row(conn, row)
+        finally:
+            conn.close()
+
+
+def delete_note(note_id: int) -> tuple[int, dict]:
+    with _NOTES_LOCK:
+        conn = notes_db_connect()
+        try:
+            conn.execute("DELETE FROM note_tags WHERE note_id = ?", (note_id,))
+            cur = conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
+            conn.commit()
+        finally:
+            conn.close()
+    return (200, {"deleted": note_id}) if cur.rowcount else (404, {"error": "note not found"})
+
+
+def create_tag(body: object) -> tuple[int, dict]:
+    name, err = _parse_single_tag_name(body)
+    if err:
+        return 400, {"error": err}
+    now = utc_now()
+    with _NOTES_LOCK:
+        conn = notes_db_connect()
+        try:
+            existing = conn.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()
+            if existing is not None:
+                return 409, {"error": "tag already exists"}
+            cur = conn.execute(
+                "INSERT INTO tags (name, created_at) VALUES (?, ?)", (name, now)
+            )
+            conn.commit()
+            return 201, {"tag": {"id": cur.lastrowid, "name": name, "count": 0}}
+        finally:
+            conn.close()
+
+
+def rename_tag(tag_id: int, body: object) -> tuple[int, dict]:
+    name, err = _parse_single_tag_name(body)
+    if err:
+        return 400, {"error": err}
+    with _NOTES_LOCK:
+        conn = notes_db_connect()
+        try:
+            row = conn.execute("SELECT id, name FROM tags WHERE id = ?", (tag_id,)).fetchone()
+            if row is None:
+                return 404, {"error": "tag not found"}
+            if row["name"] == name:
+                count = conn.execute(
+                    "SELECT COUNT(*) AS c FROM note_tags WHERE tag_id = ?", (tag_id,)
+                ).fetchone()["c"]
+                return 200, {"tag": {"id": tag_id, "name": name, "count": int(count)}, "merged": False}
+            other = conn.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()
+            if other is None:
+                conn.execute("UPDATE tags SET name = ? WHERE id = ?", (name, tag_id))
+                conn.commit()
+                count = conn.execute(
+                    "SELECT COUNT(*) AS c FROM note_tags WHERE tag_id = ?", (tag_id,)
+                ).fetchone()["c"]
+                return 200, {"tag": {"id": tag_id, "name": name, "count": int(count)}, "merged": False}
+            target_id = other["id"]
+            conn.execute(
+                "INSERT OR IGNORE INTO note_tags (note_id, tag_id) "
+                "SELECT note_id, ? FROM note_tags WHERE tag_id = ?",
+                (target_id, tag_id),
+            )
+            conn.execute("DELETE FROM note_tags WHERE tag_id = ?", (tag_id,))
+            conn.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
+            conn.commit()
+            count = conn.execute(
+                "SELECT COUNT(*) AS c FROM note_tags WHERE tag_id = ?", (target_id,)
+            ).fetchone()["c"]
+            return 200, {
+                "tag": {"id": target_id, "name": name, "count": int(count)},
+                "merged": True,
+            }
+        finally:
+            conn.close()
+
+
+def delete_tag(tag_id: int) -> tuple[int, dict]:
+    with _NOTES_LOCK:
+        conn = notes_db_connect()
+        try:
+            row = conn.execute("SELECT id FROM tags WHERE id = ?", (tag_id,)).fetchone()
+            if row is None:
+                return 404, {"error": "tag not found"}
+            count = conn.execute(
+                "SELECT COUNT(*) AS c FROM note_tags WHERE tag_id = ?", (tag_id,)
+            ).fetchone()["c"]
+            conn.execute("DELETE FROM note_tags WHERE tag_id = ?", (tag_id,))
+            conn.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
+            conn.commit()
+            return 200, {"deleted": tag_id, "notes": int(count)}
+        finally:
+            conn.close()
+
+
+def notes_handle(method: str, path: str, body: object = None) -> tuple[int, dict]:
+    parts = [p for p in path.split("/") if p]
+    if parts[:2] != ["api", "notes"]:
+        return 404, {"error": "not found"}
+    if len(parts) == 2:
+        if method == "GET":
+            notes, tags = _notes_listing()
+            return 200, {"notes": notes, "tags": tags}
+        if method == "POST":
+            return create_note(body)
+        return 405, {"error": "method not allowed"}
+    if len(parts) == 3 and parts[2].isdigit():
+        note_id = int(parts[2])
+        if method == "PUT":
+            return update_note(note_id, body)
+        if method == "DELETE":
+            return delete_note(note_id)
+        return 405, {"error": "method not allowed"}
+    return 404, {"error": "not found"}
+
+
+def tags_handle(method: str, path: str, body: object = None) -> tuple[int, dict]:
+    parts = [p for p in path.split("/") if p]
+    if parts[:2] != ["api", "tags"]:
+        return 404, {"error": "not found"}
+    if len(parts) == 2:
+        if method == "GET":
+            return 200, {"tags": list_tags()}
+        if method == "POST":
+            return create_tag(body)
+        return 405, {"error": "method not allowed"}
+    if len(parts) == 3 and parts[2].isdigit():
+        tag_id = int(parts[2])
+        if method == "PUT":
+            return rename_tag(tag_id, body)
+        if method == "DELETE":
+            return delete_tag(tag_id)
+        return 405, {"error": "method not allowed"}
+    return 404, {"error": "not found"}
+
+
+def _task_title(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("title must be text")
+    title = value.strip()
+    if not title:
+        raise ValueError("a task needs a title")
+    if len(title) > MAX_TASK_TITLE:
+        raise ValueError("title is longer than %d characters" % MAX_TASK_TITLE)
+    return title
+
+
+def _task_category(value: object) -> str:
+    if not isinstance(value, str) or value not in TASK_CATEGORIES:
+        raise ValueError("category must be hummingbot or duma")
+    return value
+
+
+def _task_due(value: object) -> str | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if not isinstance(value, str):
+        raise ValueError("due_date must be a date as YYYY-MM-DD")
+    raw = value.strip()
+    try:
+        if len(raw) != 10:  # fromisoformat also takes 20261202
+            raise ValueError(raw)
+        return date.fromisoformat(raw).isoformat()
+    except ValueError:
+        raise ValueError("due_date must be a real date as YYYY-MM-DD")
+
+
+def _task_row(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "category": row["category"],
+        "due_date": row["due_date"],
+        "done": bool(row["done"]),
+        "done_at": row["done_at"],
+        "wip": bool(row["wip"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _get_task(conn: sqlite3.Connection, task_id: int) -> dict | None:
+    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return _task_row(row) if row else None
+
+
+def _ordered_tasks(tasks: list[dict]) -> list[dict]:
+    """Open tasks by due date earliest first, then undated newest first, then done newest first."""
+    open_tasks = [t for t in tasks if not t["done"]]
+    dated = sorted(
+        (t for t in open_tasks if t["due_date"]),
+        key=lambda t: (t["due_date"], t["created_at"], t["id"]),
+    )
+    undated = sorted(
+        (t for t in open_tasks if not t["due_date"]),
+        key=lambda t: (t["created_at"], t["id"]),
+        reverse=True,
+    )
+    done = sorted(
+        (t for t in tasks if t["done"]),
+        key=lambda t: (t["done_at"] or t["created_at"], t["id"]),
+        reverse=True,
+    )
+    return dated + undated + done
+
+
+def list_tasks() -> list[dict]:
+    with _NOTES_LOCK:
+        conn = notes_db_connect()
+        try:
+            rows = conn.execute("SELECT * FROM tasks").fetchall()
+        finally:
+            conn.close()
+    return _ordered_tasks([_task_row(row) for row in rows])
+
+
+def create_task(body: object) -> tuple[int, dict]:
+    if not isinstance(body, dict):
+        return 400, {"error": "send a JSON object"}
+    try:
+        title = _task_title(body.get("title"))
+        category = _task_category(body.get("category"))
+        due = _task_due(body.get("due_date"))
+    except ValueError as exc:
+        return 400, {"error": str(exc)}
+    now = utc_now()
+    with _NOTES_LOCK:
+        conn = notes_db_connect()
+        try:
+            cur = conn.execute(
+                "INSERT INTO tasks (title, category, due_date, done, done_at, wip, "
+                "created_at, updated_at) VALUES (?, ?, ?, 0, NULL, 0, ?, ?)",
+                (title, category, due, now, now),
+            )
+            conn.commit()
+            return 201, {"task": _get_task(conn, cur.lastrowid)}
+        finally:
+            conn.close()
+
+
+def update_task(task_id: int, body: object) -> tuple[int, dict]:
+    if not isinstance(body, dict):
+        return 400, {"error": "send a JSON object"}
+    try:
+        wanted: dict = {}
+        if "title" in body:
+            wanted["title"] = _task_title(body["title"])
+        if "category" in body:
+            wanted["category"] = _task_category(body["category"])
+        if "due_date" in body:
+            wanted["due_date"] = _task_due(body["due_date"])
+        if "done" in body:
+            if not isinstance(body["done"], bool):
+                raise ValueError("done must be true or false")
+            wanted["done"] = body["done"]
+        if "wip" in body:
+            if not isinstance(body["wip"], bool):
+                raise ValueError("wip must be true or false")
+            wanted["wip"] = body["wip"]
+    except ValueError as exc:
+        return 400, {"error": str(exc)}
+    with _NOTES_LOCK:
+        conn = notes_db_connect()
+        try:
+            current = _get_task(conn, task_id)
+            if current is None:
+                return 404, {"error": "task not found"}
+            after = {
+                "title": current["title"],
+                "category": current["category"],
+                "due_date": current["due_date"],
+                "done": current["done"],
+                "wip": current["wip"],
+            }
+            after.update(wanted)
+            if all(current[key] == value for key, value in after.items()):
+                return 200, {"task": current}
+            now = utc_now()
+            done_at = current["done_at"]
+            if after["done"] != current["done"]:
+                done_at = now if after["done"] else None
+            conn.execute(
+                "UPDATE tasks SET title = ?, category = ?, due_date = ?, done = ?, "
+                "done_at = ?, wip = ?, updated_at = ? WHERE id = ?",
+                (
+                    after["title"],
+                    after["category"],
+                    after["due_date"],
+                    1 if after["done"] else 0,
+                    done_at,
+                    1 if after["wip"] else 0,
+                    now,
+                    task_id,
+                ),
+            )
+            conn.commit()
+            return 200, {"task": _get_task(conn, task_id)}
+        finally:
+            conn.close()
+
+
+def delete_task(task_id: int) -> tuple[int, dict]:
+    with _NOTES_LOCK:
+        conn = notes_db_connect()
+        try:
+            cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            conn.commit()
+        finally:
+            conn.close()
+    return (200, {"deleted": task_id}) if cur.rowcount else (404, {"error": "task not found"})
+
+
+def clear_done_tasks(category: str) -> tuple[int, dict]:
+    with _NOTES_LOCK:
+        conn = notes_db_connect()
+        try:
+            cur = conn.execute(
+                "DELETE FROM tasks WHERE category = ? AND done = 1", (category,)
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return 200, {"cleared": cur.rowcount}
+
+
+def tasks_handle(
+    method: str,
+    path: str,
+    query: dict[str, list[str]] | None = None,
+    body: object = None,
+) -> tuple[int, dict]:
+    parts = [p for p in path.split("/") if p]
+    if parts[:2] != ["api", "tasks"]:
+        return 404, {"error": "not found"}
+    query = query or {}
+    rest = parts[2:]
+    if rest == ["done"]:
+        if method != "DELETE":
+            return 405, {"error": "method not allowed"}
+        category = (query.get("category") or [""])[0]
+        if category not in TASK_CATEGORIES:
+            return 400, {"error": "name a category: hummingbot or duma"}
+        return clear_done_tasks(category)
+    if not rest:
+        if method == "GET":
+            return 200, {"tasks": list_tasks(), "categories": list(TASK_CATEGORIES)}
+        if method == "POST":
+            return create_task(body)
+        return 405, {"error": "method not allowed"}
+    if len(rest) == 1 and rest[0].isdigit():
+        task_id = int(rest[0])
+        if method == "PUT":
+            return update_task(task_id, body)
+        if method == "DELETE":
+            return delete_task(task_id)
+        return 405, {"error": "method not allowed"}
+    return 404, {"error": "not found"}
+
+
+NOTES_CSS = r"""
+#notesRoot {
+  --notes-strong: var(--xemm);
+  --notes-on: #0b1413;
+  --notes-mark: rgba(224, 184, 74, 0.38);
+  --notes-scrim: rgba(0, 0, 0, 0.55);
+  --notes-sh: var(--shadow);
+  --notes-sh2: var(--shadow);
+  --card-bg: var(--card);
+  --border: var(--line);
+  --text: var(--ink);
+  --text-dim: var(--muted);
+  --gold: var(--wait);
+  --red: var(--bad);
+  --accent: var(--xemm);
+  --look-radius: 14px;
+  container-type: inline-size;
+  position: relative;
+  text-align: left;
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+#notesRoot .notes-page { padding: 4px 2px 8px; }
+#notesRoot .notes-tools { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; }
+#notesRoot .notes-search {
+  flex: 1 1 auto; max-width: 520px; margin-right: auto; display: flex; align-items: center;
+  gap: 8px; height: 38px; padding: 0 6px 0 12px; border: 1px solid var(--border);
+  border-radius: 999px; background: var(--card-bg); box-shadow: var(--notes-sh); color: var(--text-dim);
+}
+#notesRoot .notes-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+#notesRoot .notes-search input {
+  flex: 1; min-width: 0; height: 100%; border: 0; padding: 0; background: none;
+  outline: 0; font: inherit; color: var(--text);
+}
+#notesRoot .notes-search input::placeholder { color: var(--text-dim); }
+#notesRoot .notes-search kbd {
+  font: 11px ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--text-dim);
+  border: 1px solid var(--border); border-radius: 5px; padding: 1px 6px; margin-right: 6px; background: none;
+}
+#notesRoot .notes-search:focus-within kbd,
+#notesRoot .notes-search:has(.notes-x:not([hidden])) kbd { display: none; }
+#notesRoot .notes-x {
+  border: 0; background: none; color: var(--text-dim); width: 28px; height: 28px;
+  border-radius: 50%; cursor: pointer; font-size: 16px; line-height: 1;
+}
+#notesRoot .notes-x:hover { background: color-mix(in srgb, var(--text-dim) 16%, transparent); }
+#notesRoot .notes-cols {
+  display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--border);
+  border-radius: 10px; background: var(--card-bg);
+}
+#notesRoot .notes-cols button {
+  display: grid; place-items: center; width: 34px; height: 30px; border: 0;
+  border-radius: 8px; background: none; color: var(--text-dim); cursor: pointer;
+}
+#notesRoot .notes-cols button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent);
+}
+#notesRoot .notes-new {
+  display: inline-flex; align-items: center; gap: 6px; height: 38px; padding: 0 14px;
+  border: 0; border-radius: 10px; background: var(--notes-strong); color: var(--notes-on);
+  font: inherit; font-weight: 650; cursor: pointer; white-space: nowrap;
+}
+#notesRoot .notes-tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+#notesRoot .notes-chip {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 11px;
+  border: 1px solid var(--border); border-radius: 999px; background: var(--card-bg);
+  color: var(--text); font: inherit; font-size: 12.5px; font-weight: 550; cursor: pointer;
+}
+#notesRoot .notes-chip span { font-size: 11.5px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+#notesRoot .notes-chip[aria-pressed="true"] { background: var(--notes-strong); border-color: var(--notes-strong); color: var(--notes-on); }
+#notesRoot .notes-chip[aria-pressed="true"] span { color: inherit; opacity: 0.85; }
+#notesRoot .notes-chip-manage { gap: 5px; color: var(--text-dim); font-weight: 600; }
+#notesRoot .notes-chip-manage svg { width: 12px; height: 12px; }
+#notesRoot .notes-count {
+  display: flex; align-items: center; gap: 8px; margin: 0 2px 12px;
+  font-size: 12.5px; color: var(--text-dim);
+}
+#notesRoot .notes-link {
+  border: 0; padding: 0; background: none; color: var(--accent);
+  font: inherit; font-weight: 600; cursor: pointer;
+}
+#notesRoot .notes-sec {
+  display: flex; align-items: center; gap: 6px; margin: 0 2px 8px; font-size: 11px;
+  font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-dim);
+}
+#notesRoot .notes-sec svg { width: 12px; height: 12px; color: var(--gold); }
+#notesRoot .notes-grid {
+  --cols: 4; display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 1fr));
+  gap: 16px; margin: 0 0 20px;
+}
+#notesRoot .notes-page[data-cols="2"] .notes-grid { --cols: 2; }
+@container (max-width: 879px) {
+  #notesRoot .notes-grid { --cols: 2; }
+  #notesRoot .notes-cols { display: none; }
+}
+@container (max-width: 479px) {
+  #notesRoot .notes-grid { --cols: 1; }
+  #notesRoot .notes-new b { display: none; }
+  #notesRoot .notes-search kbd { display: none; }
+  #notesRoot .notes-tags {
+    flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
+    margin-right: -8px; padding-right: 8px;
+  }
+  #notesRoot .notes-chip { flex: none; }
+}
+#notesRoot .notes-card {
+  position: relative; display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  padding: 14px 16px 12px; background: var(--card-bg); border: 1px solid var(--border);
+  border-radius: var(--look-radius); box-shadow: var(--notes-sh);
+}
+#notesRoot .notes-card:hover { border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
+#notesRoot .notes-open {
+  position: absolute; inset: 0; z-index: 0; border: 0; border-radius: inherit;
+  background: none; cursor: pointer;
+}
+#notesRoot .notes-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#notesRoot .notes-card h3 {
+  position: relative; margin: 0; padding-right: 26px; font: 600 17px/1.3 Georgia, "Times New Roman", serif;
+  text-transform: none; letter-spacing: normal; color: var(--text); overflow-wrap: anywhere; pointer-events: none;
+}
+#notesRoot .notes-card h3.untitled { color: var(--text-dim); font-weight: 550; }
+#notesRoot .notes-body {
+  position: relative; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 7; overflow: hidden;
+  pointer-events: none; color: var(--text); font-size: 14px;
+}
+#notesRoot .notes-foot {
+  position: relative; z-index: 1; display: flex; flex-wrap: wrap; align-items: center;
+  gap: 6px; margin-top: auto; padding-top: 6px; pointer-events: none;
+}
+#notesRoot .notes-tag {
+  display: inline-flex; align-items: center; gap: 2px; padding: 2px 8px; border: 0;
+  border-radius: 999px; background: color-mix(in srgb, var(--accent) 13%, transparent);
+  color: var(--text); font: inherit; font-size: 11.5px; font-weight: 600;
+  cursor: pointer; pointer-events: auto;
+}
+#notesRoot .notes-tag:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+#notesRoot .notes-when { margin-left: auto; font-size: 11.5px; color: var(--text-dim); white-space: nowrap; pointer-events: auto; }
+#notesRoot .notes-pin {
+  position: absolute; top: 9px; right: 9px; z-index: 1; display: grid; place-items: center;
+  width: 28px; height: 28px; border: 0; border-radius: 8px; background: none;
+  color: var(--text-dim); cursor: pointer; opacity: 0;
+}
+#notesRoot .notes-pin:hover { background: color-mix(in srgb, var(--text-dim) 14%, transparent); }
+#notesRoot .notes-card:hover .notes-pin,
+#notesRoot .notes-pin:focus-visible,
+#notesRoot .notes-pin[aria-pressed="true"] { opacity: 1; }
+#notesRoot .notes-pin[aria-pressed="true"] { color: var(--gold); }
+@media (hover: none) { #notesRoot .notes-pin { opacity: 1; } }
+#notesRoot mark { background: var(--notes-mark); color: inherit; border-radius: 3px; padding: 0 1px; }
+#notesRoot .notes-empty {
+  padding: 36px 16px; margin: 0 0 20px; text-align: center; color: var(--text-dim);
+  border: 1px dashed var(--border); border-radius: 16px; line-height: 2; font-size: 14px;
+}
+#notesRoot .notes-error { color: var(--red); margin: 0 0 10px; font-size: 12.5px; }
+#notesRoot .notes-scrim {
+  position: fixed; inset: 0; z-index: 40; display: flex; align-items: flex-start;
+  justify-content: center; padding: 56px 16px; background: var(--notes-scrim); overflow: auto;
+}
+#notesRoot .notes-scrim[hidden] { display: none; }
+#notesRoot .notes-dlg {
+  display: flex; flex-direction: column; gap: 10px; width: min(600px, 100%);
+  margin: auto; padding: 18px 20px 14px; background: var(--card-bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 18px;
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.5);
+}
+#notesRoot .notes-dlg .notes-t {
+  padding: 2px 0; border: 0; background: none; outline: 0; font: inherit;
+  font-size: 18px; font-weight: 650; color: var(--text);
+}
+#notesRoot .notes-dlg textarea {
+  min-height: 150px; padding: 2px 0; border: 0; background: none; outline: 0;
+  resize: vertical; font: inherit; font-size: 14px; line-height: 1.5; color: var(--text);
+}
+#notesRoot .notes-dlg ::placeholder { color: var(--text-dim); }
+#notesRoot .notes-tagbox {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 10px;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--bg);
+}
+#notesRoot .notes-tagbox:focus-within { border-color: var(--accent); }
+#notesRoot .notes-tagbox input {
+  flex: 1; min-width: 120px; border: 0; background: none; outline: 0;
+  font: inherit; font-size: 13px; color: var(--text);
+}
+#notesRoot .notes-tagbox .notes-tag { cursor: default; }
+#notesRoot .notes-tagbox .notes-tag button {
+  border: 0; background: none; color: var(--text-dim); font: inherit; font-size: 14px;
+  line-height: 1; padding: 0 0 0 4px; cursor: pointer;
+}
+#notesRoot .notes-sugg {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  font-size: 12px; color: var(--text-dim);
+}
+#notesRoot .notes-dlg-foot {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding-top: 12px; border-top: 1px solid var(--border);
+}
+#notesRoot .notes-grow { flex: 1; }
+#notesRoot .notes-btn {
+  height: 34px; padding: 0 14px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--card-bg); color: var(--text); font: inherit; font-weight: 600; cursor: pointer;
+}
+#notesRoot .notes-btn.primary { background: var(--notes-strong); border-color: var(--notes-strong); color: var(--notes-on); }
+#notesRoot .notes-btn.danger { color: var(--red); }
+#notesRoot .notes-hint { margin: 0; font-size: 12.5px; color: var(--text-dim); }
+#notesRoot .notes-err { color: var(--red); }
+#notesRoot .notes-sw { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text); cursor: pointer; }
+#notesRoot .notes-sw input {
+  appearance: none; position: relative; width: 34px; height: 20px; margin: 0;
+  border-radius: 999px; background: color-mix(in srgb, var(--text-dim) 40%, transparent); cursor: pointer;
+}
+#notesRoot .notes-sw input::before {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px;
+  border-radius: 50%; background: #fff;
+}
+#notesRoot .notes-sw input:checked { background: var(--gold); }
+#notesRoot .notes-sw input:checked::before { transform: translateX(14px); }
+#notesRoot .notes-mgr { width: min(480px, 100%); }
+#notesRoot .notes-mgr h2 { margin: 0; font: 600 20px/1.2 Georgia, "Times New Roman", serif; color: var(--text); }
+#notesRoot .notes-mgr-new { display: flex; gap: 8px; align-items: center; }
+#notesRoot .notes-mgr-new input {
+  flex: 1; min-width: 0; height: 34px; padding: 0 10px; border: 1px solid var(--border);
+  border-radius: 10px; background: var(--bg); color: var(--text); font: inherit;
+}
+#notesRoot .notes-mgr-new input:focus { outline: 0; border-color: var(--accent); }
+#notesRoot .notes-mgr-list {
+  display: flex; flex-direction: column; gap: 6px; max-height: min(50vh, 360px);
+  overflow: auto; margin: 4px 0;
+}
+#notesRoot .notes-mgr-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--bg);
+}
+#notesRoot .notes-mgr-row .name { font-weight: 600; color: var(--text); }
+#notesRoot .notes-mgr-row .count { margin-right: auto; font-size: 12px; color: var(--text-dim); }
+#notesRoot .notes-mgr-row input {
+  flex: 1; min-width: 100px; height: 30px; padding: 0 8px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--card-bg); color: var(--text); font: inherit;
+}
+#notesRoot .notes-mgr-empty { padding: 18px 8px; text-align: center; color: var(--text-dim); font-size: 13px; }
+#notesRoot .notes-mgr-foot-note { font-size: 12px; color: var(--text-dim); line-height: 1.4; margin: 0; }
+#notesRoot .notes-btn:focus-visible,
+#notesRoot .notes-chip:focus-visible,
+#notesRoot .notes-tag:focus-visible,
+#notesRoot .notes-pin:focus-visible,
+#notesRoot .notes-new:focus-visible,
+#notesRoot .notes-cols button:focus-visible,
+#notesRoot .notes-sw input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+"""
+
+TASKS_CSS = r"""
+#tasksRoot {
+  --text: var(--ink);
+  --text-dim: var(--muted);
+  --card-bg: var(--card);
+  --border: var(--line);
+  --accent: var(--xemm);
+  --green: var(--ok);
+  --red: var(--bad);
+  --amber: var(--wait);
+  --gray: var(--muted);
+  container-type: inline-size;
+  text-align: left;
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+#tasksRoot .tasks-wrap {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px; align-items: start;
+}
+@container (max-width: 759px) { #tasksRoot .tasks-wrap { grid-template-columns: minmax(0, 1fr); } }
+#tasksRoot .tasks-card {
+  padding: 16px 18px 14px; background: var(--card-bg); border: 1px solid var(--border);
+  border-radius: 14px; box-shadow: var(--shadow);
+}
+#tasksRoot .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+#tasksRoot .card-title { font: 600 21px/1.15 Georgia, "Times New Roman", serif; color: var(--text); }
+#tasksRoot .card-sub { font-size: 12px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+#tasksRoot .tasks-add { display: flex; gap: 8px; margin: 10px 0 12px; }
+#tasksRoot .tasks-new {
+  flex: 1; min-width: 0; font: inherit; padding: 8px 10px; border-radius: 9px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--text);
+}
+#tasksRoot .tasks-new::placeholder { color: var(--gray); }
+#tasksRoot .tasks-new:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+#tasksRoot .tasks-list { list-style: none; margin: 0; padding: 0; display: grid; }
+#tasksRoot .tasks-item {
+  display: flex; align-items: center; gap: 8px; padding: 7px 0;
+  border-top: 1px solid var(--border);
+}
+#tasksRoot .tasks-item:first-child { border-top: 0; }
+#tasksRoot .tasks-check { display: flex; align-items: center; gap: 9px; flex: 1; min-width: 0; cursor: pointer; }
+#tasksRoot .tasks-check input {
+  flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); cursor: pointer;
+}
+#tasksRoot .tasks-title { overflow-wrap: anywhere; }
+#tasksRoot .tasks-item.done .tasks-title { color: var(--text-dim); text-decoration: line-through; }
+#tasksRoot .tasks-acts { display: flex; gap: 2px; flex: none; }
+#tasksRoot .tasks-icon {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 32px; height: 32px; padding: 0; margin: 0; border-radius: 9px;
+  border: 1px solid transparent; background: none; cursor: pointer;
+  color: var(--text-dim); line-height: 0;
+}
+#tasksRoot .tasks-icon:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#tasksRoot .tasks-icon.add { color: #0b1413; background: var(--green); border-color: var(--green); }
+#tasksRoot .tasks-icon.edit { color: var(--accent); }
+#tasksRoot .tasks-icon.del { color: var(--red); }
+@media (hover: hover) and (pointer: fine) {
+  #tasksRoot .tasks-icon.add:hover { filter: brightness(1.08); }
+  #tasksRoot .tasks-icon.edit:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+  #tasksRoot .tasks-icon.del:hover { background: color-mix(in srgb, var(--red) 12%, transparent); }
+  #tasksRoot .tasks-item:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+  #tasksRoot .tasks-check:hover .tasks-title { color: var(--text); }
+  #tasksRoot .tasks-wip:hover { color: var(--text); background: color-mix(in srgb, var(--gray) 20%, transparent); }
+  #tasksRoot .tasks-wip.on:hover { color: var(--amber); background: color-mix(in srgb, var(--amber) 22%, transparent); }
+}
+#tasksRoot .tasks-chip {
+  flex: none; font-size: 11.5px; font-weight: 650; padding: 2px 8px; border-radius: 999px;
+  font-variant-numeric: tabular-nums; color: var(--text-dim);
+  background: color-mix(in srgb, var(--gray) 16%, transparent);
+}
+#tasksRoot .tasks-chip.od { color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent); }
+#tasksRoot .tasks-chip.due { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+#tasksRoot .tasks-wip {
+  flex: none; font: inherit; font-size: 11.5px; font-weight: 650; letter-spacing: 0.02em;
+  padding: 2px 8px; border-radius: 999px; border: 1px solid transparent; cursor: pointer;
+  color: var(--text-dim); background: color-mix(in srgb, var(--gray) 12%, transparent);
+}
+#tasksRoot .tasks-wip.on {
+  color: var(--amber); background: color-mix(in srgb, var(--amber) 16%, transparent);
+  border-color: color-mix(in srgb, var(--amber) 35%, transparent);
+}
+#tasksRoot .tasks-wip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#tasksRoot .tasks-empty { margin: 0; padding: 4px 0; font-size: 13px; color: var(--gray); }
+#tasksRoot .tasks-done { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
+#tasksRoot .tasks-done > summary { font-size: 12.5px; font-weight: 650; color: var(--text-dim); cursor: pointer; }
+#tasksRoot .tasks-done > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#tasksRoot .tasks-clear {
+  margin-top: 6px; border: 0; padding: 0; background: none; color: var(--accent);
+  font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer;
+}
+#tasksRoot .tasks-edit {
+  display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; flex: 1; margin: 0;
+}
+#tasksRoot .tasks-edit label {
+  display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-dim); min-width: 0;
+}
+#tasksRoot .tasks-edit label.wide { flex: 1 1 100%; }
+#tasksRoot .tasks-edit input,
+#tasksRoot .tasks-edit select {
+  font: inherit; padding: 7px 9px; border-radius: 9px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); min-width: 0;
+}
+#tasksRoot .tasks-edit .actions { display: flex; gap: 8px; flex: 1 1 100%; }
+#tasksRoot .tasks-btn {
+  height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: 9px;
+  background: var(--card-bg); color: var(--text); font: inherit; font-weight: 600; cursor: pointer;
+}
+#tasksRoot .tasks-btn.primary { background: var(--accent); border-color: var(--accent); color: #0b1413; }
+#tasksRoot .tasks-msg { margin: 0 0 8px; font-size: 12.5px; color: var(--text-dim); }
+#tasksRoot .tasks-msg:empty { display: none; }
+#tasksRoot .tasks-msg.err { color: var(--red); }
+#tasksRoot .tasks-msg.ok { color: var(--ok); }
+"""
+
+NOTES_JS = r"""
+// Notes: grid of cards with tags, live search and Manage tags. Stored through
+// /api/notes and /api/tags in data/notes.db.
+(function () {
+  "use strict";
+  var root = document.getElementById("notesRoot");
+  if (!root) return;
+
+  var COLS_KEY = "notes-cols";
+  var DEFAULT_COLS = 4;
+  var TAG_OK = /^[\p{L}\p{N}_-]{1,32}$/u;
+  var PIN_SVG = '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M15.6 2.6a1 1 0 0 1 1.4 0l4.4 4.4a1 1 0 0 1 0 1.4l-1.7 1.7a1 1 0 0 1-1 .25l-3 3 .3 3.4a1 1 0 0 1-.3.8l-1 1a1 1 0 0 1-1.4 0L9.6 15.8 4.7 20.7a1 1 0 0 1-1.4-1.4l4.9-4.9L4.5 10.7a1 1 0 0 1 0-1.4l1-1a1 1 0 0 1 .8-.3l3.4.3 3-3a1 1 0 0 1 .25-1z"/></svg>';
+  var PENCIL_SVG = '<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>';
+  var MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c];
+    });
+  }
+  function readCols() {
+    try {
+      var v = Number(localStorage.getItem(COLS_KEY));
+      if (v === 2 || v === 4) return v;
+    } catch (e) { /* private mode */ }
+    return DEFAULT_COLS;
+  }
+  function writeCols(n) {
+    try { localStorage.setItem(COLS_KEY, String(n)); } catch (e) { /* private mode */ }
+  }
+
+  var S = {
+    notes: null, tags: [], q: "", tag: "", cols: readCols(), ed: null, del: false,
+    mgr: false, mgrErr: "", mgrNew: "", renameId: null, renameVal: "",
+    mergeAsk: null, delAsk: null, err: "", loadErr: "", busy: false,
+  };
+
+  function esc(s) { return escapeHtml(String(s == null ? "" : s)); }
+  function fold(s) {
+    try { return s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase(); }
+    catch (e) { return String(s).toLowerCase(); }
+  }
+  function cleanTag(s) {
+    return String(s || "").trim().replace(/^#+/, "").toLowerCase().replace(/\s+/g, "-");
+  }
+  function words() { return S.q.trim().split(/\s+/).filter(Boolean); }
+  function textWords() {
+    return words().filter(function (w) { return w.charAt(0) !== "#"; }).map(fold);
+  }
+  function matches(n) {
+    if (S.tag && (n.tags || []).indexOf(S.tag) < 0) return false;
+    var tags = n.tags || [];
+    var hay = fold((n.title || "") + "\n" + (n.body || "") + "\n" + tags.join(" "));
+    return words().every(function (w) {
+      return w.charAt(0) === "#" ? tags.indexOf(cleanTag(w)) >= 0 : hay.indexOf(fold(w)) >= 0;
+    });
+  }
+  function hl(text, ws) {
+    if (!ws.length) return esc(text);
+    var f = "", map = [];
+    for (var i = 0; i < text.length; i++) {
+      var c = fold(text[i]);
+      for (var k = 0; k < c.length; k++) { f += c[k]; map.push(i); }
+    }
+    var on = [];
+    for (var z = 0; z <= text.length; z++) on[z] = false;
+    ws.forEach(function (w) {
+      var at = f.indexOf(w);
+      while (w && at >= 0) {
+        for (var j = at; j < at + w.length; j++) on[map[j]] = true;
+        at = f.indexOf(w, at + w.length);
+      }
+    });
+    var out = "", open = false;
+    for (var p = 0; p < text.length; p++) {
+      if (on[p] && !open) { out += "<mark>"; open = true; }
+      if (!on[p] && open) { out += "</mark>"; open = false; }
+      out += esc(text[p]);
+    }
+    return out + (open ? "</mark>" : "");
+  }
+  function snippet(body, ws) {
+    if (!ws.length) return body;
+    var lines = body.split("\n");
+    for (var i = 0; i < lines.length; i++) {
+      var f = fold(lines[i]);
+      if (ws.some(function (w) { return f.indexOf(w) >= 0; })) {
+        return i > 2 ? "… " + lines.slice(i).join("\n") : body;
+      }
+    }
+    return body;
+  }
+  function isoOf(s) {
+    if (!s) return "";
+    return s.indexOf("T") >= 0 ? s : s.replace(" ", "T") + (s.charAt(s.length - 1) === "Z" ? "" : "Z");
+  }
+  function pht(iso) { return new Date(Date.parse(isoOf(iso)) + 8 * 3600000); }
+  function fullWhen(iso) {
+    var d = pht(iso), h = d.getUTCHours(), m = d.getUTCMinutes();
+    return MON[d.getUTCMonth()] + " " + d.getUTCDate() + ", " + d.getUTCFullYear() + ", " +
+      ((h % 12) || 12) + ":" + (m < 10 ? "0" : "") + m + (h < 12 ? " AM" : " PM") + " PHT";
+  }
+  function when(iso) {
+    var mins = Math.floor((Date.now() - Date.parse(isoOf(iso))) / 60000);
+    var d = pht(iso), t = pht(new Date().toISOString());
+    var days = Math.round(
+      (Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate()) -
+        Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())) / 86400000
+    );
+    if (mins < 1) return "Edited just now";
+    if (mins < 60) return "Edited " + mins + " min ago";
+    if (days === 0) return "Edited " + Math.floor(mins / 60) + " h ago";
+    if (days === 1) return "Edited yesterday";
+    if (days < 7) return "Edited " + days + " days ago";
+    return "Edited " + MON[d.getUTCMonth()] + " " + d.getUTCDate() +
+      (d.getUTCFullYear() !== t.getUTCFullYear() ? ", " + d.getUTCFullYear() : "");
+  }
+
+  async function call(method, url, body) {
+    var res = await fetch(url, {
+      method: method,
+      headers: method === "GET" ? {} : { "Content-Type": "application/json" },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    var data = await res.json().catch(function () { return {}; });
+    if (!res.ok) throw new Error(data.error || "Request failed (" + res.status + ")");
+    return data;
+  }
+
+  async function load() {
+    try {
+      var data = await call("GET", "/api/notes");
+      S.notes = data.notes || [];
+      S.tags = data.tags || [];
+      S.loadErr = "";
+      if (S.tag && !S.tags.some(function (t) { return t.name === S.tag; })) S.tag = "";
+    } catch (e) {
+      S.loadErr = "Notes could not be loaded.";
+      if (S.notes == null) S.notes = [];
+    }
+    render();
+  }
+
+  function sorted(list) {
+    return list.slice().sort(function (a, b) {
+      if (b.updated_at !== a.updated_at) return b.updated_at < a.updated_at ? -1 : 1;
+      return b.id - a.id;
+    });
+  }
+  function card(n, ws) {
+    var tags = n.tags || [];
+    var t = n.title
+      ? "<h3>" + hl(n.title, ws) + "</h3>"
+      : '<h3 class="untitled">Untitled</h3>';
+    return '<article class="notes-card' + (n.pinned ? " pinned" : "") + '" data-id="' + n.id + '">' +
+      '<button type="button" class="notes-open" data-act="open" aria-label="Open note: ' + esc(n.title || "Untitled") + '"></button>' +
+      '<button type="button" class="notes-pin" data-act="pin" aria-pressed="' + !!n.pinned + '" title="' +
+      (n.pinned ? "Unpin" : "Pin") + '">' + PIN_SVG + "</button>" + t +
+      (n.body ? '<p class="notes-body">' + hl(snippet(n.body, ws), ws) + "</p>" : "") +
+      '<div class="notes-foot">' + tags.map(function (g) {
+        return '<button type="button" class="notes-tag" data-act="tag" data-tag="' + esc(g) + '">#' + hl(g, ws) + "</button>";
+      }).join("") +
+      '<span class="notes-when" title="' + esc(fullWhen(n.updated_at)) + '">' + when(n.updated_at) + "</span></div></article>";
+  }
+  function resultsHtml() {
+    if (S.notes == null) {
+      return S.loadErr
+        ? '<p class="notes-error" role="alert">' + esc(S.loadErr) + "</p>"
+        : '<div class="section-subtitle">Loading notes…</div>';
+    }
+    var html = "";
+    if (S.loadErr) html += '<p class="notes-error" role="alert">' + esc(S.loadErr) + "</p>";
+    html += '<div class="notes-tags" role="toolbar" aria-label="Filter by tag">' +
+      '<button type="button" class="notes-chip" data-act="chip" data-tag="" aria-pressed="' + !S.tag + '">All <span>' +
+      S.notes.length + "</span></button>" +
+      S.tags.map(function (t) {
+        return '<button type="button" class="notes-chip" data-act="chip" data-tag="' + esc(t.name) +
+          '" aria-pressed="' + (S.tag === t.name) + '">#' + esc(t.name) + " <span>" + t.count + "</span></button>";
+      }).join("") +
+      '<button type="button" class="notes-chip notes-chip-manage" data-act="manage" title="Manage tags">' +
+      PENCIL_SVG + " Manage tags</button></div>";
+
+    var ws = textWords();
+    var shown = sorted(S.notes.filter(matches));
+    var filtered = !!(S.q.trim() || S.tag);
+    html += '<p class="notes-count" aria-live="polite">' +
+      (filtered
+        ? shown.length + " of " + S.notes.length + ' notes <button type="button" class="notes-link" data-act="clear">Clear</button>'
+        : S.notes.length + " notes") +
+      "</p>";
+    if (!S.notes.length) {
+      return html + '<div class="notes-empty">No notes yet. Press <b>New note</b> to write one.</div>';
+    }
+    if (!shown.length) {
+      return html + '<div class="notes-empty">No notes match' +
+        (S.q.trim() ? " “" + esc(S.q.trim()) + "”" : "") +
+        (S.tag ? " in #" + esc(S.tag) : "") +
+        '.<br><button type="button" class="notes-btn" data-act="clear">Clear search and tag</button></div>';
+    }
+    var pinned = shown.filter(function (n) { return n.pinned; });
+    var rest = shown.filter(function (n) { return !n.pinned; });
+    function grid(list) {
+      return '<div class="notes-grid">' + list.map(function (n) { return card(n, ws); }).join("") + "</div>";
+    }
+    if (pinned.length) html += '<h2 class="notes-sec">' + PIN_SVG + "Pinned</h2>" + grid(pinned);
+    if (pinned.length && rest.length) html += '<h2 class="notes-sec">Others</h2>';
+    if (rest.length) html += grid(rest);
+    return html;
+  }
+  function editorHtml() {
+    var d = S.ed;
+    if (!d) return "";
+    var typed = cleanTag(d.typing || "");
+    var sugg = S.tags.map(function (t) { return t.name; })
+      .filter(function (g) { return d.tags.indexOf(g) < 0 && (!typed || g.indexOf(typed) === 0); })
+      .slice(0, 6);
+    var rows = Math.min(14, Math.max(6, (d.body || "").split("\n").length + 1));
+    return '<div class="notes-dlg" role="dialog" aria-modal="true" aria-label="' +
+      (d.id ? "Edit note" : "New note") + '">' +
+      '<input class="notes-t" data-f="title" maxlength="200" placeholder="Title" value="' + esc(d.title) + '">' +
+      '<textarea data-f="body" rows="' + rows + '" placeholder="Write a note…">' + esc(d.body) + "</textarea>" +
+      '<div class="notes-tagbox">' + d.tags.map(function (g) {
+        return '<span class="notes-tag">#' + esc(g) +
+          '<button type="button" data-act="untag" data-tag="' + esc(g) + '" aria-label="Remove tag ' + esc(g) + '">×</button></span>';
+      }).join("") +
+      '<input data-f="tag" placeholder="' + (d.tags.length ? "Add another tag" : "Add a tag, then Enter") +
+      '" value="' + esc(d.typing || "") + '" aria-label="Add a tag"></div>' +
+      (sugg.length
+        ? '<div class="notes-sugg"><span>Your tags:</span>' +
+          sugg.map(function (g) {
+            return '<button type="button" class="notes-tag" data-act="addtag" data-tag="' + esc(g) + '">#' + esc(g) + "</button>";
+          }).join("") + "</div>"
+        : "") +
+      (S.err ? '<p class="notes-hint notes-err" role="alert">' + esc(S.err) + "</p>" : "") +
+      '<div class="notes-dlg-foot">' +
+      (S.del
+        ? '<span class="notes-hint">Delete for good? It stays only in the daily backups.</span>' +
+          '<button type="button" class="notes-btn danger" data-act="del-yes">Delete</button>' +
+          '<button type="button" class="notes-btn" data-act="del-no">Keep</button>'
+        : (d.id ? '<button type="button" class="notes-btn danger" data-act="del">Delete</button>' : "") +
+          '<label class="notes-sw"><input type="checkbox" data-f="pinned"' + (d.pinned ? " checked" : "") +
+          "> Pin</label>" +
+          '<span class="notes-grow"></span>' +
+          '<button type="button" class="notes-btn" data-act="cancel">Cancel</button>' +
+          '<button type="button" class="notes-btn primary" data-act="save" title="Ctrl+Enter">' +
+          (d.id ? "Save" : "Add note") + "</button>") +
+      "</div></div>";
+  }
+  function managerHtml() {
+    if (!S.mgr) return "";
+    var rows = S.tags.map(function (t) {
+      if (S.mergeAsk && S.mergeAsk.id === t.id) {
+        return '<div class="notes-mgr-row" data-id="' + t.id + '">' +
+          '<span class="notes-hint">#' + esc(S.mergeAsk.from) + " joins #" + esc(S.mergeAsk.to) +
+          ", which already exists. " + S.mergeAsk.notes + " notes move.</span>" +
+          '<span class="notes-grow"></span>' +
+          '<button type="button" class="notes-btn primary" data-act="merge-yes" data-id="' + t.id + '">Merge</button>' +
+          '<button type="button" class="notes-btn" data-act="merge-no">Cancel</button></div>';
+      }
+      if (S.delAsk && S.delAsk.id === t.id) {
+        return '<div class="notes-mgr-row" data-id="' + t.id + '">' +
+          '<span class="notes-hint">Delete #' + esc(t.name) + "? It comes off " + t.count +
+          " notes; the notes stay.</span>" +
+          '<span class="notes-grow"></span>' +
+          '<button type="button" class="notes-btn danger" data-act="tag-del-yes" data-id="' + t.id + '">Delete</button>' +
+          '<button type="button" class="notes-btn" data-act="tag-del-no">Keep</button></div>';
+      }
+      if (S.renameId === t.id) {
+        return '<div class="notes-mgr-row" data-id="' + t.id + '">' +
+          '<input data-f="rename" data-id="' + t.id + '" value="' + esc(S.renameVal) +
+          '" aria-label="Rename tag" maxlength="32">' +
+          '<button type="button" class="notes-btn primary" data-act="rename-save" data-id="' + t.id + '">Save</button>' +
+          '<button type="button" class="notes-btn" data-act="rename-cancel">Cancel</button></div>';
+      }
+      return '<div class="notes-mgr-row" data-id="' + t.id + '">' +
+        '<span class="name">#' + esc(t.name) + "</span>" +
+        '<span class="count">' + t.count + (t.count === 1 ? " note" : " notes") + "</span>" +
+        '<button type="button" class="notes-btn" data-act="rename" data-id="' + t.id +
+        '" data-name="' + esc(t.name) + '">Rename</button>' +
+        '<button type="button" class="notes-btn danger" data-act="tag-del" data-id="' + t.id +
+        '" data-name="' + esc(t.name) + '" data-count="' + t.count + '">Delete</button></div>';
+    }).join("");
+    return '<div class="notes-dlg notes-mgr" role="dialog" aria-modal="true" aria-label="Manage tags">' +
+      "<h2>Manage tags</h2>" +
+      '<div class="notes-mgr-new">' +
+      '<input data-f="mgr-new" placeholder="New tag" value="' + esc(S.mgrNew) +
+      '" maxlength="32" aria-label="New tag name">' +
+      '<button type="button" class="notes-btn primary" data-act="tag-add">Add tag</button></div>' +
+      (S.mgrErr ? '<p class="notes-hint notes-err" role="alert">' + esc(S.mgrErr) + "</p>" : "") +
+      '<div class="notes-mgr-list">' +
+      (rows || '<div class="notes-mgr-empty">No tags yet. Add one above.</div>') +
+      "</div>" +
+      '<p class="notes-mgr-foot-note">Renaming or deleting a tag changes every note that has it. Notes are never deleted here.</p>' +
+      '<div class="notes-dlg-foot"><span class="notes-grow"></span>' +
+      '<button type="button" class="notes-btn primary" data-act="mgr-done">Done</button></div></div>';
+  }
+  function shellHtml() {
+    return '<div class="notes-page" data-cols="' + S.cols + '">' +
+      '<div class="notes-tools">' +
+      '<div class="notes-search">' +
+      '<input type="text" placeholder="Search notes" value="' + esc(S.q) +
+      '" aria-label="Search notes" autocomplete="off">' +
+      "<kbd>/</kbd>" +
+      '<button type="button" class="notes-x" data-act="x" aria-label="Clear search"' +
+      (S.q ? "" : " hidden") + ">×</button></div>" +
+      '<div class="notes-cols" role="group" aria-label="Cards per row">' +
+      '<button type="button" data-setcols="2" aria-pressed="' + (S.cols === 2) +
+      '" title="2 per row" aria-label="2 per row">' +
+      '<svg width="16" height="12" viewBox="0 0 16 12" fill="currentColor" aria-hidden="true"><rect x="0" y="0" width="7" height="12" rx="1.5"/><rect x="9" y="0" width="7" height="12" rx="1.5"/></svg></button>' +
+      '<button type="button" data-setcols="4" aria-pressed="' + (S.cols === 4) +
+      '" title="4 per row" aria-label="4 per row">' +
+      '<svg width="16" height="12" viewBox="0 0 16 12" fill="currentColor" aria-hidden="true"><rect x="0" y="0" width="3" height="12" rx="1"/><rect x="4.3" y="0" width="3" height="12" rx="1"/><rect x="8.7" y="0" width="3" height="12" rx="1"/><rect x="13" y="0" width="3" height="12" rx="1"/></svg></button>' +
+      "</div>" +
+      '<button type="button" class="notes-new" data-act="new"><span aria-hidden="true">+</span> <b>New note</b></button>' +
+      "</div>" +
+      '<div class="notes-dyn">' + resultsHtml() + "</div></div>" +
+      '<div class="notes-scrim" data-scrim="ed"' + (S.ed ? "" : " hidden") + ">" + editorHtml() + "</div>" +
+      '<div class="notes-scrim" data-scrim="mgr"' + (S.mgr ? "" : " hidden") + ">" + managerHtml() + "</div>";
+  }
+  function focusSel(sel) {
+    if (!sel) return;
+    var f = root.querySelector(sel);
+    if (f) {
+      f.focus();
+      if (f.setSelectionRange && typeof f.value === "string") {
+        try { f.setSelectionRange(f.value.length, f.value.length); } catch (e) { /* type=search */ }
+      }
+    }
+  }
+  function render(focus) {
+    var a = document.activeElement;
+    var keepChip = a && root.contains(a) && a.dataset && a.dataset.act === "chip" ? a.dataset.tag : null;
+    var keepSearch = a && a.matches && a.matches(".notes-search input");
+    var keepSearchPos = keepSearch ? a.selectionStart : null;
+    root.innerHTML = shellHtml();
+    if (keepSearch) {
+      var inp = root.querySelector(".notes-search input");
+      if (inp) {
+        inp.focus();
+        try { if (keepSearchPos != null) inp.setSelectionRange(keepSearchPos, keepSearchPos); } catch (e) {}
+      }
+    } else if (keepChip !== null) {
+      var b = root.querySelector('.notes-chip[data-tag="' + keepChip + '"]');
+      if (b) b.focus();
+    }
+    if (focus) focusSel(focus);
+  }
+  function openEd(n) {
+    S.ed = n
+      ? { id: n.id, title: n.title || "", body: n.body || "", tags: (n.tags || []).slice(), pinned: !!n.pinned, typing: "" }
+      : { id: 0, title: "", body: "", tags: S.tag ? [S.tag] : [], pinned: false, typing: "" };
+    S.del = false;
+    S.err = "";
+    S.mgr = false;
+    render(n ? '[data-f="body"]' : '[data-f="title"]');
+  }
+  function closeEd() {
+    S.ed = null;
+    S.del = false;
+    S.err = "";
+    render();
+  }
+  function openMgr() {
+    S.mgr = true;
+    S.mgrErr = "";
+    S.mgrNew = "";
+    S.renameId = null;
+    S.renameVal = "";
+    S.mergeAsk = null;
+    S.delAsk = null;
+    S.ed = null;
+    render('[data-f="mgr-new"]');
+  }
+  function closeMgr() {
+    S.mgr = false;
+    S.mgrErr = "";
+    S.renameId = null;
+    S.mergeAsk = null;
+    S.delAsk = null;
+    render();
+  }
+  function addTag(raw) {
+    var g = cleanTag(raw || "");
+    if (!g) return true;
+    if (!TAG_OK.test(g)) {
+      S.err = "A tag is one word of up to 32 letters, numbers, - or _.";
+      return false;
+    }
+    if (S.ed.tags.indexOf(g) < 0) {
+      if (S.ed.tags.length >= 10) {
+        S.err = "A note can have up to 10 tags.";
+        return false;
+      }
+      S.ed.tags.push(g);
+      S.ed.tags.sort();
+    }
+    S.ed.typing = "";
+    S.err = "";
+    return true;
+  }
+  function dirty() {
+    if (!S.ed) return false;
+    if (!S.ed.id) return !!(S.ed.title.trim() || S.ed.body.trim() || S.ed.tags.length || S.ed.typing);
+    var n = (S.notes || []).filter(function (x) { return x.id === S.ed.id; })[0];
+    if (!n) return true;
+    return n.title !== S.ed.title || n.body !== S.ed.body ||
+      (n.tags || []).join() !== S.ed.tags.join() || !!n.pinned !== !!S.ed.pinned || !!S.ed.typing;
+  }
+  function tryCloseEd() {
+    if (dirty() && !window.confirm("Discard unsaved changes?")) return;
+    closeEd();
+  }
+  async function save() {
+    if (S.busy) return;
+    var d = S.ed;
+    if (!d) return;
+    if (d.typing && !addTag(d.typing)) { render('[data-f="tag"]'); return; }
+    if (!d.title.trim() && !d.body.trim()) {
+      S.err = "A note needs a title or text.";
+      render('[data-f="title"]');
+      return;
+    }
+    S.busy = true;
+    S.err = "";
+    try {
+      var body = { title: d.title, body: d.body, pinned: !!d.pinned, tags: d.tags };
+      if (d.id) await call("PUT", "/api/notes/" + d.id, body);
+      else await call("POST", "/api/notes", body);
+      S.ed = null;
+      S.del = false;
+      await load();
+    } catch (e) {
+      S.err = e.message;
+      render('[data-f="title"]');
+    } finally {
+      S.busy = false;
+    }
+  }
+  async function pinToggle(id) {
+    if (S.busy) return;
+    var n = (S.notes || []).filter(function (x) { return x.id === id; })[0];
+    if (!n) return;
+    S.busy = true;
+    try {
+      await call("PUT", "/api/notes/" + id, { pinned: !n.pinned });
+      await load();
+    } catch (e) {
+      S.loadErr = e.message;
+      render();
+    } finally {
+      S.busy = false;
+    }
+  }
+  async function delNote() {
+    if (S.busy || !S.ed || !S.ed.id) return;
+    S.busy = true;
+    try {
+      await call("DELETE", "/api/notes/" + S.ed.id);
+      S.ed = null;
+      S.del = false;
+      await load();
+    } catch (e) {
+      S.err = e.message;
+      S.del = false;
+      render();
+    } finally {
+      S.busy = false;
+    }
+  }
+  async function addStandaloneTag() {
+    if (S.busy) return;
+    var name = cleanTag(S.mgrNew);
+    if (!name) {
+      S.mgrErr = "Type a tag name.";
+      render('[data-f="mgr-new"]');
+      return;
+    }
+    if (!TAG_OK.test(name)) {
+      S.mgrErr = "A tag is one word of up to 32 letters, numbers, - or _.";
+      render('[data-f="mgr-new"]');
+      return;
+    }
+    S.busy = true;
+    S.mgrErr = "";
+    try {
+      await call("POST", "/api/tags", { name: name });
+      S.mgrNew = "";
+      await load();
+      if (S.mgr) render('[data-f="mgr-new"]');
+    } catch (e) {
+      S.mgrErr = e.message;
+      render('[data-f="mgr-new"]');
+    } finally {
+      S.busy = false;
+    }
+  }
+  async function saveRename(id) {
+    if (S.busy) return;
+    var name = cleanTag(S.renameVal);
+    if (!name || !TAG_OK.test(name)) {
+      S.mgrErr = "A tag is one word of up to 32 letters, numbers, - or _.";
+      render('[data-f="rename"]');
+      return;
+    }
+    var current = S.tags.filter(function (t) { return t.id === id; })[0];
+    var other = S.tags.filter(function (t) { return t.name === name && t.id !== id; })[0];
+    if (other) {
+      S.mergeAsk = { id: id, from: current ? current.name : "", to: name, notes: current ? current.count : 0 };
+      S.mgrErr = "";
+      render();
+      return;
+    }
+    await doRename(id, name);
+  }
+  async function doRename(id, name) {
+    if (S.busy) return;
+    S.busy = true;
+    S.mgrErr = "";
+    var oldName = (S.tags.filter(function (t) { return t.id === id; })[0] || {}).name;
+    try {
+      var res = await call("PUT", "/api/tags/" + id, { name: name });
+      if (S.tag && (S.tag === oldName || S.tag === name)) S.tag = res.tag.name;
+      S.renameId = null;
+      S.renameVal = "";
+      S.mergeAsk = null;
+      await load();
+      if (S.mgr) render();
+    } catch (e) {
+      S.mgrErr = e.message;
+      render();
+    } finally {
+      S.busy = false;
+    }
+  }
+  async function doDeleteTag(id) {
+    if (S.busy) return;
+    S.busy = true;
+    S.mgrErr = "";
+    var old = S.tags.filter(function (t) { return t.id === id; })[0];
+    try {
+      await call("DELETE", "/api/tags/" + id);
+      if (old && S.tag === old.name) S.tag = "";
+      S.delAsk = null;
+      await load();
+      if (S.mgr) render();
+    } catch (e) {
+      S.mgrErr = e.message;
+      render();
+    } finally {
+      S.busy = false;
+    }
+  }
+
+  root.addEventListener("click", function (ev) {
+    var b = ev.target.closest("[data-act],[data-setcols]");
+    if (!b || !root.contains(b)) {
+      if (ev.target.matches && ev.target.matches(".notes-scrim")) {
+        if (ev.target.dataset.scrim === "ed") tryCloseEd();
+        else if (ev.target.dataset.scrim === "mgr") closeMgr();
+      }
+      return;
+    }
+    if (b.dataset.setcols) {
+      S.cols = Number(b.dataset.setcols);
+      writeCols(S.cols);
+      render();
+      return;
+    }
+    var a = b.dataset.act;
+    var el = b.closest(".notes-card");
+    var id = el ? Number(el.dataset.id) : null;
+    var n = id != null ? (S.notes || []).filter(function (x) { return x.id === id; })[0] : null;
+    if (a === "open") openEd(n);
+    else if (a === "pin") pinToggle(id);
+    else if (a === "tag" || a === "chip") {
+      var tg = b.dataset.tag || "";
+      S.tag = a === "chip" || S.tag !== tg ? tg : "";
+      render();
+    } else if (a === "clear") {
+      S.q = "";
+      S.tag = "";
+      render(".notes-search input");
+    } else if (a === "x") {
+      S.q = "";
+      render(".notes-search input");
+    } else if (a === "new") openEd(null);
+    else if (a === "cancel") tryCloseEd();
+    else if (a === "save") save();
+    else if (a === "untag") {
+      S.ed.tags = S.ed.tags.filter(function (g) { return g !== b.dataset.tag; });
+      S.err = "";
+      render('[data-f="tag"]');
+    } else if (a === "addtag") {
+      addTag(b.dataset.tag);
+      render('[data-f="tag"]');
+    } else if (a === "del") {
+      S.del = true;
+      render('[data-act="del-no"]');
+    } else if (a === "del-no") {
+      S.del = false;
+      render();
+    } else if (a === "del-yes") delNote();
+    else if (a === "manage") openMgr();
+    else if (a === "mgr-done") closeMgr();
+    else if (a === "tag-add") addStandaloneTag();
+    else if (a === "rename") {
+      S.renameId = Number(b.dataset.id);
+      S.renameVal = b.dataset.name || "";
+      S.mergeAsk = null;
+      S.delAsk = null;
+      S.mgrErr = "";
+      render('[data-f="rename"]');
+    } else if (a === "rename-cancel") {
+      S.renameId = null;
+      S.renameVal = "";
+      S.mergeAsk = null;
+      render();
+    } else if (a === "rename-save") saveRename(Number(b.dataset.id));
+    else if (a === "merge-yes") {
+      var mid = Number(b.dataset.id);
+      var ask = S.mergeAsk;
+      if (ask && ask.id === mid) doRename(mid, ask.to);
+    } else if (a === "merge-no") {
+      S.mergeAsk = null;
+      render('[data-f="rename"]');
+    } else if (a === "tag-del") {
+      S.delAsk = { id: Number(b.dataset.id), name: b.dataset.name, count: Number(b.dataset.count) || 0 };
+      S.renameId = null;
+      S.mergeAsk = null;
+      render();
+    } else if (a === "tag-del-no") {
+      S.delAsk = null;
+      render();
+    } else if (a === "tag-del-yes") doDeleteTag(Number(b.dataset.id));
+  });
+
+  root.addEventListener("input", function (ev) {
+    var t = ev.target;
+    if (t.matches && t.matches(".notes-search input")) {
+      S.q = t.value;
+      var dyn = root.querySelector(".notes-dyn");
+      var x = root.querySelector(".notes-x");
+      if (dyn) dyn.innerHTML = resultsHtml();
+      if (x) x.hidden = !S.q;
+      return;
+    }
+    if (t.dataset && t.dataset.f === "mgr-new") { S.mgrNew = t.value; return; }
+    if (t.dataset && t.dataset.f === "rename") { S.renameVal = t.value; return; }
+    if (!S.ed || !t.dataset || !t.dataset.f) return;
+    if (t.dataset.f === "pinned") S.ed.pinned = t.checked;
+    else if (t.dataset.f === "tag") {
+      if (/[,\s]$/.test(t.value) && t.value.trim()) {
+        addTag(t.value.replace(/[,\s]+$/, ""));
+        render('[data-f="tag"]');
+      } else {
+        S.ed.typing = t.value;
+        var box = root.querySelector(".notes-tagbox");
+        var old = root.querySelector(".notes-sugg");
+        var tmp = document.createElement("div");
+        tmp.innerHTML = editorHtml();
+        var ns = tmp.querySelector(".notes-sugg");
+        if (old && ns) old.replaceWith(ns);
+        else if (old) old.remove();
+        else if (ns && box) box.after(ns);
+      }
+    } else {
+      S.ed[t.dataset.f] = t.value;
+    }
+  });
+
+  root.addEventListener("change", function (ev) {
+    if (S.ed && ev.target.dataset && ev.target.dataset.f === "pinned") {
+      S.ed.pinned = ev.target.checked;
+    }
+  });
+
+  document.addEventListener("keydown", function (ev) {
+    var t = ev.target;
+    var typing = t && /^(INPUT|TEXTAREA)$/.test(t.tagName);
+    if (S.mgr) {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        if (S.mergeAsk) { S.mergeAsk = null; render(); }
+        else if (S.delAsk) { S.delAsk = null; render(); }
+        else if (S.renameId != null) { S.renameId = null; render(); }
+        else closeMgr();
+      } else if (t.dataset && t.dataset.f === "rename" && ev.key === "Enter") {
+        ev.preventDefault();
+        saveRename(Number(t.dataset.id));
+      } else if (t.dataset && t.dataset.f === "mgr-new" && ev.key === "Enter") {
+        ev.preventDefault();
+        addStandaloneTag();
+      }
+      return;
+    }
+    if (S.ed) {
+      if (ev.key === "Escape") { ev.preventDefault(); tryCloseEd(); }
+      else if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); save(); }
+      else if (t.dataset && t.dataset.f === "tag" && ev.key === "Enter") {
+        ev.preventDefault();
+        addTag(t.value);
+        render('[data-f="tag"]');
+      } else if (t.dataset && t.dataset.f === "tag" && ev.key === "Backspace" && !t.value && S.ed.tags.length) {
+        S.ed.tags.pop();
+        render('[data-f="tag"]');
+      }
+      return;
+    }
+    if (t && t.matches && t.matches(".notes-search input") && ev.key === "Escape") {
+      S.q = "";
+      render(".notes-search input");
+      return;
+    }
+    if (typing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (ev.key === "/") {
+      ev.preventDefault();
+      focusSel(".notes-search input");
+    } else if (ev.key === "n" || ev.key === "N") {
+      ev.preventDefault();
+      openEd(null);
+    } else if (ev.key === "Escape" && (S.q || S.tag)) {
+      S.q = "";
+      S.tag = "";
+      render();
+    }
+  });
+
+  window.addEventListener("pageshow", function (ev) { if (ev.persisted) load(); });
+  render();
+  load();
+})();
+"""
+
+TASKS_JS = r"""
+// Tasks: the Hummingbot and Duma lists, each with its own add row, a Done
+// section, an optional due date and a WIP mark. Stored through /api/tasks in
+// data/notes.db. Days are Philippine Time as typed, so the browser's zone
+// cannot move a due date.
+(function () {
+  "use strict";
+  var root = document.getElementById("tasksRoot");
+  if (!root) return;
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c];
+    });
+  }
+  var esc = escapeHtml;
+  var MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  var LISTS = [{ key: "hummingbot", label: "Hummingbot" }, { key: "duma", label: "Duma" }];
+  var ICO = ' viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">';
+  var PLUS = '<svg' + ICO + '<path d="M12 5v14M5 12h14"/></svg>';
+  var PENCIL = '<svg' + ICO + '<path d="M14.5 5.5l4 4L8 20H4v-4L14.5 5.5z"/><path d="M13 7l4 4"/></svg>';
+  var TRASH = '<svg' + ICO + '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>';
+  var S = { tasks: null, editing: null, drafts: {}, openDone: {}, msg: "", msgKind: "" };
+
+  function todayPht() {
+    var parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Manila", year: "numeric", month: "2-digit", day: "2-digit",
+    }).formatToParts(new Date());
+    var o = {};
+    parts.forEach(function (p) { o[p.type] = p.value; });
+    return o.year + "-" + o.month + "-" + o.day;
+  }
+  function say(text, kind) { S.msg = text; S.msgKind = kind || ""; }
+  function shortDate(day) {
+    var p = day.split("-");
+    return (+p[2]) + " " + MON[+p[1] - 1] + (p[0] !== todayPht().slice(0, 4) ? " " + p[0] : "");
+  }
+  function dueChip(task) {
+    if (!task.due_date) return "";
+    if (task.done) return '<span class="tasks-chip">' + esc(shortDate(task.due_date)) + "</span>";
+    var today = todayPht();
+    if (task.due_date < today) return '<span class="tasks-chip od">Overdue</span>';
+    if (task.due_date === today) return '<span class="tasks-chip due">Today</span>';
+    return '<span class="tasks-chip">' + esc(shortDate(task.due_date)) + "</span>";
+  }
+  async function api(method, path, body) {
+    var res = await fetch(path, {
+      method: method,
+      headers: method === "GET" ? {} : { "Content-Type": "application/json" },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    var data = null;
+    try { data = await res.json(); } catch (e) { /* no body */ }
+    if (!res.ok) throw new Error((data && data.error) || "Request failed (" + res.status + ")");
+    return data;
+  }
+  async function load() {
+    try {
+      var data = await api("GET", "/api/tasks");
+      S.tasks = data.tasks;
+    } catch (e) {
+      S.tasks = false;
+    }
+    render();
+  }
+  function of(list, done) {
+    return S.tasks.filter(function (t) { return t.category === list && t.done === done; });
+  }
+  function editRow(task) {
+    return '<li class="tasks-item"><form class="tasks-edit" data-id="' + task.id + '">' +
+      '<label class="wide">Task<input class="te-title" maxlength="200" required value="' + esc(task.title) + '"></label>' +
+      '<label>Due date<input class="te-due" type="date" value="' + esc(task.due_date || "") + '"></label>' +
+      '<label>List<select class="te-cat">' + LISTS.map(function (l) {
+        return '<option value="' + l.key + '"' + (l.key === task.category ? " selected" : "") + ">" + l.label + "</option>";
+      }).join("") + "</select></label>" +
+      '<div class="actions"><button class="tasks-btn primary" type="submit">Save task</button>' +
+      '<button class="tasks-btn" type="button" data-act="cancel">Cancel</button></div></form></li>';
+  }
+  function wipMark(task) {
+    var on = !!task.wip;
+    var label = on ? "Clear WIP" : "Mark as WIP";
+    return '<button type="button" class="tasks-wip' + (on ? " on" : "") +
+      '" data-act="wip" data-id="' + task.id + '" aria-pressed="' + on +
+      '" aria-label="' + label + '" title="' + label + '">WIP</button>';
+  }
+  function openRow(task) {
+    if (S.editing === task.id) return editRow(task);
+    return '<li class="tasks-item" data-id="' + task.id + '">' +
+      '<label class="tasks-check"><input type="checkbox" data-act="tick" data-id="' + task.id + '"' +
+      (task.done ? " checked" : "") + '><span class="tasks-title">' + esc(task.title) + "</span></label>" +
+      dueChip(task) + wipMark(task) +
+      '<span class="tasks-acts">' +
+      '<button type="button" class="tasks-icon edit" data-act="edit" data-id="' + task.id +
+      '" aria-label="Edit" title="Edit">' + PENCIL + '</button>' +
+      '<button type="button" class="tasks-icon del" data-act="del" data-id="' + task.id +
+      '" aria-label="Delete" title="Delete">' + TRASH + '</button></span></li>';
+  }
+  function doneRow(task) {
+    return '<li class="tasks-item done">' +
+      '<label class="tasks-check"><input type="checkbox" data-act="tick" data-id="' + task.id + '" checked>' +
+      '<span class="tasks-title">' + esc(task.title) + "</span></label>" + dueChip(task) +
+      '<span class="tasks-acts">' +
+      '<button type="button" class="tasks-icon del" data-act="del" data-id="' + task.id +
+      '" aria-label="Delete" title="Delete">' + TRASH + '</button></span></li>';
+  }
+  function listCard(list) {
+    var open = of(list.key, false);
+    var done = of(list.key, true);
+    var head = '<div class="card-head"><div class="card-title">' + list.label + "</div>" +
+      '<div class="card-sub">' + open.length + " open</div></div>";
+    var add = '<form class="tasks-add" data-cat="' + list.key + '">' +
+      '<input class="tasks-new" maxlength="200" autocomplete="off" aria-label="Add a ' + list.label +
+      ' task" placeholder="Add a ' + list.label + ' task" value="' + esc(S.drafts[list.key] || "") + '">' +
+      '<button class="tasks-icon add" type="submit" aria-label="Add" title="Add">' + PLUS + '</button></form>';
+    var openHtml = open.length
+      ? '<ul class="tasks-list">' + open.map(openRow).join("") + "</ul>"
+      : '<p class="tasks-empty">Nothing open.</p>';
+    var doneHtml = done.length
+      ? '<details class="tasks-done"' + (S.openDone[list.key] ? " open" : "") + ' data-cat="' + list.key + '">' +
+        "<summary>Done (" + done.length + ")</summary>" +
+        '<ul class="tasks-list">' + done.map(doneRow).join("") + "</ul>" +
+        '<button type="button" class="tasks-clear" data-act="clear" data-cat="' + list.key +
+        '">Clear done</button></details>'
+      : "";
+    return '<div class="tasks-card" data-cat="' + list.key + '">' + head + add + openHtml + doneHtml + "</div>";
+  }
+  function render() {
+    var body;
+    if (S.tasks === null) body = '<div class="tasks-card"><p class="tasks-empty">Loading tasks…</p></div>';
+    else if (S.tasks === false) body = '<div class="tasks-card"><p class="tasks-empty">Tasks are unavailable right now.</p></div>';
+    else body = '<div class="tasks-wrap">' + LISTS.map(listCard).join("") + "</div>";
+    root.innerHTML = '<div id="tasksMsg" class="tasks-msg' + (S.msgKind ? " " + S.msgKind : "") +
+      '" role="status">' + esc(S.msg) + "</div>" + body;
+  }
+  function showMessage() {
+    var el = document.getElementById("tasksMsg");
+    if (el) el.className = "tasks-msg" + (S.msgKind ? " " + S.msgKind : "");
+    if (el) el.textContent = S.msg;
+  }
+  async function write(method, path, body) {
+    try {
+      await api(method, path, body);
+      say("");
+      await load();
+      return true;
+    } catch (e) {
+      say(e.message, "err");
+      showMessage();
+      return false;
+    }
+  }
+  async function submitAdd(form) {
+    var cat = form.dataset.cat;
+    var input = form.querySelector(".tasks-new");
+    var title = input.value.trim();
+    if (!title) { say("Type a task first.", "err"); showMessage(); input.focus(); return; }
+    S.drafts[cat] = "";
+    var ok = await write("POST", "/api/tasks", { title: title, category: cat });
+    if (!ok) S.drafts[cat] = input.value;
+  }
+  async function submitEdit(form) {
+    var id = form.dataset.id;
+    var due = form.querySelector(".te-due").value || null;
+    var ok = await write("PUT", "/api/tasks/" + id, {
+      title: form.querySelector(".te-title").value,
+      due_date: due,
+      category: form.querySelector(".te-cat").value,
+    });
+    if (!ok) return;
+    S.editing = null;
+    say("Task saved.", "ok");
+    render();
+  }
+  root.addEventListener("submit", function (e) {
+    e.preventDefault();
+    var form = e.target;
+    if (form.classList.contains("tasks-add")) submitAdd(form);
+    else if (form.classList.contains("tasks-edit")) submitEdit(form);
+  });
+  root.addEventListener("toggle", function (e) {
+    var details = e.target;
+    if (details.classList && details.classList.contains("tasks-done")) {
+      S.openDone[details.dataset.cat] = details.open;
+    }
+  }, true);
+  root.addEventListener("click", async function (e) {
+    var btn = e.target.closest("[data-act]");
+    if (!btn) return;
+    var act = btn.dataset.act;
+    var id = btn.dataset.id;
+    say("");
+    showMessage();
+    if (act === "tick") {
+      await write("PUT", "/api/tasks/" + id, { done: btn.checked });
+    } else if (act === "wip") {
+      var next = btn.getAttribute("aria-pressed") !== "true";
+      await write("PUT", "/api/tasks/" + id, { wip: next });
+    } else if (act === "edit") {
+      S.editing = Number(id);
+      render();
+      var field = root.querySelector(".tasks-edit .te-title");
+      if (field) field.focus();
+    } else if (act === "cancel") {
+      S.editing = null;
+      render();
+    } else if (act === "del") {
+      if (!window.confirm("Delete this task?")) return;
+      S.editing = null;
+      await write("DELETE", "/api/tasks/" + id);
+    } else if (act === "clear") {
+      var cat = btn.dataset.cat;
+      if (!window.confirm("Delete the done tasks in this list?")) return;
+      await write("DELETE", "/api/tasks/done?category=" + encodeURIComponent(cat));
+    }
+  });
+  window.addEventListener("pageshow", function (ev) { if (ev.persisted) load(); });
+  render();
+  load();
+})();
+"""
+
+
+def notes_page() -> bytes:
+    main = (
+        '<header class="head"><div><h1>Notes</h1>'
+        "<p>Searchable notes saved on this server. This page cannot place, cancel, start or stop a trade.</p>"
+        '</div></header><div id="notesRoot"><p class="notes-empty">Loading notes…</p></div>'
+    )
+    return document(
+        "Notes · Hummingbot",
+        "notes",
+        main,
+        refresh=False,
+        extra_css=NOTES_CSS,
+        extra_body="<script>" + NOTES_JS + "</script>",
+    )
+
+
+def tasks_page() -> bytes:
+    main = (
+        '<header class="head"><div><h1>Tasks</h1>'
+        "<p>Hummingbot and Duma tasks saved on this server. This page cannot place, cancel, start or stop a trade.</p>"
+        '</div></header><div id="tasksRoot"><p class="tasks-empty">Loading tasks…</p></div>'
+    )
+    return document(
+        "Tasks · Hummingbot",
+        "tasks",
+        main,
+        refresh=False,
+        extra_css=TASKS_CSS,
+        extra_body="<script>" + TASKS_JS + "</script>",
+    )
+
+
+def host_is_ours(host_header: object) -> bool:
+    """IP addresses and localhost pass; any other host name is refused (DNS rebinding)."""
+    host = str(host_header or "").strip().lower()
+    if not host:
+        return False
+    if host.startswith("["):
+        name, bracket, port = host[1:].partition("]")
+        if not bracket or (port and not port.startswith(":")):
+            return False
+    else:
+        try:
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            pass
+        name = host.partition(":")[0]
+    if not name:
+        return False
+    if name == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
+def _api_family(path: str) -> str | None:
+    parts = [p for p in path.split("/") if p]
+    if len(parts) >= 2 and parts[0] == "api" and parts[1] in {"notes", "tags", "tasks"}:
+        return parts[1]
+    return None
+
+
+def _api_call(method: str, path: str, query: dict, body: object) -> tuple[int, dict]:
+    family = _api_family(path)
+    if family == "notes":
+        return notes_handle(method, path, body)
+    if family == "tags":
+        return tags_handle(method, path, body)
+    return tasks_handle(method, path, query, body)
+
+
 def reset_page_cache() -> None:
     """Clear page snapshots and in-flight flags (tests)."""
     with PAGE_CACHE_LOCK:
@@ -3462,18 +5626,40 @@ TYPE_PATHS["/" + UNLABELED_SLUG] = UNLABELED_SLUG
 
 
 class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        path = self.path.split("?", 1)[0]
-        if path in {"/", "/index.html", "/dashboard"}:
-            self._send_html(serve_dashboard())
-            return
-        if path == "/accounts":
-            self._send_html(serve_accounts())
-            return
-        if path in TYPE_PATHS:
-            self._send_html(serve_type(TYPE_PATHS[path]))
-            return
-        self.send_error(404)
+    def _check_host(self) -> bool:
+        """Refuse a host name that is not an IP address or localhost on every route."""
+        if host_is_ours(self.headers.get("Host")):
+            return True
+        self._read_body()
+        self._send_json(
+            {"error": "unknown host name: open the page by its address or localhost"},
+            status=403,
+        )
+        return False
+
+    def _declares_json(self) -> bool:
+        raw = self.headers.get("Content-Type") or ""
+        ctype = raw.split(";")[0].strip().lower()
+        return ctype == "application/json"
+
+    def _read_body(self) -> bytes:
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            return b""
+        if length <= 0:
+            return b""
+        return self.rfile.read(length)
+
+    def _send_json(self, payload: dict, status: int = 200) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
 
     def _send_html(self, payload: bytes) -> None:
         self.send_response(200)
@@ -3481,19 +5667,83 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(payload)
 
+    def _serve_api_get(self, path: str) -> bool:
+        if _api_family(path) is None:
+            return False
+        query = parse_qs(urlsplit(self.path).query)
+        status, payload = _api_call("GET", path, query, None)
+        self._send_json(payload, status=status)
+        return True
+
+    def do_GET(self):
+        if not self._check_host():
+            return
+        path = url_path(self.path)
+        if path in {"/", "/index.html", "/dashboard"}:
+            self._send_html(serve_dashboard())
+            return
+        if path == "/accounts":
+            self._send_html(serve_accounts())
+            return
+        if path == "/notes":
+            self._send_html(notes_page())
+            return
+        if path == "/tasks":
+            self._send_html(tasks_page())
+            return
+        if path in TYPE_PATHS:
+            self._send_html(serve_type(TYPE_PATHS[path]))
+            return
+        if self._serve_api_get(path):
+            return
+        self.send_error(404)
+
+    def _handle_write(self, method: str) -> None:
+        if not self._check_host():
+            return
+        path = url_path(self.path)
+        family = _api_family(path)
+        if family is None:
+            self._read_body()
+            self._send_json({"error": "method not allowed"}, status=405)
+            return
+        if not self._declares_json():
+            self._read_body()
+            self._send_json({"error": "send Content-Type: application/json"}, status=415)
+            return
+        raw = self._read_body()
+        body = None
+        if method != "DELETE" and raw:
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self._send_json({"error": "body is not valid JSON"}, status=400)
+                return
+        query = parse_qs(urlsplit(self.path).query)
+        try:
+            status, payload = _api_call(method, path, query, body)
+        except Exception:
+            logger.exception("%s request failed: %s %s", family, method, path)
+            status, payload = 500, {"error": "%s unavailable" % family}
+        self._send_json(payload, status=status)
+
     def do_POST(self):
-        self.send_error(405)
+        self._handle_write("POST")
 
     def do_PUT(self):
-        self.send_error(405)
+        self._handle_write("PUT")
 
     def do_DELETE(self):
-        self.send_error(405)
+        self._handle_write("DELETE")
 
     def do_HEAD(self):
+        if not self._check_host():
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
@@ -3505,12 +5755,17 @@ class Handler(BaseHTTPRequestHandler):
         super().log_message("%s", message[:200])
 
 
+def url_path(target: str) -> str:
+    return target.split("?", 1)[0]
+
+
 def main() -> None:
     if HOST != "127.0.0.1":
         raise SystemExit("This page must stay on localhost.")
     # Warm both snapshots so the first browser hit is already served from memory.
     schedule_page_refresh("dashboard", force=True)
     schedule_page_refresh("accounts", force=True)
+    start_notes_backup_thread()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"listening http://{HOST}:{PORT}", flush=True)
     server.serve_forever()
