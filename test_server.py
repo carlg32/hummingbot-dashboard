@@ -628,6 +628,69 @@ class ActiveSettingsTest(unittest.TestCase):
         self.assertEqual(shown, "perp_state_once.py (conf_perp_state_lighter.yml)")
         self.assertEqual(legs, [("lighter_perpetual", "BNB-USDC")])
 
+    def mixed_bot(self, root: Path, logs: list[tuple[str, int]]) -> None:
+        """A container that has run both XEMM types and one spot sale."""
+        write_instance(
+            root,
+            scripts={
+                "conf_perp_xemm_bnb_grvt_lighter.yml": HB1_PERP_XEMM,
+                "conf_v2_with_controllers_spot_xemm.yml": MAIN_SPOT_XEMM,
+                "conf_sell_once.yml": "script_file_name: spot_market_once.py\nconnector_name: okx\ntrading_pair: ETH-USDT\n",
+            },
+            controllers={"conf_xemm_multiple_levels_sol.yml": MAIN_SPOT_XEMM_CONTROLLER},
+            logs=logs,
+        )
+
+    def test_a_typed_card_passes_over_a_newer_run_of_the_other_xemm_type(self):
+        perp, spot = "conf_perp_xemm_bnb_grvt_lighter.yml", "conf_v2_with_controllers_spot_xemm.yml"
+        for newest, older in ((perp, spot), (spot, perp)):
+            with self.subTest(newest=newest), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder) / "hummingbot"
+                self.mixed_bot(root, [(f"logs_{newest[:-4]}.log", 5), (f"logs_{older[:-4]}.log", 900)])
+                self.assertIn(perp, server.active_script(root, "perps-xemm")[0])
+                self.assertIn(spot, server.active_script(root, "spot-xemm")[0])
+                self.assertIn(newest, server.active_script(root)[0])  # no type: newest run
+
+    def test_a_typed_card_with_only_other_type_runs_stays_blank(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "hb1"
+            # The later spot sale is not a run either, so it must not fill the card.
+            self.mixed_bot(root, [("logs_conf_sell_once.log", 1), ("logs_conf_perp_xemm_bnb_grvt_lighter.log", 900)])
+            self.assertEqual(server.active_script(root, "spot-xemm"), ("", []))
+
+    def test_running_kind_follows_the_newest_log_and_ignores_one_offs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "hb1"
+            self.mixed_bot(root, [("logs_conf_v2_with_controllers_spot_xemm.log", 5)])
+            self.assertEqual(server.running_kind(root), "spot-xemm")
+            (root / "logs" / "logs_conf_sell_once.log").write_text("", encoding="utf-8")
+            self.assertEqual(server.running_kind(root), "")
+
+    def test_rows_show_the_labeled_type_when_stopped_and_the_real_type_when_running(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "hummingbot"
+            self.mixed_bot(
+                root,
+                [("logs_conf_v2_with_controllers_spot_xemm.log", 5), ("logs_conf_perp_xemm_bnb_grvt_lighter.log", 900)],
+            )
+            for note, style, script in (
+                ("bot program not started", "Perps XEMM", "conf_perp_xemm_bnb_grvt_lighter.yml"),
+                ("", "Spot XEMM", "conf_v2_with_controllers_spot_xemm.yml"),
+            ):
+                with (
+                    self.subTest(style=style),
+                    mock.patch.object(server, "api_get", lambda path: (200, [{"name": "hummingbot", "status": "running"}])),
+                    mock.patch.object(server, "load_labels", lambda: {"hummingbot": {"phase": "Live Run Test", "style": "Perps XEMM"}}),
+                    mock.patch.object(server, "load_account_labels", list),
+                    mock.patch.object(server, "load_run_summaries", dict),
+                    mock.patch.object(server, "instance_root", lambda name: root),
+                    mock.patch.object(server, "strategy_note", lambda name: note),
+                    mock.patch.object(server, "balances_for", lambda *args: {}),
+                ):
+                    rows, _note = server.build_rows()
+                self.assertEqual(rows[0]["style"], style)
+                self.assertIn(script, rows[0]["script"])
+
     def test_controller_venues_pair_with_their_own_pairs(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "hummingbot"
@@ -1205,6 +1268,18 @@ class RunSummaryTest(unittest.TestCase):
         self.assertEqual(hb1["run"], "Run 2 · since Dec 13, 9:32 PM")
         self.assertNotIn("live", hb1["run"])
 
+    def test_a_later_run_of_the_other_xemm_type_is_not_a_live_run(self):
+        self.write_hb1_trades()
+        for folder, body in HB1_RUN_SUMMARIES.items():
+            self.write_summary(folder, body)
+        make_trading_db(
+            self.hb1 / "data" / "conf_v2_with_controllers_spot_xemm_sol.sqlite",
+            [("binance", "SOL", "USDT", 1797300000000, "BUY", 54_920_000, 600_000, 0)],
+            [("t", 1797300000000)],
+        )
+
+        self.assertEqual(self.cards()["hb1"]["run"], "Run 2 · since Dec 13, 9:32 PM")
+
     def test_a_new_summary_replaces_the_live_count(self):
         self.write_hb1_trades(run2_close_in_close_out_files=True)
         self.write_summary("perp-xemm-bnb-grvt-lighter", HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter"])
@@ -1404,6 +1479,10 @@ class BalancesTest(unittest.TestCase):
         self.folder = Path(folder.name)
         self.password = self.folder / "password"
         self.password.write_text("hunter2\n", encoding="utf-8")
+        # Never the host's own labels file, whose types change with the real bots.
+        no_labels = mock.patch.object(server, "LABELS_PATH", self.folder / "no-labels.yml")
+        no_labels.start()
+        self.addCleanup(no_labels.stop)
 
     def fetch(self, bridge, container="hb1", connectors=HB1_LEGS, pairs=HB1_PAIRS, password=None):
         with mock.patch.object(server, "BRIDGE_PASSWORD", password or self.password), mock.patch.object(
@@ -3117,6 +3196,8 @@ class AccountLabelsTest(unittest.TestCase):
             }.get(path, (404, None))
 
         with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server, "LABELS_PATH", self.folder / "no-labels.yml"  # never the host's own file
+        ), mock.patch.object(
             server, "api_get", fake_api
         ), mock.patch.object(server, "instance_root", lambda name: root if name == "hb1" else None), mock.patch.object(
             server, "strategy_note", lambda name: "bot program not started"

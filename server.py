@@ -856,30 +856,56 @@ def perp_one_off(settings: Path) -> bool:
     return scalars.get("script_file_name", "").startswith("perp")
 
 
-def active_script(root: Path | None) -> tuple[str, list[tuple[str, str]]]:
+def strategy_kind(settings: str, script: str = "") -> str:
+    """The XEMM type a settings file belongs to, or "" when its names do not say."""
+    if "spot_xemm" in settings:
+        return "spot-xemm"
+    if "perp_xemm" in settings or script.startswith("perp_xemm"):
+        return "perps-xemm"
+    return ""
+
+
+def settings_kind(settings: Path) -> str:
+    scalars, _lists = simple_yaml(settings)
+    return strategy_kind(settings.name, scalars.get("script_file_name", ""))
+
+
+def settings_by_log(root: Path | None) -> list[Path]:
+    """The settings files this bot has run, most recent log first."""
     if root is None:
-        return "", []
+        return []
     scripts = root / "conf" / "scripts"
     logs = root / "logs"
-    if not scripts.is_dir():
-        return "", []
+    if not scripts.is_dir() or not logs.is_dir():
+        return []
     files = {path.name: path for path in scripts.glob("*.yml") if ".bak" not in path.name}
-    chosen = None
-    newest = None
-    if logs.is_dir():
-        ordered = sorted(logs.glob("logs_*.log"), key=lambda path: path.stat().st_mtime, reverse=True)
-        # One-off checks (scripts named *_once.py, such as a position read or a close)
-        # run between strategy runs on the same bot. The card describes the bot's
-        # strategy, so they are passed over unless nothing else has run.
-        for log in ordered:
-            candidate = log.name[len("logs_") : -len(".log")] + ".yml"
-            if candidate not in files:
-                continue
-            newest = newest or files[candidate]
-            if not one_off(files[candidate]):
-                chosen = files[candidate]
-                break
-    chosen = chosen or newest
+    ordered = sorted(logs.glob("logs_*.log"), key=lambda path: path.stat().st_mtime, reverse=True)
+    names = [log.name[len("logs_") : -len(".log")] + ".yml" for log in ordered]
+    return [files[name] for name in names if name in files]
+
+
+def running_kind(root: Path | None) -> str:
+    """The XEMM type a running bot is on now, or "" for a one-off or an unknown type."""
+    newest = next(iter(settings_by_log(root)), None)
+    return "" if newest is None or one_off(newest) else settings_kind(newest)
+
+
+def active_script(root: Path | None, slug: str = UNLABELED_SLUG) -> tuple[str, list[tuple[str, str]]]:
+    """The bot's newest strategy and its legs. A typed card passes its type as `slug`, and
+    a run of the other XEMM type is then passed over: a container can change type, and
+    its earlier runs stay in its folder."""
+    if root is None:
+        return "", []
+    # One-off checks (scripts named *_once.py, such as a position read or a close)
+    # run between strategy runs on the same bot. The card describes the bot's
+    # strategy, so they are passed over unless no strategy of any type has run.
+    ran = settings_by_log(root)
+    strategies = [settings for settings in ran if not one_off(settings)]
+    if slug == UNLABELED_SLUG:
+        matching = strategies
+    else:
+        matching = [settings for settings in strategies if settings_kind(settings) in {"", slug}]
+    chosen = next(iter(matching if strategies else ran), None)
     if chosen is None:
         return "", []
     legs, script_name = collect_markets(root / "conf", chosen)
@@ -1243,13 +1269,14 @@ def load_run_summaries() -> dict[tuple[str, str], list[dict]]:
     return groups
 
 
-def live_run(root: Path, end_ms: int) -> dict | None:
+def live_run(root: Path, end_ms: int, kind: str = "") -> dict | None:
     """Fills recorded after the newest reviewed run ended, or None when there are none.
 
     Every trade file in the container's data folder counts, close-outs included, chosen
     by time and not by whether its settings file is still in conf/scripts. end_utc is
     written to the second, so a fill inside that second belongs to the reviewed run.
     One-off connector-test files (*_once.sqlite) are left out: a test order is not a run.
+    So are files of the other XEMM type when `kind` names the card's own.
     """
     data = root / "data"
     if not data.is_dir():
@@ -1260,6 +1287,8 @@ def live_run(root: Path, end_ms: int) -> dict | None:
         if not SQLITE_NAME_RE.fullmatch(path.name):
             continue
         if ONE_OFF_TRADE_FILE_RE.search(path.name):
+            continue
+        if kind and strategy_kind(path.name) not in {"", kind}:
             continue
         reading = cached_trade_file(path)
         if reading is not None:
@@ -1284,7 +1313,7 @@ def run_trading(root: Path | None, container: str, settings: str, groups: dict) 
     latest = runs[0]
     if root is not None and latest["end"] is not None:
         try:
-            live = live_run(root, latest["end"])
+            live = live_run(root, latest["end"], strategy_kind(stem))
         except Exception as exc:  # a locked or damaged file costs the live count, not the strip
             logger.warning("live run fills unavailable for %s: %s", container, type(exc).__name__)
             return {**latest, "state": "summary", "previous": runs, "live_unavailable": True}
@@ -2309,10 +2338,14 @@ def build_rows() -> tuple[list[dict], str]:
         name = short(item.get("name"))
         phase, style = label_for(name, labels)
         root = instance_root(name)
-        script, legs = active_script(root)
+        note = strategy_note(name)
+        # A running bot is listed by what it runs, so an outdated label never hides it.
+        now_running = "" if note else running_kind(root)
+        if now_running and bot_type(style) != UNLABELED_SLUG:
+            style = BOT_TYPE_NAMES[now_running]
+        script, legs = active_script(root, bot_type(style))
         if bot_type(style) == "btc-spot-directional":
             legs = traded_venue(legs)
-        note = strategy_note(name)
         settings = settings_name(script)
         trading = run_trading(root, name, settings, summaries) or trading_summary(root, settings)
         return {
@@ -2906,7 +2939,7 @@ def standby_card(rows: list[dict]) -> str:
     return (
         '<section class="standby" aria-label="Bots on Standby">'
         f'<div class="sb-head"><h2>Bots on Standby</h2><span class="count">{len(rows)}</span></div>'
-        "<p>Running, but no script, venue, pair or venue account was found.</p>"
+        "<p>The container is up, but no strategy of this type was found on it.</p>"
         f"<ul>{names}</ul></section>"
     )
 
