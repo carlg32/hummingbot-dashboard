@@ -92,17 +92,34 @@ Intents:
 - Port the live perps one-off rule: a card without a run summary still counts later
   perps one-off runs (perp_*_once.py close-outs), but no longer counts spot one-off runs
   (spot_market_once.py seeds and leftover sells), which move inventory, not the strategy.
+- HUD-87 captain's ask (approved on HUD-88, no sign-in): the rail gains Notes (/notes)
+  and Tasks (/tasks) after Accounts behind a thin divider, with cg-dashboard's icons, on
+  every page and the phone top bar. Tasks has two fixed cards, Hummingbot then Duma, with
+  open count, an add row that clears, dated tasks earliest first then undated newest
+  first, Overdue/Today/date chips by Manila date, a WIP toggle, Edit, Delete confirm, and
+  a Done section with Clear done. Notes is one grid with live word and #tag search, the
+  / key, tag chips, Manage tags (add, rename, merge, delete), New note on n, title/body/
+  tags/pin, Ctrl+Enter save, Escape asking before dropping edits, Pinned and Others, and
+  a remembered 2/4 column switch. Notes, tags, note_tags and tasks live in data/notes.db
+  beside server.py (path changeable in tests), mode 600, with a daily Manila-date backup
+  keeping 14. Only /api/notes, /api/tags and /api/tasks take POST/PUT/DELETE with
+  Content-Type: application/json (else 415); other writes stay 405; a host name other
+  than an IP or localhost gets 403 on every route; JSON answers are no-store. Notes and
+  Tasks do not meta-refresh, and no sign-in is added.
 """
 
+import http.client
 import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import Path
@@ -1703,6 +1720,7 @@ class ShellParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.nav = []
+        self.rail_sequence = []
         self.tabs = []
         self.accounts = []
         self.title = ""
@@ -1722,7 +1740,10 @@ class ShellParser(HTMLParser):
         self.stack.append((tag, classes, attributes))
         if tag == "title":
             self.in_title = True
+        if self.inside_rail() and tag == "span" and "rail-divider" in classes:
+            self.rail_sequence.append("divider")
         if tag == "a" and self.inside_rail():
+            self.rail_sequence.append("a:" + (attributes.get("href") or ""))
             self.nav.append(
                 {
                     "href": attributes.get("href") or "",
@@ -1890,6 +1911,8 @@ class RailAndAccountsTest(unittest.TestCase):
                 ("/", "Dashboard", True, True),
                 ("/perps-xemm", "Bots", False, True),
                 ("/accounts", "Accounts", False, True),
+                ("/notes", "Notes", False, True),
+                ("/tasks", "Tasks", False, True),
             ],
         )
         self.assertTrue(all(item["title"] for item in shell.nav))
@@ -1910,6 +1933,8 @@ class RailAndAccountsTest(unittest.TestCase):
                 ("/", "Dashboard", False, True),
                 ("/perps-xemm", "Bots", False, True),
                 ("/accounts", "Accounts", True, True),
+                ("/notes", "Notes", False, True),
+                ("/tasks", "Tasks", False, True),
             ],
         )
         self.assertIn("Accounts", shell.title)
@@ -3962,6 +3987,8 @@ class DashboardAndTypePagesTest(unittest.TestCase):
                 ("/", "Dashboard", False, True),
                 ("/perps-xemm", "Bots", True, True),
                 ("/accounts", "Accounts", False, True),
+                ("/notes", "Notes", False, True),
+                ("/tasks", "Tasks", False, True),
             ],
         )
         self.assertIn(WALLET, perps_html.decode())
@@ -4105,6 +4132,8 @@ class DashboardAndTypePagesTest(unittest.TestCase):
                 ("/", "Dashboard", False, True),
                 ("/perps-xemm", "Bots", True, True),
                 ("/accounts", "Accounts", False, True),
+                ("/notes", "Notes", False, True),
+                ("/tasks", "Tasks", False, True),
             ],
         )
         self.assertEqual(
@@ -4204,6 +4233,472 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         self.assertEqual(clean(tiles["Total balance"]["value"]), "Loading")
         self.assertEqual(clean(tiles["Accounts"]["value"]), "Loading")
         self.assertEqual(dash.stats["Running"], "5")
+
+
+class NotesTasksTest(unittest.TestCase):
+    """HUD-87: Notes and Tasks pages, data/notes.db and its backup, and the write guard."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.db_path = self.folder / "data" / "notes.db"
+        patcher = mock.patch.object(server, "NOTES_DB_PATH", self.db_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        server._NOTES_DB_READY.clear()
+        self.addCleanup(server._NOTES_DB_READY.clear)
+
+    def test_rail_has_five_items_behind_a_divider_on_every_page_and_phone_bar(self):
+        pages = {
+            "dashboard": (server.page([], []), "Dashboard"),
+            "bots": (server.type_page("spot-xemm", [], ""), "Bots"),
+            "accounts": (server.accounts_page([], ""), "Accounts"),
+            "notes": (server.notes_page(), "Notes"),
+            "tasks": (server.tasks_page(), "Tasks"),
+        }
+        expected_nav = [
+            ("/", "Dashboard", True),
+            ("/perps-xemm", "Bots", True),
+            ("/accounts", "Accounts", True),
+            ("/notes", "Notes", True),
+            ("/tasks", "Tasks", True),
+        ]
+        for name, (payload, current_label) in pages.items():
+            with self.subTest(page=name):
+                html = payload.decode()
+                shell = parse_shell(payload)
+                self.assertEqual(
+                    [(item["href"], item["label"], item["has_svg"]) for item in shell.nav],
+                    expected_nav,
+                )
+                self.assertEqual([item["label"] for item in shell.nav if item["current"]], [current_label])
+                self.assertTrue(all(item["title"] for item in shell.nav))
+                self.assertEqual(
+                    shell.rail_sequence,
+                    ["a:/", "a:/perps-xemm", "a:/accounts", "divider", "a:/notes", "a:/tasks"],
+                )
+                # The same rail is the phone top bar.
+                self.assertIn("@media (max-width: 720px)", html)
+                self.assertIn(".rail-divider", html)
+        notes_html = server.notes_page().decode()
+        tasks_html = server.tasks_page().decode()
+        self.assertIn('M6 3h9l4 4v14H6z', notes_html)
+        self.assertIn('M7.5 10l1.5 1.5L12 8.5', tasks_html)
+
+    def test_notes_and_tasks_pages_do_not_meta_refresh_and_keep_sign_in_off(self):
+        notes_html = server.notes_page().decode()
+        tasks_html = server.tasks_page().decode()
+        for html in (notes_html, tasks_html):
+            self.assertNotIn('http-equiv="refresh"', html)
+            self.assertIn("/notes", html)
+            self.assertIn("/tasks", html)
+        self.assertIn("Search notes", notes_html)
+        self.assertIn("Hummingbot", tasks_html)
+        self.assertIn('http-equiv="refresh" content="600"', server.page([], []).decode())
+        self.assertNotIn("signin", notes_html.lower())
+        self.assertNotIn("password", notes_html.lower())
+
+    def test_default_db_path_is_beside_server_and_schema_matches_cg_dashboard(self):
+        self.assertEqual(
+            server.DEFAULT_NOTES_DB_PATH,
+            Path(server.__file__).resolve().parent / "data" / "notes.db",
+        )
+        status, note = server.create_note({"title": "Schema", "body": "x", "tags": ["alpha"]})
+        self.assertEqual(status, 201)
+        status, _ = server.create_tag({"name": "standalone"})
+        self.assertEqual(status, 201)
+        status, _ = server.create_task({"title": "Task", "category": "hummingbot"})
+        self.assertEqual(status, 201)
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            def cols(table):
+                return [row[1] for row in conn.execute("PRAGMA table_info(%s)" % table).fetchall()]
+
+            self.assertEqual(cols("notes"), ["id", "title", "body", "pinned", "created_at", "updated_at"])
+            self.assertEqual(cols("tags"), ["id", "name", "created_at"])
+            self.assertEqual(cols("note_tags"), ["note_id", "tag_id"])
+            self.assertEqual(
+                cols("tasks"),
+                ["id", "title", "category", "due_date", "done", "done_at", "wip",
+                 "created_at", "updated_at"],
+            )
+        finally:
+            conn.close()
+
+    def test_db_file_is_mode_600(self):
+        conn = server.notes_db_connect()
+        conn.close()
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(self.db_path).st_mode), 0o600)
+        with mock.patch.object(server.os, "chmod") as chmod:
+            conn = server.notes_db_connect()
+            conn.close()
+        chmod.assert_any_call(str(self.db_path), 0o600)
+
+    def test_daily_backup_uses_manila_date_once_a_day_and_keeps_newest_14(self):
+        status, note = server.create_note({"title": "Backed up", "body": "kept"})
+        self.assertEqual(status, 201)
+        first = server.notes_backup_daily(now=datetime(2026, 1, 1, 16, 30, tzinfo=timezone.utc))
+        self.assertIsNotNone(first)
+        self.assertEqual(first.name, "notes-2026-01-02.db")
+        self.assertIsNone(
+            server.notes_backup_daily(now=datetime(2026, 1, 1, 17, 0, tzinfo=timezone.utc))
+        )
+        for day in range(2, 19):
+            now = datetime(2026, 1, day, 16, 30, tzinfo=timezone.utc)
+            made = server.notes_backup_daily(now=now)
+            self.assertIsNotNone(made)
+            self.assertEqual(made.name, "notes-2026-01-%02d.db" % (day + 1))
+        folder = self.db_path.parent / "backups"
+        backups = sorted(p.name for p in folder.iterdir() if p.name.endswith(".db"))
+        self.assertEqual(len(backups), 14)
+        self.assertEqual(backups[0], "notes-2026-01-06.db")
+        self.assertEqual(backups[-1], "notes-2026-01-19.db")
+        self.assertFalse(any(p.name.endswith(".part") for p in folder.iterdir()))
+        conn = sqlite3.connect(str(folder / backups[-1]))
+        try:
+            row = conn.execute("SELECT title, body FROM notes").fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row, ("Backed up", "kept"))
+
+    def test_notes_crud_tag_normalization_limits_and_merge(self):
+        status, note = server.create_note(
+            {"title": "First", "body": "Body", "tags": ["#Work", "alpha", "alpha"], "pinned": True}
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(note["tags"], ["alpha", "work"])
+        self.assertTrue(note["pinned"])
+        status, second = server.create_note({"title": "Second", "body": "More"})
+        self.assertEqual(status, 201)
+        notes = server.list_notes()
+        self.assertEqual([n["title"] for n in notes], ["First", "Second"])
+
+        # Pinning alone does not rewrite updated_at.
+        status, pinned = server.update_note(second["id"], {"pinned": True})
+        self.assertEqual(status, 200)
+        self.assertTrue(pinned["pinned"])
+        self.assertEqual(pinned["updated_at"], second["updated_at"])
+
+        bad_bodies = [
+            {"title": "x" * 201},
+            {"body": "x" * 100001},
+            {"title": "x", "tags": ["a"] * 11},
+            {"title": "x", "tags": ["bad!"]},
+            {"title": "x", "tags": "not-a-list"},
+            {"title": 5},
+            {"pinned": "yes"},
+            {},
+            {"title": "   ", "body": "  "},
+        ]
+        for body in bad_bodies:
+            with self.subTest(body=str(body)[:60]):
+                self.assertEqual(server.create_note(body)[0], 400)
+        self.assertEqual(server.update_note(note["id"], {"title": " ", "body": ""})[0], 400)
+        self.assertEqual(server.update_note(99999, {"title": "x"})[0], 404)
+
+        status, standalone = server.create_tag({"name": "#Beta"})
+        self.assertEqual(status, 201)
+        self.assertEqual(standalone["tag"]["name"], "beta")
+        self.assertEqual(server.create_tag({"name": "beta"})[0], 409)
+        self.assertEqual(server.create_tag({"name": "bad!"})[0], 400)
+        beta_id = standalone["tag"]["id"]
+        status, updated = server.update_note(note["id"], {"tags": ["alpha", "beta", "work"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(updated["tags"], ["alpha", "beta", "work"])
+        status, updated_second = server.update_note(second["id"], {"tags": ["beta"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(updated_second["tags"], ["beta"])
+
+        # Renaming onto an existing tag merges the links and removes the old tag.
+        status, merged = server.rename_tag(beta_id, {"name": "alpha"})
+        self.assertEqual(status, 200)
+        self.assertTrue(merged["merged"])
+        self.assertEqual(merged["tag"]["name"], "alpha")
+        self.assertEqual(merged["tag"]["count"], 2)
+        self.assertEqual([t["name"] for t in server.list_tags()], ["alpha", "work"])
+        self.assertEqual(server.create_tag({"name": "gamma"})[0], 201)
+        gamma = [t for t in server.list_tags() if t["name"] == "gamma"][0]
+        status, renamed = server.rename_tag(gamma["id"], {"name": "delta"})
+        self.assertEqual(status, 200)
+        self.assertFalse(renamed["merged"])
+        self.assertEqual(renamed["tag"]["name"], "delta")
+        status, deleted_tag = server.delete_tag(gamma["id"])
+        self.assertEqual(status, 200)
+        self.assertEqual(server.delete_tag(gamma["id"])[0], 404)
+        self.assertIn(note["id"], [n["id"] for n in server.list_notes()])
+        self.assertEqual(server.rename_tag(99999, {"name": "nope"})[0], 404)
+
+        status, deleted = server.delete_note(note["id"])
+        self.assertEqual((status, deleted), (200, {"deleted": note["id"]}))
+        self.assertEqual(server.delete_note(note["id"])[0], 404)
+        self.assertNotIn(note["id"], [n["id"] for n in server.list_notes()])
+
+    def test_tasks_ordering_wip_edit_done_and_clear_done(self):
+        def add(title, category="hummingbot", due=None, created="2026-12-23 10:00:00"):
+            body = {"title": title, "category": category}
+            if due is not None:
+                body["due_date"] = due
+            with mock.patch.object(server, "utc_now", return_value=created):
+                status, payload = server.create_task(body)
+            self.assertEqual(status, 201, payload)
+            return payload["task"]
+
+        dated_late = add("Dated late", due="2026-12-25", created="2026-12-23 10:00:00")
+        dated_early = add("Dated early", due="2026-12-24", created="2026-12-23 11:00:00")
+        undated_old = add("Undated old", created="2026-12-23 09:00:00")
+        undated_new = add("Undated new", created="2026-12-23 12:00:00")
+        duma_task = add("Duma thing", category="duma", created="2026-12-23 13:00:00")
+        self.assertEqual(dated_late["title"], "Dated late")
+        self.assertEqual(duma_task["category"], "duma")
+        self.assertEqual(
+            [t["id"] for t in server.list_tasks()],
+            [dated_early["id"], dated_late["id"], duma_task["id"], undated_new["id"], undated_old["id"]],
+        )
+
+        for body in (
+            {"title": "x", "category": "personal"},
+            {"title": "x", "category": "work"},
+            {"title": "x", "category": "hummingbot", "due_date": "2026-02-30"},
+            {"title": "x", "category": "hummingbot", "due_date": "20261224"},
+            {"title": "   ", "category": "hummingbot"},
+            {"title": "x" * 201, "category": "duma"},
+            "not a dict",
+        ):
+            with self.subTest(body=str(body)[:60]):
+                self.assertEqual(server.create_task(body)[0], 400)
+        self.assertEqual(server.update_task(99999, {"title": "x"})[0], 404)
+        self.assertEqual(server.update_task(dated_late["id"], {"done": "yes"})[0], 400)
+        self.assertEqual(server.update_task(dated_late["id"], {"wip": 1})[0], 400)
+        self.assertEqual(server.update_task(dated_late["id"], {"category": "work"})[0], 400)
+
+        # Ticking sets done_at and moves a task into Done newest first.
+        with mock.patch.object(server, "utc_now", return_value="2026-12-23 15:00:00"):
+            status, done_early = server.update_task(dated_early["id"], {"done": True})
+        self.assertEqual(status, 200)
+        self.assertTrue(done_early["task"]["done"])
+        self.assertEqual(done_early["task"]["done_at"], "2026-12-23 15:00:00")
+        with mock.patch.object(server, "utc_now", return_value="2026-12-23 16:00:00"):
+            status, done_duma = server.update_task(duma_task["id"], {"done": True})
+        self.assertEqual(done_duma["task"]["done_at"], "2026-12-23 16:00:00")
+        # A body that changes nothing keeps the row as it was.
+        status, same = server.update_task(dated_late["id"], {"title": "Dated late"})
+        self.assertEqual(status, 200)
+        self.assertEqual(same["task"]["updated_at"], dated_late["updated_at"])
+        self.assertEqual(
+            [t["id"] for t in server.list_tasks()],
+            [dated_late["id"], undated_new["id"], undated_old["id"], duma_task["id"], dated_early["id"]],
+        )
+        with mock.patch.object(server, "utc_now", return_value="2026-12-23 17:00:00"):
+            status, reopened = server.update_task(duma_task["id"], {"done": False})
+        self.assertIsNone(reopened["task"]["done_at"])
+        self.assertFalse(reopened["task"]["done"])
+
+        # WIP toggles on and off.
+        with mock.patch.object(server, "utc_now", return_value="2026-12-23 18:00:00"):
+            status, wip_on = server.update_task(dated_late["id"], {"wip": True})
+        self.assertTrue(wip_on["task"]["wip"])
+        with mock.patch.object(server, "utc_now", return_value="2026-12-23 18:05:00"):
+            status, wip_off = server.update_task(dated_late["id"], {"wip": False})
+        self.assertFalse(wip_off["task"]["wip"])
+
+        # Edit title, due date and list together.
+        status, edited = server.update_task(
+            dated_late["id"],
+            {"title": "Moved", "due_date": "2026-12-20", "category": "duma"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(edited["task"]["title"], "Moved")
+        self.assertEqual(edited["task"]["due_date"], "2026-12-20")
+        self.assertEqual(edited["task"]["category"], "duma")
+        status, cleared_due = server.update_task(dated_late["id"], {"due_date": None})
+        self.assertIsNone(cleared_due["task"]["due_date"])
+
+        # Clear done is per list; other lists keep their done rows.
+        status, cleared = server.clear_done_tasks("hummingbot")
+        self.assertEqual((status, cleared), (200, {"cleared": 1}))
+        self.assertNotIn(dated_early["id"], [t["id"] for t in server.list_tasks()])
+        self.assertIn(duma_task["id"], [t["id"] for t in server.list_tasks()])
+        status, deleted = server.delete_task(undated_old["id"])
+        self.assertEqual((status, deleted), (200, {"deleted": undated_old["id"]}))
+        self.assertEqual(server.delete_task(undated_old["id"])[0], 404)
+
+    def test_host_guard_passes_ips_and_localhost_only(self):
+        for host in ("127.0.0.1", "127.0.0.1:18092", "localhost", "LOCALHOST:8091",
+                     "10.0.0.5:80", "[::1]:18092", "::1"):
+            with self.subTest(host=host):
+                self.assertTrue(server.host_is_ours(host))
+        for host in ("evil.example", "example.com:8091", "", None, "[::1", "local host"):
+            with self.subTest(host=host):
+                self.assertFalse(server.host_is_ours(host))
+
+    def test_http_guard_routes_and_no_store_json(self):
+        server.PAGE_STATE["dashboard"]["rows"] = []
+        server.PAGE_STATE["dashboard"]["problem"] = ""
+        server.PAGE_STATE["dashboard"]["built_at"] = time.monotonic()
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(stop)
+
+        def send(method, path, payload=None, content_type=None, host=None):
+            headers = {"Host": host if host is not None else "127.0.0.1:%d" % port}
+            data = None
+            if payload is not None:
+                if isinstance(payload, (bytes, bytearray)):
+                    data = bytes(payload)
+                elif isinstance(payload, str):
+                    data = payload.encode("utf-8")
+                else:
+                    data = json.dumps(payload).encode("utf-8")
+            if content_type is not None:
+                headers["Content-Type"] = content_type
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request(method, path, body=data, headers=headers)
+                res = conn.getresponse()
+                body = res.read()
+                return res.status, {k.lower(): v for k, v in res.getheaders()}, body
+            finally:
+                conn.close()
+
+        with mock.patch.object(server, "schedule_page_refresh"):
+            # Pages and API reads pass from loopback and localhost without sign-in.
+            for path in ("/", "/notes", "/tasks"):
+                status, headers, body = send("GET", path)
+                self.assertEqual(status, 200, path)
+                self.assertEqual(headers.get("content-type"), "text/html; charset=utf-8")
+                if path in ("/notes", "/tasks"):
+                    self.assertNotIn(b'http-equiv="refresh"', body)
+            status, headers, body = send("GET", "/api/notes")
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("cache-control"), "no-store")
+            self.assertTrue(headers.get("content-type", "").startswith("application/json"))
+            self.assertEqual(json.loads(body), {"notes": [], "tags": []})
+            status, headers, body = send("GET", "/api/tasks")
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("cache-control"), "no-store")
+            self.assertEqual(json.loads(body), {"tasks": [], "categories": ["hummingbot", "duma"]})
+            self.assertEqual(send("GET", "/notes", host="localhost:%d" % port)[0], 200)
+
+            # A host name that is not an IP or localhost is refused on every route.
+            for method, path, payload, ctype in (
+                ("GET", "/", None, None),
+                ("GET", "/notes", None, None),
+                ("GET", "/tasks", None, None),
+                ("GET", "/accounts", None, None),
+                ("GET", "/api/notes", None, None),
+                ("GET", "/api/tasks", None, None),
+                ("GET", "/api/tags", None, None),
+                ("GET", "/missing", None, None),
+                ("HEAD", "/", None, None),
+                ("POST", "/api/notes", {"title": "x"}, "application/json"),
+                ("POST", "/api/tasks", {"title": "x", "category": "duma"}, "application/json"),
+                ("POST", "/", {"x": 1}, "application/json"),
+                ("DELETE", "/api/notes/1", None, "application/json"),
+            ):
+                with self.subTest(method=method, path=path):
+                    status, headers, _ = send(method, path, payload, ctype, host="evil.example")
+                    self.assertEqual(status, 403)
+                    self.assertEqual(headers.get("cache-control"), "no-store")
+            self.assertEqual(server.list_notes(), [])
+            self.assertEqual(server.list_tasks(), [])
+
+            # API writes require Content-Type: application/json (else 415).
+            for method, path, payload in (
+                ("POST", "/api/notes", {"title": "x"}),
+                ("POST", "/api/tags", {"name": "x"}),
+                ("POST", "/api/tasks", {"title": "x", "category": "duma"}),
+                ("PUT", "/api/notes/1", {"title": "x"}),
+                ("PUT", "/api/tags/1", {"name": "x"}),
+                ("PUT", "/api/tasks/1", {"title": "x"}),
+                ("DELETE", "/api/notes/1", None),
+                ("DELETE", "/api/tags/1", None),
+                ("DELETE", "/api/tasks/1", None),
+                ("DELETE", "/api/tasks/done?category=duma", None),
+            ):
+                for ctype in (None, "text/plain", "application/x-www-form-urlencoded"):
+                    with self.subTest(method=method, path=path, ctype=ctype):
+                        status, headers, _ = send(method, path, payload, ctype)
+                        self.assertEqual(status, 415)
+                        self.assertEqual(headers.get("cache-control"), "no-store")
+            self.assertEqual(server.list_notes(), [])
+            self.assertEqual(server.list_tasks(), [])
+            self.assertEqual(server.list_tags(), [])
+
+            # Writes outside the three API families stay 405.
+            for method, path, ctype in (
+                ("POST", "/", "application/json"),
+                ("POST", "/accounts", "application/json"),
+                ("POST", "/notes", "application/json"),
+                ("PUT", "/tasks", "application/json"),
+                ("DELETE", "/", "application/json"),
+                ("POST", "/api/unknown", "application/json"),
+                ("POST", "/api/notes/1", "application/json"),
+                ("PUT", "/api/tasks/done", "application/json"),
+                ("POST", "/accounts", "text/plain"),
+            ):
+                with self.subTest(method=method, path=path, ctype=ctype):
+                    status, _, _ = send(method, path, {"x": 1}, ctype)
+                    self.assertEqual(status, 405)
+
+            # JSON writes work through their routes.
+            status, headers, body = send(
+                "POST", "/api/notes", {"title": "Via HTTP", "tags": ["#Tag"]}, "application/json"
+            )
+            self.assertEqual(status, 201)
+            self.assertEqual(headers.get("cache-control"), "no-store")
+            note = json.loads(body)
+            self.assertEqual(note["title"], "Via HTTP")
+            self.assertEqual(note["tags"], ["tag"])
+            status, _, body = send(
+                "PUT", "/api/notes/%d" % note["id"], {"pinned": True}, "application/json"
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(body)["pinned"])
+            status, _, _ = send("DELETE", "/api/notes/%d" % note["id"], None, "application/json")
+            self.assertEqual(status, 200)
+
+            status, _, body = send("POST", "/api/tags", {"name": "separate"}, "application/json")
+            self.assertEqual(status, 201)
+            tag_id = json.loads(body)["tag"]["id"]
+            status, _, body = send("PUT", "/api/tags/%d" % tag_id, {"name": "renamed"}, "application/json")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["tag"]["name"], "renamed")
+            status, _, _ = send("DELETE", "/api/tags/%d" % tag_id, None, "application/json")
+            self.assertEqual(status, 200)
+
+            status, _, body = send(
+                "POST", "/api/tasks", {"title": "From HTTP", "category": "hummingbot"}, "application/json"
+            )
+            self.assertEqual(status, 201)
+            task_id = json.loads(body)["task"]["id"]
+            status, _, body = send(
+                "PUT", "/api/tasks/%d" % task_id, {"done": True, "wip": False}, "application/json"
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(body)["task"]["done"])
+            status, _, body = send(
+                "DELETE", "/api/tasks/done?category=hummingbot", None, "application/json"
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), {"cleared": 1})
+            status, _, _ = send(
+                "DELETE", "/api/tasks/done?category=personal", None, "application/json"
+            )
+            self.assertEqual(status, 400)
+
+            # Malformed JSON with the right type is a 400.
+            status, _, _ = send("POST", "/api/notes", b"{not json", "application/json")
+            self.assertEqual(status, 400)
 
 
 if __name__ == "__main__":
