@@ -44,6 +44,16 @@ LABELS_PATH = Path("/var/lib/openbot/bot-labels.yml")
 # Account labels are a separate schema-1 file maintained by labelctl.py; the page only reads it.
 ACCOUNT_LABELS_PATH = Path("/var/lib/openbot/account-labels/labels.yml")
 WALLET_BALANCES_PATH = ACCOUNT_LABELS_PATH.with_name("wallet-balances.json")
+# BTC Spot Directional cards read the controller's state file and daily candles, both
+# read-only. Candles are cached for the same ten-minute window as balances.
+BTC_CANDLES_TTL = 600.0
+BTC_BINANCE_KLINES_URL = (
+    "https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=370"
+)
+BTC_RANGES = (("30d", "30D", 30), ("90d", "90D", 90), ("1y", "1Y", 365))
+BTC_CANDLES_CACHE: dict = {}
+BTC_CANDLES_LOCK = threading.Lock()
+
 HIDE = {"hummingbot-api", "hummingbot-postgres", "hummingbot-broker"}
 ORDER = ["hb1", "hb2", "hb3", "hb4", "hb5", "hb6", "hummingbot"]
 PHASES = {"Initial Connector Test", "Live Run Test", "Production Run", "Unlabeled"}
@@ -2286,6 +2296,314 @@ def extra_bot_runs(existing: set[str]) -> list[dict]:
     return rows
 
 
+def btc_yaml_values(path: Path) -> dict[str, str]:
+    """Flat top-level scalar text from a controller YAML, comments stripped.
+
+    The controller file holds plain scalars and inline lists only; values stay text here
+    and each reader parses just the fields it needs, so an odd value never raises.
+    """
+    values: dict[str, str] = {}
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return values
+    for raw in lines:
+        line = raw.split("#", 1)[0].rstrip()
+        if not line or line[0].isspace() or line.startswith("-") or ":" not in line:
+            continue
+        key, _sep, value = line.partition(":")
+        key = key.strip()
+        if key and not secretish(key):
+            values[key] = clean_value(value)
+    return values
+
+
+def btc_bool(value: object, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = str(value or "").strip().lower()
+    if text in {"true", "yes", "on", "1"}:
+        return True
+    if text in {"false", "no", "off", "0"}:
+        return False
+    return default
+
+
+def btc_float(value: object) -> float | None:
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def btc_float_list(value: object) -> list[float]:
+    text = str(value or "").strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    found: list[float] = []
+    for part in text.split(","):
+        number = btc_float(part)
+        if number is not None:
+            found.append(number)
+    return found
+
+
+def btc_controller_config(root: Path | None, shown_script: str) -> dict | None:
+    """The BTC controller's settings from the bot's own conf folder, read only."""
+    if root is None:
+        return None
+    settings = settings_name(shown_script)
+    if not settings:
+        return None
+    settings_path = root / "conf" / "scripts" / Path(settings).name
+    if not settings_path.is_file():
+        return None
+    try:
+        _scalars, lists = simple_yaml(settings_path)
+    except OSError:
+        return None
+    names = [
+        Path(name).name
+        for name in lists.get("controllers_config", [])
+        if name.endswith((".yml", ".yaml")) and "/" not in name and ".." not in name
+    ]
+    if not names:
+        return None
+    controller_path = root / "conf" / "controllers" / names[0]
+    raw = btc_yaml_values(controller_path)
+    if not raw:
+        return None
+    return {
+        "name": names[0],
+        "dry_run": btc_bool(raw.get("dry_run"), False),
+        "starting_btc": btc_float(raw.get("starting_btc")),
+        "slices": btc_float_list(raw.get("slices")),
+        "round_enabled": btc_bool(raw.get("round_enabled"), False),
+        "round_step": btc_float(raw.get("round_step")) or 0.0,
+        "round_sell_below": btc_float_list(raw.get("round_sell_below")),
+        "round_buy_below": btc_float_list(raw.get("round_buy_below")),
+        "round_stop_pct": btc_float(raw.get("round_stop_pct")),
+        "run_stop_pct": btc_float(raw.get("run_stop_pct")),
+        "candle_sell": btc_bool(raw.get("candle_sell"), False),
+        "candle_buy_back": btc_bool(raw.get("candle_buy_back"), False),
+        "rally_enabled": btc_bool(raw.get("rally_enabled"), False),
+        "dump_enabled": btc_bool(raw.get("dump_enabled"), False),
+        "state_file": raw.get("state_file") or "",
+        "connector_name": raw.get("connector_name") or "",
+        "trading_pair": raw.get("trading_pair") or "",
+    }
+
+
+def btc_state_path(root: Path, config: dict | None) -> Path | None:
+    """The controller's state file inside its own instance folder, or None."""
+    raw = (config or {}).get("state_file") or "/home/hummingbot/data/btc_manager_state.json"
+    text = str(raw).strip()
+    prefix = "/home/hummingbot/"
+    if text.startswith(prefix):
+        relative = text[len(prefix) :]
+    elif text.startswith("/"):
+        relative = "data/btc_manager_state.json"
+    else:
+        relative = text or "data/btc_manager_state.json"
+    parts = [part for part in relative.split("/") if part]
+    if not parts or any(part in {".", ".."} for part in parts):
+        return None
+    candidate = root.joinpath(*parts)
+    try:
+        resolved_root = root.resolve()
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    if resolved_root not in resolved.parents:
+        return None
+    return candidate
+
+
+def read_btc_state(root: Path | None, config: dict | None) -> dict | None:
+    """The controller's saved state, or None when missing, unreadable or not an object."""
+    if root is None:
+        return None
+    path = btc_state_path(root, config)
+    if path is None or not path.is_file():
+        return None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw_lots = parsed.get("lots")
+    raw_trades = parsed.get("trades")
+    lots = [lot for lot in raw_lots if isinstance(lot, dict)] if isinstance(raw_lots, list) else []
+    trades = [row for row in raw_trades if isinstance(row, dict)] if isinstance(raw_trades, list) else []
+    round_off = parsed.get("round_off") if isinstance(parsed.get("round_off"), dict) else {}
+    return {
+        "lots": lots,
+        "trades": trades,
+        "loss_btc": btc_float(parsed.get("loss_btc")) or 0.0,
+        "halted": btc_bool(parsed.get("halted"), False),
+        "halt_reason": str(parsed.get("halt_reason") or "")[:120],
+        "round_off": round_off,
+        "btc": btc_float(parsed.get("btc")),
+        "usdt": btc_float(parsed.get("usdt")),
+    }
+
+
+def read_btc_bot(root: Path | None, shown_script: str) -> dict:
+    """Controller settings and state file for one BTC Spot Directional bot."""
+    config = btc_controller_config(root, shown_script)
+    return {"config": config, "state": read_btc_state(root, config)}
+
+
+def btc_timestamp_ms(value: object) -> int | None:
+    """Milliseconds from a candle, state or trade timestamp (seconds or milliseconds)."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            number = float(text)
+        except ValueError:
+            try:
+                moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            return int(moment.timestamp() * 1000)
+    else:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+    if not math.isfinite(number) or number <= 0:
+        return None
+    if number < 1e11:
+        number *= 1000  # Hummingbot state timestamps are seconds; Binance klines are ms.
+    return int(number)
+
+
+def normalize_btc_candles(payload: object) -> list[dict]:
+    """Daily candles from the local API's records or Binance's kline rows."""
+    items = payload
+    if isinstance(payload, dict):
+        items = next(
+            (payload[key] for key in ("candles", "data", "result", "records") if isinstance(payload.get(key), list)),
+            [],
+        )
+    if not isinstance(items, list):
+        return []
+    by_time: dict[int, dict] = {}
+    for item in items:
+        if isinstance(item, dict):
+            moment = btc_timestamp_ms(
+                item.get("timestamp", item.get("time", item.get("open_time", item.get("openTime", item.get("ts")))))
+            )
+            values = (
+                item.get("open", item.get("o")),
+                item.get("high", item.get("h")),
+                item.get("low", item.get("l")),
+                item.get("close", item.get("c")),
+            )
+        elif isinstance(item, (list, tuple)) and len(item) >= 5:
+            moment = btc_timestamp_ms(item[0])
+            values = item[1:5]
+        else:
+            continue
+        if moment is None:
+            continue
+        numbers = []
+        for value in values:
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                break
+            if not math.isfinite(number) or number <= 0:
+                break
+            numbers.append(number)
+        if len(numbers) != 4:
+            continue
+        open_, high, low, close = numbers
+        if high < low:
+            continue
+        by_time[moment] = {"ts": moment, "open": open_, "high": high, "low": low, "close": close}
+    return [by_time[key] for key in sorted(by_time)][-370:]
+
+
+def _api_btc_candles(start: int, end: int) -> list[dict]:
+    try:
+        status, body = api_post(
+            "/market-data/historical-candles",
+            {
+                "connector_name": "binance",
+                "trading_pair": "BTC-USDT",
+                "interval": "1d",
+                "start_time": start,
+                "end_time": end,
+            },
+        )
+    except Exception as exc:
+        logger.warning("BTC candles API unavailable: %s", type(exc).__name__)
+        return []
+    if status != 200:
+        return []
+    return normalize_btc_candles(body)
+
+
+def fetch_btc_candles() -> list[dict]:
+    """Daily BTC-USDT candles from the local API, else Binance's public klines."""
+    now_ms = int(time.time() * 1000)
+    start_ms = now_ms - 370 * 86_400_000
+    candles = _api_btc_candles(start_ms, now_ms)
+    if not candles:
+        # Hummingbot API versions differ on whether historical-candles takes seconds or ms.
+        candles = _api_btc_candles(start_ms // 1000, now_ms // 1000)
+    if candles:
+        return candles
+    try:
+        request = urllib.request.Request(
+            BTC_BINANCE_KLINES_URL, headers={"Accept": "application/json"}
+        )
+        with urllib.request.urlopen(request, timeout=12) as response:
+            raw = response.read(500_000)
+        return normalize_btc_candles(json.loads(raw.decode(errors="replace") or "null"))
+    except Exception as exc:
+        logger.warning("BTC candles fallback unavailable: %s", type(exc).__name__)
+        return []
+
+
+def load_btc_candles() -> dict:
+    """Cached daily candles, fetched at most once per ten minutes; last good kept on failure."""
+    now = time.monotonic()
+    with BTC_CANDLES_LOCK:
+        candles = BTC_CANDLES_CACHE.get("candles")
+        fetched_at = BTC_CANDLES_CACHE.get("fetched_at")
+        if candles and fetched_at is not None and now - fetched_at < BTC_CANDLES_TTL:
+            return {"state": "ok", "candles": candles}
+        attempted = BTC_CANDLES_CACHE.get("attempt_at")
+        if attempted is not None and now - attempted < BTC_CANDLES_TTL:
+            return {"state": "ok", "candles": candles} if candles else {"state": "unavailable"}
+        BTC_CANDLES_CACHE["attempt_at"] = now
+    try:
+        fresh = fetch_btc_candles()
+    except Exception as exc:
+        logger.warning("BTC candles unavailable: %s", type(exc).__name__)
+        fresh = []
+    with BTC_CANDLES_LOCK:
+        if fresh:
+            BTC_CANDLES_CACHE["candles"] = fresh
+            BTC_CANDLES_CACHE["fetched_at"] = time.monotonic()
+            return {"state": "ok", "candles": fresh}
+        last = BTC_CANDLES_CACHE.get("candles")
+        return {"state": "ok", "candles": last} if last else {"state": "unavailable"}
+
+
+def reset_btc_candles_cache() -> None:
+    with BTC_CANDLES_LOCK:
+        BTC_CANDLES_CACHE.clear()
+
+
 def wallet_text() -> str:
     try:
         account_status, accounts = api_get("/accounts/")
@@ -2344,11 +2662,12 @@ def build_rows() -> tuple[list[dict], str]:
         if now_running and bot_type(style) != UNLABELED_SLUG:
             style = BOT_TYPE_NAMES[now_running]
         script, legs = active_script(root, bot_type(style))
-        if bot_type(style) == "btc-spot-directional":
+        is_btc = bot_type(style) == "btc-spot-directional"
+        if is_btc:
             legs = traded_venue(legs)
         settings = settings_name(script)
         trading = run_trading(root, name, settings, summaries) or trading_summary(root, settings)
-        return {
+        row = {
             "bot": name,
             "running": short(item.get("status")) or "unknown",
             "phase": phase,
@@ -2367,11 +2686,23 @@ def build_rows() -> tuple[list[dict], str]:
             "note": note,
             "trading": trading,
         }
+        if is_btc:
+            row["btc"] = read_btc_bot(root, script)
+        return row
 
     workers = min(8, max(1, len(visible)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         rows = list(pool.map(one_row, visible))
     rows.extend(extra_bot_runs({row["bot"] for row in rows}))
+    btc_rows = [row for row in rows if bot_type(row.get("style")) == "btc-spot-directional"]
+    if btc_rows:
+        try:
+            market = load_btc_candles()
+        except Exception as exc:  # candles cost only the BTC card's chart and values
+            logger.warning("BTC candles unavailable: %s", type(exc).__name__)
+            market = {"state": "unavailable"}
+        for row in btc_rows:
+            row["btc_market"] = market
 
     def attach_balances(row: dict) -> dict:
         if not row["wallet"]:
@@ -2838,6 +3169,127 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
   .all-runs th:nth-child(6), .all-runs td:nth-child(6) { display: none; }
   .all-runs .dur-note { display: inline; }
 }
+
+/* BTC Spot Directional card: one full-width card with a daily chart and state tiles. */
+.btc-grid { display: grid; grid-template-columns: 1fr; gap: 16px; }
+.card[data-style="btc"] { --acc: #f7931a; min-height: 0; gap: 16px; padding: 18px 20px 16px; }
+.btc-halt { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 10px; background: color-mix(in srgb, var(--bad) 16%, var(--card)); border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--line)); color: var(--bad); font-size: 13px; }
+.btc-halt b { font: 700 11.5px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; }
+.btc-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 14px 24px; }
+.btc-id { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.chip-real { color: var(--wait); background: var(--wait-bg); border-color: color-mix(in srgb, var(--wait) 45%, var(--line)); }
+.chip-dry { color: var(--soft); background: var(--bg); }
+.btc-venue { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 14px; }
+.btc-venue b { font-size: 15px; font-weight: 650; }
+.btc-venue .chips { margin-top: 0; gap: 4px; }
+.btc-venue .chip { padding: 2px 7px; }
+.btc-venue .pair { padding: 3px 8px; font-size: 12px; }
+.acct-name { color: var(--soft); font-size: 13px; }
+.btc-price { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; text-align: right; }
+.btc-now-label { font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.btc-now-price { font: 650 34px/1.05 system-ui, sans-serif; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; color: var(--ink); }
+.btc-now-price.none { color: var(--muted); }
+.btc-now-change { font-size: 13px; font-weight: 600; }
+.btc-now-change.neg, .t-mid.neg { color: var(--bad); }
+.btc-now-change.pos, .t-mid.pos { color: var(--ok); }
+.btc-now-change.zero, .t-mid.zero { color: var(--muted); }
+.btc-main { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; align-items: stretch; }
+.btc-chart-panel, .btc-card .tile, .btc-card .st { background: var(--bg); border: 1px solid var(--line); border-radius: 12px; }
+.btc-chart-panel { padding: 12px 12px 10px; min-width: 0; }
+.chart-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.chart-top h3 { margin: 0; }
+.range { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); }
+.range button { border: 0; background: none; color: var(--soft); font: 600 12px/1 system-ui, sans-serif; padding: 5px 10px; border-radius: 999px; cursor: pointer; }
+.range button[aria-pressed="true"] { background: color-mix(in srgb, var(--acc) 22%, var(--card)); color: var(--ink); }
+.btc-chart-empty { margin-top: 8px; padding: 64px 12px; text-align: center; border: 1px dashed var(--line); border-radius: 10px; color: var(--soft); font-size: 14px; }
+.readout { margin: 6px 0 2px; font: 12px/1.3 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--muted); }
+.readout b { color: var(--ink); font-weight: 600; }
+.readout .ro-d { color: var(--soft); margin-right: 6px; }
+.btc-range-panel[hidden] { display: none !important; }
+.btc-chart { display: block; }
+.btc-chart-narrow { display: none; }
+.btc-chart .grid-l { stroke: var(--line); stroke-width: 1; }
+.btc-chart .grid-v { stroke: var(--line); stroke-width: 1; stroke-dasharray: 2 4; }
+.btc-chart .ax { fill: var(--muted); font: 11px ui-monospace, "Cascadia Mono", Consolas, monospace; }
+.btc-chart .wick { stroke-width: 1; }
+.btc-chart .wick.up { stroke: var(--ok); }
+.btc-chart .wick.dn { stroke: var(--bad); }
+.btc-chart .body.up { fill: var(--ok); }
+.btc-chart .body.dn { fill: var(--bad); }
+.btc-chart .sell-band { fill: color-mix(in srgb, var(--bad) 22%, transparent); stroke: color-mix(in srgb, var(--bad) 70%, transparent); stroke-dasharray: 4 3; }
+.btc-chart .buyback { stroke: var(--ok); stroke-width: 1.4; stroke-dasharray: 6 4; }
+.btc-chart .open-buy { stroke-width: 1.1; stroke-dasharray: 2 3; }
+.btc-chart .whole { stroke: var(--soft); stroke-width: 1; stroke-dasharray: 1 4; }
+.btc-chart .now-l { stroke: var(--acc); stroke-width: 1; stroke-dasharray: 2 3; opacity: .8; }
+.btc-chart .now-tag { fill: var(--acc); }
+.btc-chart .now-t { fill: #1b1308; font: 700 11px ui-monospace, "Cascadia Mono", Consolas, monospace; }
+.btc-chart .lvl { font: 600 11px system-ui, sans-serif; paint-order: stroke; stroke: var(--bg); stroke-width: 3px; }
+.btc-chart .sell-t { fill: var(--bad); }
+.btc-chart .buy-t { fill: var(--ok); }
+.btc-chart .mark { stroke: var(--bg); stroke-width: 1; }
+.btc-chart .mark-sell { fill: var(--bad); }
+.btc-chart .mark-buy { fill: var(--ok); }
+.chart-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 6px; font-size: 11.5px; color: var(--muted); }
+.chart-legend i { display: inline-block; width: 16px; height: 8px; margin-right: 6px; vertical-align: 1px; font-style: normal; }
+.chart-legend .k-sell { background: color-mix(in srgb, var(--bad) 30%, transparent); border: 1px dashed var(--bad); }
+.chart-legend .k-buy { height: 0; border-top: 2px dashed var(--ok); }
+.chart-legend .k-whole { height: 0; border-top: 2px dotted var(--soft); }
+.chart-legend .k-mark { width: auto; height: auto; color: var(--soft); font-size: 9px; letter-spacing: 1px; }
+.btc-side { display: grid; grid-template-columns: 1fr; gap: 10px; align-content: start; }
+.btc-card .tile { padding: 11px 14px 12px; }
+.btc-card .tile h3 { margin-bottom: 4px; }
+.t-big { margin: 0; font: 650 32px/1.1 system-ui, sans-serif; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; color: var(--ink); }
+.t-mid { margin: 0; font: 650 20px/1.2 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); }
+.t-mid.zero { color: var(--soft); }
+.t-mid .pct { display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 999px; font-size: 13px; background: var(--line); vertical-align: 2px; }
+.t-sub { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+.tile-start { border-color: color-mix(in srgb, var(--acc) 45%, var(--line)); background: color-mix(in srgb, var(--acc) 6%, var(--bg)); }
+.tile-pnl { padding: 9px 14px 10px; }
+.bal2 { display: grid; gap: 6px; margin: 2px 0 0; }
+.bal2 div { display: grid; grid-template-columns: 70px 1fr auto; align-items: baseline; gap: 8px; }
+.bal2 dt { font-weight: 650; font-size: 13.5px; color: var(--ink); }
+.bal2 dd { margin: 0; font: 600 14px/1.3 ui-monospace, "Cascadia Mono", Consolas, monospace; font-variant-numeric: tabular-nums; }
+.bal2 dd.qty { color: var(--soft); }
+.bal2 dd.val { color: var(--ink); text-align: right; }
+.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; }
+.dot.btc, .a-btc { background: #f7931a; }
+.dot.usdt, .a-usdt { background: #3fb8ae; }
+.alloc { display: flex; height: 8px; margin-top: 10px; border-radius: 999px; overflow: hidden; background: var(--line); }
+.alloc-t { display: flex; justify-content: space-between; margin-top: 4px; font-size: 11.5px; color: var(--muted); }
+.t-total { display: flex; justify-content: space-between; align-items: baseline; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 13px; color: var(--soft); }
+.t-total b { font: 650 16px/1.2 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); }
+.btc-status { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.btc-card .st { padding: 10px 12px 11px; }
+.btc-card .st h3 { margin-bottom: 5px; }
+.st-v { margin: 0; font: 600 14.5px/1.3 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); }
+.st-s { margin: 3px 0 0; font-size: 11.5px; color: var(--muted); }
+.meter { height: 5px; margin-top: 7px; border-radius: 999px; background: var(--line); overflow: hidden; }
+.meter span { display: block; height: 100%; background: var(--wait); }
+.modes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: -4px; }
+.modes .m-lbl { font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); margin-right: 4px; }
+.mode { padding: 2px 9px; border-radius: 999px; font: 600 11.5px/1.35 system-ui, sans-serif; border: 1px solid var(--line); }
+.mode.on { color: var(--ink); background: color-mix(in srgb, var(--acc) 14%, var(--card)); border-color: color-mix(in srgb, var(--acc) 45%, var(--line)); }
+.mode.off { color: var(--muted); background: transparent; border-style: dashed; }
+.btc-foot { flex-direction: row; gap: 48px; }
+@media (max-width: 900px) {
+  .btc-main { grid-template-columns: 1fr; }
+  .btc-side { grid-template-columns: 1fr 1fr; }
+  .btc-side .tile-bal { grid-column: 1 / -1; }
+  .btc-status { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 600px) {
+  .btc-chart-wide { display: none; }
+  .btc-chart-narrow { display: block; }
+  .btc-chart-narrow .ax { font-size: 10px; }
+  .btc-chart-narrow .lvl { font-size: 10px; }
+  .btc-chart-narrow .now-t { font-size: 10px; }
+}
+@media (max-width: 520px) {
+  .btc-price { align-items: flex-start; text-align: left; }
+  .btc-now-price { font-size: 28px; }
+  .t-big { font-size: 26px; }
+  .btc-foot { flex-direction: column; gap: 12px; }
+}
 """
 
 
@@ -2877,6 +3329,796 @@ def card_title(style: str) -> tuple[str, str]:
     if not style or style == "Unlabeled":
         return "unl-title", "Trade style not labeled"
     return "", style
+
+
+def btc_usd(value: Decimal, signed: bool = False) -> str:
+    """Dollar amount on the BTC card, with two places and a true minus sign."""
+    value = Decimal(str(value))
+    if value < 0:
+        return "\u2212$" + f"{abs(value):,.2f}"
+    if signed and value > 0:
+        return "+$" + f"{value:,.2f}"
+    return "$" + f"{value:,.2f}"
+
+
+def btc_signed_pct(value: Decimal | None) -> str:
+    if value is None:
+        return "\u2014"
+    if abs(value) < Decimal("0.005"):
+        return "0.00%"
+    sign = "+" if value > 0 else "\u2212"
+    return f"{sign}{abs(value):,.2f}%"
+
+
+def btc_qty(symbol: str, amount: Decimal) -> str:
+    places = 5 if symbol.upper() == "BTC" else 2
+    rounded = Decimal(str(amount)).quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+    return format(rounded, "f")
+
+
+def btc_percent_label(fraction: float | None) -> str:
+    if fraction is None:
+        return "\u2014"
+    text = f"{fraction * 100:.2f}".rstrip("0").rstrip(".")
+    return f"{text}%"
+
+
+def btc_round_info(config: dict | None, price: Decimal | None, state: dict | None) -> dict | None:
+    """Mirror the controller's next whole-number level and its round-mode levels."""
+    if not config or price is None or price <= 0:
+        return None
+    step = config.get("round_step") or 0.0
+    if step <= 0:
+        return None
+    level = int((float(price) // step + 1) * step)
+    sells = [level - below for below in (config.get("round_sell_below") or [])]
+    buys = config.get("round_buy_below") or []
+    buy_back = level - buys[0] if buys else None
+    stop_pct = config.get("round_stop_pct") or 0.0
+    out_above = level * (1 + stop_pct)
+    off = False
+    if state:
+        round_off = state.get("round_off") or {}
+        off = str(level) in {str(key) for key in round_off}
+    return {
+        "level": level,
+        "sells": sells,
+        "buy_back": buy_back,
+        "out_above": out_above,
+        "off": off,
+        "enabled": bool(config.get("round_enabled")),
+    }
+
+
+def btc_chart_svg(
+    candles: list[dict],
+    config: dict | None,
+    state: dict | None,
+    price: Decimal | None,
+    compact: bool,
+    range_label: str,
+) -> str:
+    """One daily candle chart; compact draws the phone version with fewer labels."""
+    if not candles:
+        return ""
+    if compact:
+        width, height = 360.0, 232.0
+        pad_left, pad_right, pad_top, pad_bottom = 6.0, 52.0, 10.0, 24.0
+        max_ticks = 3
+    else:
+        width, height = 744.0, 318.0
+        pad_left, pad_right, pad_top, pad_bottom = 8.0, 66.0, 14.0, 26.0
+        max_ticks = 4
+    plot_w = width - pad_left - pad_right
+    plot_h = height - pad_top - pad_bottom
+    count = len(candles)
+    slot = plot_w / max(1, count)
+    first_center = pad_left + (slot / 2 if count > 1 else plot_w / 2)
+    last_center = pad_left + plot_w - (slot / 2 if count > 1 else plot_w / 2)
+    t0 = candles[0]["ts"]
+    t1 = candles[-1]["ts"]
+
+    def x_for_time(moment: int) -> float:
+        if count <= 1 or t1 <= t0:
+            return pad_left + plot_w / 2
+        ratio = (moment - t0) / (t1 - t0)
+        return first_center + ratio * (last_center - first_center)
+
+    round_info = btc_round_info(config, price, state)
+    overlay_prices = [c["high"] for c in candles] + [c["low"] for c in candles]
+    if round_info and round_info["enabled"]:
+        overlay_prices.extend(round_info["sells"])
+        if round_info["buy_back"] is not None:
+            overlay_prices.append(round_info["buy_back"])
+        overlay_prices.append(round_info["level"])
+    lots = (state or {}).get("lots") or []
+    open_buy_prices: list[float] = []
+    for lot in lots:
+        try:
+            buy_px = float(lot.get("buy_px"))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(buy_px) and buy_px > 0 and buy_px not in open_buy_prices:
+            open_buy_prices.append(buy_px)
+            overlay_prices.append(buy_px)
+    trades = (state or {}).get("trades") or []
+    visible_trades: list[tuple[dict, int | None, float | None, int | None, float | None]] = []
+    for trade in trades:
+        sold_ts = btc_timestamp_ms(trade.get("sold_ts"))
+        back_ts = btc_timestamp_ms(trade.get("back_ts"))
+        try:
+            sell_px = float(trade.get("sell_px"))
+            if not (math.isfinite(sell_px) and sell_px > 0):
+                sell_px = None
+        except (TypeError, ValueError):
+            sell_px = None
+        try:
+            buy_px = float(trade.get("buy_px"))
+            if not (math.isfinite(buy_px) and buy_px > 0):
+                buy_px = None
+        except (TypeError, ValueError):
+            buy_px = None
+        in_range = any(
+            moment is not None and t0 <= moment <= t1 + 86_400_000
+            for moment in (sold_ts, back_ts)
+        )
+        if not in_range:
+            continue
+        visible_trades.append((trade, sold_ts, sell_px, back_ts, buy_px))
+        if sold_ts is not None and sell_px is not None:
+            overlay_prices.append(sell_px)
+        if back_ts is not None and buy_px is not None:
+            overlay_prices.append(buy_px)
+
+    low = min(overlay_prices)
+    high = max(overlay_prices)
+    span = high - low or max(high * 0.1, 1.0)
+    low -= span * 0.06
+    high += span * 0.06
+
+    def y_for(value: float) -> float:
+        return pad_top + (high - value) / (high - low) * plot_h
+
+    chart_class = "btc-chart-narrow" if compact else "btc-chart-wide"
+    out = [
+        f'<svg class="btc-chart {chart_class}" viewBox="0 0 {width:.0f} {height:.0f}" '
+        f'width="100%" role="img" aria-label="BTC-USDT daily candles, {range_label}">'
+    ]
+    grid_parts: list[str] = []
+    grid_value = int(math.floor(low / 10_000) + 1) * 10_000
+    while grid_value < high:
+        gy = y_for(grid_value)
+        grid_parts.append(
+            f'<line x1="{pad_left:.1f}" x2="{pad_left + plot_w:.1f}" y1="{gy:.1f}" y2="{gy:.1f}" class="grid-l"/>'
+            f'<text x="{width - 3:.1f}" y="{gy + 4:.1f}" class="ax" text-anchor="end">{grid_value // 1000}k</text>'
+        )
+        grid_value += 10_000
+    if not grid_parts:
+        for grid_value in (low, high):
+            gy = y_for(grid_value)
+            grid_parts.append(
+                f'<line x1="{pad_left:.1f}" x2="{pad_left + plot_w:.1f}" y1="{gy:.1f}" y2="{gy:.1f}" class="grid-l"/>'
+                f'<text x="{width - 3:.1f}" y="{gy + 4:.1f}" class="ax" text-anchor="end">{grid_value / 1000:.1f}k</text>'
+            )
+    out.extend(grid_parts)
+
+    tick_indices = [0] if count <= 1 else sorted(
+        {round(k * (count - 1) / (max_ticks - 1)) for k in range(max_ticks)}
+    )
+    for index in tick_indices:
+        moment = candles[index]["ts"]
+        tx = x_for_time(moment)
+        day = datetime.fromtimestamp(moment / 1000, tz=timezone.utc)
+        label = f"{MONTHS[day.month - 1]} {day.day}"
+        label_x, anchor = tx, "middle"
+        if count > 1 and index == tick_indices[0]:
+            # The first tick's centred label would run past the chart's left edge on a phone.
+            label_x, anchor = pad_left, "start"
+        out.append(
+            f'<line x1="{tx:.1f}" x2="{tx:.1f}" y1="{pad_top:.1f}" y2="{pad_top + plot_h:.1f}" class="grid-v"/>'
+            f'<text x="{label_x:.1f}" y="{height - 7:.1f}" class="ax" text-anchor="{anchor}">{label}</text>'
+        )
+
+    if round_info and round_info["enabled"] and round_info["sells"]:
+        sells = round_info["sells"]
+        band_top = y_for(max(sells))
+        band_bottom = y_for(min(sells))
+        out.append(
+            f'<rect x="{pad_left:.1f}" y="{band_top - 2:.1f}" width="{plot_w:.1f}" '
+            f'height="{max(2.0, band_bottom - band_top + 4):.1f}" class="sell-band"/>'
+        )
+        label = (
+            f"Sells {min(sells):,.0f}\u2013{max(sells):,.0f}"
+            if compact
+            else f"Sell orders {min(sells):,.0f} \u2013 {max(sells):,.0f}"
+        )
+        out.append(
+            f'<text x="{pad_left + 6:.1f}" y="{max(pad_top + 11, band_top - 5):.1f}" class="lvl sell-t">'
+            f"{html.escape(label)}</text>"
+        )
+        out.append(
+            f'<line x1="{pad_left:.1f}" x2="{pad_left + plot_w:.1f}" y1="{y_for(round_info["level"]):.1f}" '
+            f'y2="{y_for(round_info["level"]):.1f}" class="whole"/>'
+        )
+        if round_info["buy_back"] is not None:
+            buy_y = y_for(round_info["buy_back"])
+            out.append(
+                f'<line x1="{pad_left:.1f}" x2="{pad_left + plot_w:.1f}" y1="{buy_y:.1f}" '
+                f'y2="{buy_y:.1f}" class="buyback"/>'
+                f'<text x="{pad_left + 6:.1f}" y="{min(pad_top + plot_h - 3, buy_y + 13):.1f}" class="lvl buy-t">'
+                f'Buy back {round_info["buy_back"]:,.0f}</text>'
+            )
+    open_labels: list[str] = []
+    for buy_px in open_buy_prices:
+        rounded_buy = round(buy_px, 2)
+        if round_info and round_info["enabled"] and round_info["buy_back"] is not None:
+            if abs(rounded_buy - round(round_info["buy_back"], 2)) < 0.01:
+                continue
+        line_y = y_for(buy_px)
+        out.append(
+            f'<line x1="{pad_left:.1f}" x2="{pad_left + plot_w:.1f}" y1="{line_y:.1f}" '
+            f'y2="{line_y:.1f}" class="buyback open-buy"/>'
+        )
+        open_labels.append(
+            f'<text x="{pad_left + 6:.1f}" y="{min(pad_top + plot_h - 2, line_y - 4):.1f}" class="lvl buy-t">'
+            f"Open buy {buy_px:,.0f}</text>"
+        )
+    out.extend(open_labels)
+
+    body_width = max(1.2, slot * 0.62)
+    for candle in candles:
+        cx = x_for_time(candle["ts"])
+        open_p, high_p, low_p, close_p = (
+            candle["open"], candle["high"], candle["low"], candle["close"],
+        )
+        up = close_p >= open_p
+        tone = "up" if up else "dn"
+        top = y_for(max(open_p, close_p))
+        bottom = y_for(min(open_p, close_p))
+        day = datetime.fromtimestamp(candle["ts"] / 1000, tz=timezone.utc)
+        date_label = f"{MONTHS[day.month - 1]} {day.day}"
+        tooltip = (
+            f"{date_label} \u00b7 O {open_p:,.2f} H {high_p:,.2f} "
+            f"L {low_p:,.2f} C {close_p:,.2f}"
+        )
+        out.append(
+            f'<g class="candle"><title>{html.escape(tooltip)}</title>'
+            f'<line x1="{cx:.1f}" x2="{cx:.1f}" y1="{y_for(high_p):.1f}" y2="{y_for(low_p):.1f}" class="wick {tone}"/>'
+            f'<rect x="{cx - body_width / 2:.1f}" y="{top:.1f}" width="{body_width:.1f}" '
+            f'height="{max(1.2, bottom - top):.1f}" class="body {tone}"/></g>'
+        )
+
+    for trade, sold_ts, sell_px, back_ts, buy_px in visible_trades:
+        if sold_ts is not None and sell_px is not None:
+            mx = min(pad_left + plot_w, max(pad_left, x_for_time(sold_ts)))
+            my = y_for(sell_px)
+            label = f"Sold at {sell_px:,.2f}"
+            out.append(
+                f'<polygon points="{mx:.1f},{my + 5:.1f} {mx - 4.5:.1f},{my - 4:.1f} '
+                f'{mx + 4.5:.1f},{my - 4:.1f}" class="mark mark-sell">'
+                f"<title>{html.escape(label)}</title></polygon>"
+            )
+        if back_ts is not None and buy_px is not None:
+            mx = min(pad_left + plot_w, max(pad_left, x_for_time(back_ts)))
+            my = y_for(buy_px)
+            label = f"Bought back at {buy_px:,.2f}"
+            out.append(
+                f'<polygon points="{mx:.1f},{my - 5:.1f} {mx - 4.5:.1f},{my + 4:.1f} '
+                f'{mx + 4.5:.1f},{my + 4:.1f}" class="mark mark-buy">'
+                f"<title>{html.escape(label)}</title></polygon>"
+            )
+
+    if price is not None:
+        price_f = float(price)
+        if low <= price_f <= high:
+            py = y_for(price_f)
+            tag_x = pad_left + plot_w + 3
+            tag_w = pad_right - 6
+            out.append(
+                f'<line x1="{pad_left:.1f}" x2="{pad_left + plot_w:.1f}" y1="{py:.1f}" y2="{py:.1f}" class="now-l"/>'
+                f'<rect x="{tag_x:.1f}" y="{py - 9:.1f}" width="{tag_w:.1f}" height="18" rx="4" class="now-tag"/>'
+                f'<text x="{tag_x + tag_w / 2:.1f}" y="{py + 4:.1f}" class="now-t" text-anchor="middle">'
+                f"{price_f:,.0f}</text>"
+            )
+    out.append("</svg>")
+    return "".join(out)
+
+
+def btc_balance_view(row: dict, price: Decimal | None) -> dict:
+    """The exchange-reported BTC and USDT amounts and their age for one card."""
+    legs = row.get("legs") or []
+    venue_label = "Venue"
+    if legs and isinstance(legs[0], dict):
+        venue_label = str(legs[0].get("venue") or "").strip() or "Venue"
+    result = {
+        "available": False,
+        "note": "",
+        "venue": venue_label,
+        "btc": None,
+        "usdt": None,
+        "age": "",
+    }
+    balances = row.get("balances")
+    if not isinstance(balances, dict) or not balances:
+        result["note"] = "Balances unavailable right now"
+        return result
+    state = balances.get("state")
+    if state == "empty":
+        result["note"] = "No strategy venue to ask"
+        return result
+    if state in {"unavailable", "on-standby"}:
+        result["note"] = "Balances unavailable right now"
+        return result
+    venues = balances.get("venues") or []
+    if not venues or not isinstance(venues[0], dict):
+        result["note"] = "No non-zero balances reported"
+        return result
+    venue = venues[0]
+    result["venue"] = str(venue.get("venue") or result["venue"])
+    if venue.get("no_keys"):
+        result["note"] = "No keys on this host"
+        return result
+    if venue.get("unavailable"):
+        result["note"] = "Unavailable"
+        return result
+    assets: dict[str, Decimal] = {}
+    for item in venue.get("assets") or []:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        symbol = str(item[0]).strip().upper()
+        try:
+            amount = Decimal(str(item[1]))
+        except Exception:
+            continue
+        if symbol and amount.is_finite():
+            assets[symbol] = amount
+    result["available"] = True
+    result["btc"] = assets.get("BTC", Decimal(0))
+    result["usdt"] = assets.get("USDT", Decimal(0))
+    result["age"] = cache_caption(balances.get("fetched_at"))
+    result["note"] = f"Reported by the exchange \u00b7 {result['age']}"
+    return result
+
+
+def btc_bot_card(row: dict) -> str:
+    """Full-width redesigned card for a BTC Spot Directional bot."""
+    name = html.escape(row.get("bot") or "Unknown bot")
+    style = row.get("style") or "BTC Spot Directional"
+    title_class, title = card_title(style)
+    title_attr = f' class="{title_class}"' if title_class else ""
+    pill_class, pill_text = status_pill(row)
+    btc = row.get("btc") if isinstance(row.get("btc"), dict) else {}
+    config = btc.get("config") if isinstance(btc.get("config"), dict) else None
+    state = btc.get("state") if isinstance(btc.get("state"), dict) else None
+    market = row.get("btc_market") if isinstance(row.get("btc_market"), dict) else {}
+    candles = market.get("candles") if market.get("state") == "ok" else []
+    candles = [c for c in candles if isinstance(c, dict)] if isinstance(candles, list) else []
+    latest = candles[-1] if candles else None
+    price: Decimal | None = None
+    if latest is not None:
+        try:
+            price = Decimal(str(latest["close"]))
+            if not price.is_finite() or price <= 0:
+                price = None
+        except Exception:
+            price = None
+
+    parts = [
+        f'<article class="card btc-card" data-style="btc">',
+    ]
+    if state and state.get("halted"):
+        reason = html.escape(str(state.get("halt_reason") or "").strip())
+        parts.append(
+            '<div class="btc-halt" role="status"><b>Halted</b>'
+            f"<span>{reason or 'Trading is halted'}</span></div>"
+        )
+
+    legs = row.get("legs") or []
+    leg = legs[0] if legs and isinstance(legs[0], dict) else {}
+    venue = str(leg.get("venue") or "").strip()
+    account = str(leg.get("account") or "").strip()
+    pair = str(leg.get("pair") or "").strip()
+    leg_label = leg.get("label") if isinstance(leg.get("label"), dict) else None
+    venue_bits = []
+    if venue:
+        venue_bits.append(f"<b>{html.escape(venue)}</b>")
+    if leg_label:
+        venue_bits.append(chips_markup(account, leg_label))
+        for kind, value, address in identity_entries(leg_label):
+            if kind == "wallet" and address:
+                text = f"{short_address(address)} {value}"
+            else:
+                text = value
+            venue_bits.append(f'<span class="acct-name">{html.escape(text)}</span>')
+    elif account:
+        venue_bits.append(f'<code class="acct-name">{html.escape(account)}</code>')
+    if pair:
+        venue_bits.append(f'<span class="pair">{html.escape(pair)}</span>')
+
+    orders_chip = ""
+    if config is not None:
+        if config.get("dry_run"):
+            orders_chip = '<span class="chip chip-dry">Dry run</span>'
+        else:
+            orders_chip = '<span class="chip chip-real">Real orders</span>'
+
+    price_block = ['<div class="btc-price">', '<span class="btc-now-label">BTC price now</span>']
+    if latest is not None and price is not None:
+        price_block.append(f'<strong class="btc-now-price">{btc_usd(price)}</strong>')
+        try:
+            open_p = Decimal(str(latest.get("open")))
+        except Exception:
+            open_p = Decimal(0)
+        if open_p > 0:
+            change_pct = (price - open_p) / open_p * 100
+            if change_pct < 0:
+                arrow, tone = "\u25bc", "neg"
+            elif change_pct > 0:
+                arrow, tone = "\u25b2", "pos"
+            else:
+                arrow, tone = "\u2022", "zero"
+            price_block.append(
+                f'<span class="btc-now-change {tone}">{arrow} {abs(change_pct):.2f}% '
+                "since the 8:00 AM daily open</span>"
+            )
+        else:
+            price_block.append(
+                '<span class="btc-now-change zero">Daily open unavailable</span>'
+            )
+    else:
+        price_block.append('<strong class="btc-now-price none">&mdash;</strong>')
+        price_block.append(
+            '<span class="btc-now-change zero">Price unavailable right now</span>'
+        )
+    price_block.append("</div>")
+
+    parts.append(
+        '<header class="btc-head"><div class="btc-id">'
+        f'<h2{title_attr}>{html.escape(title)}</h2>'
+        f'<div class="tags"><span class="pill {pill_class}">{html.escape(pill_text)}</span>{orders_chip}</div>'
+        + (f'<div class="btc-venue">{"".join(venue_bits)}</div>' if venue_bits else "")
+        + "</div>" + "".join(price_block) + "</header>"
+    )
+
+    range_buttons = []
+    range_panels = []
+    if candles:
+        for key, label, days in BTC_RANGES:
+            subset = candles[-days:]
+            if not subset:
+                continue
+            active = key == "30d"
+            pressed = "true" if active else "false"
+            range_buttons.append(
+                f'<button type="button" data-range="{key}" aria-pressed="{pressed}">{label}</button>'
+            )
+            wide_svg = btc_chart_svg(subset, config, state, price, False, label)
+            narrow_svg = btc_chart_svg(subset, config, state, price, True, label)
+            hidden = "" if active else " hidden"
+            range_panels.append(
+                f'<div class="btc-range-panel" data-range="{key}"{hidden}>'
+                f"{wide_svg}{narrow_svg}</div>"
+            )
+        pivot = candles[-1]
+        pivot_day = datetime.fromtimestamp(pivot["ts"] / 1000, tz=timezone.utc)
+        readout = (
+            f'<p class="readout"><span class="ro-d">{MONTHS[pivot_day.month - 1]} {pivot_day.day}</span>'
+            f" O <b>{pivot['open']:,.0f}</b> H <b>{pivot['high']:,.0f}</b>"
+            f" L <b>{pivot['low']:,.0f}</b> C <b>{pivot['close']:,.0f}</b></p>"
+        )
+        chart_body = (
+            f'<div class="range" role="group" aria-label="Chart range">{"".join(range_buttons)}</div>'
+            "</div>"
+            f"{readout}"
+            f'<div class="btc-charts">{"".join(range_panels)}</div>'
+            '<p class="chart-legend">'
+            '<span><i class="k-sell"></i>Resting sell orders</span>'
+            '<span><i class="k-buy"></i>Buy-back price</span>'
+            '<span><i class="k-whole"></i>Next whole 10,000</span>'
+            '<span><i class="k-mark">\u25bc\u25b2</i>Bot sells and buys appear here</span></p>'
+        )
+        chart_top = '<div class="chart-top"><h3>BTC-USDT &middot; Daily</h3>'
+        chart_panel = (
+            '<section class="btc-chart-panel" aria-label="BTC daily chart">'
+            + chart_top
+            + chart_body
+            + "</section>"
+        )
+    else:
+        chart_panel = (
+            '<section class="btc-chart-panel" aria-label="BTC daily chart">'
+            '<div class="chart-top"><h3>BTC-USDT &middot; Daily</h3></div>'
+            '<div class="btc-chart-empty">Chart unavailable right now</div>'
+            "</section>"
+        )
+
+    start_capital: Decimal | None = None
+    starting_btc = config.get("starting_btc") if config else None
+    if config is not None and starting_btc is not None and price is not None:
+        start_capital = Decimal(str(starting_btc)) * price
+        start_value = btc_usd(start_capital)
+        start_note = f"{starting_btc:.8f} BTC at today's {btc_usd(price)}"
+    else:
+        start_value = "&mdash;"
+        if config is None:
+            start_note = "Controller settings unavailable"
+        elif starting_btc is None:
+            start_note = "Starting BTC not read from controller settings"
+        elif price is None:
+            start_note = "Price unavailable right now"
+        else:
+            start_note = "Start capital unavailable right now"
+
+    balance = btc_balance_view(row, price)
+    if price is not None and start_capital is not None and balance["available"]:
+        btc_value = balance["btc"] * price
+        usdt_value = balance["usdt"]
+        total_value = btc_value + usdt_value
+        pnl = total_value - start_capital
+        pnl_pct = pnl / start_capital * 100 if start_capital else None
+        if abs(pnl) < Decimal("0.005"):
+            pnl_tone = "zero"
+        elif pnl > 0:
+            pnl_tone = "pos"
+        else:
+            pnl_tone = "neg"
+        pnl_value = (
+            f'<p class="t-mid {pnl_tone}">{btc_usd(pnl, signed=True)}'
+            f'<span class="pct">{btc_signed_pct(pnl_pct)}</span></p>'
+        )
+        pnl_note = "Balances minus start capital"
+    else:
+        btc_value = usdt_value = total_value = None
+        pnl_value = '<p class="t-mid zero">&mdash;</p>'
+        if price is None:
+            pnl_note = "Price unavailable right now"
+        elif start_capital is None:
+            pnl_note = "Start capital unavailable"
+        elif not balance["available"]:
+            pnl_note = balance["note"]
+        else:
+            pnl_note = "P&L unavailable right now"
+
+    parts.append('<div class="btc-main">')
+    parts.append(chart_panel)
+    parts.append('<aside class="btc-side">')
+    parts.append(
+        '<section class="tile tile-start" aria-label="Start capital">'
+        f'<h3>Start capital</h3><p class="t-big">{start_value}</p>'
+        f'<p class="t-sub">{html.escape(start_note)}</p></section>'
+    )
+    parts.append(
+        '<section class="tile tile-pnl" aria-label="P&amp;L">'
+        f'<h3>P&amp;L</h3>{pnl_value}'
+        f'<p class="t-sub">{html.escape(pnl_note)}</p></section>'
+    )
+
+    parts.append(
+        f'<section class="tile tile-bal" aria-label="Balances"><h3>Balances &middot; {html.escape(balance["venue"])}</h3>'
+    )
+    if balance["available"]:
+        btc_amount = balance["btc"]
+        usdt_amount = balance["usdt"]
+        if price is not None:
+            btc_value = btc_amount * price
+            usdt_value = usdt_amount
+            total_value = btc_value + usdt_value
+            btc_share = (btc_value / total_value * 100) if total_value > 0 else Decimal(0)
+            usdt_share = Decimal(100) - btc_share if total_value > 0 else Decimal(0)
+            btc_val_text = btc_usd(btc_value)
+            usdt_val_text = btc_usd(usdt_value)
+            total_text = btc_usd(total_value)
+            alloc_label = f"BTC {btc_share:.0f} percent, USDT {usdt_share:.0f} percent"
+            alloc_lines = (
+                f'<div class="alloc" role="img" aria-label="{html.escape(alloc_label)}">'
+                f'<span class="a-btc" style="width:{float(btc_share):.1f}%"></span>'
+                f'<span class="a-usdt" style="width:{float(usdt_share):.1f}%"></span></div>'
+                f'<p class="alloc-t"><span>BTC {btc_share:.0f}%</span>'
+                f"<span>USDT {usdt_share:.0f}%</span></p>"
+            )
+            bal_note = f"Reported by the exchange \u00b7 {balance['age']}"
+        else:
+            btc_val_text = usdt_val_text = total_text = "&mdash;"
+            alloc_lines = (
+                '<div class="alloc" role="img" aria-label="Allocation unavailable without a price">'
+                '<span class="a-btc" style="width:0%"></span>'
+                '<span class="a-usdt" style="width:0%"></span></div>'
+                '<p class="alloc-t"><span>BTC &mdash;</span><span>USDT &mdash;</span></p>'
+            )
+            bal_note = f"Price unavailable right now \u00b7 Reported by the exchange \u00b7 {balance['age']}"
+        parts.append(
+            '<dl class="bal2">'
+            f'<div><dt><i class="dot btc"></i>BTC</dt><dd class="qty">{btc_qty("BTC", btc_amount)}</dd>'
+            f'<dd class="val">{btc_val_text}</dd></div>'
+            f'<div><dt><i class="dot usdt"></i>USDT</dt><dd class="qty">{btc_qty("USDT", usdt_amount)}</dd>'
+            f'<dd class="val">{usdt_val_text}</dd></div></dl>'
+            f"{alloc_lines}"
+            f'<p class="t-total"><span>Total</span><b>{total_text}</b></p>'
+            f'<p class="t-sub">{html.escape(bal_note)}</p>'
+        )
+    else:
+        parts.append(f'<p class="bal-unavailable">{html.escape(balance["note"])}</p>')
+    parts.append("</section></aside></div>")
+
+    round_cell = "&mdash;"
+    round_sub = "State unavailable right now"
+    if state is None:
+        round_sub = "State file not read"
+    elif config is None:
+        round_cell = "Not read"
+        round_sub = "Controller settings unavailable"
+    else:
+        round_info = btc_round_info(config, price, state)
+        if not config.get("round_enabled"):
+            round_cell = "Off"
+            round_sub = "Round mode is disabled"
+        elif round_info is None:
+            round_cell = "On"
+            round_sub = "Price unavailable right now"
+        elif round_info["off"]:
+            round_cell = "Off until a pullback"
+            round_sub = (
+                f"Next whole {round_info['level']:,.0f} \u00b7 buy back {round_info['buy_back']:,.0f} "
+                f"\u00b7 exits above {round_info['out_above']:,.0f}"
+                if round_info["buy_back"] is not None
+                else f"Next whole {round_info['level']:,.0f}"
+            )
+        else:
+            sells = round_info["sells"]
+            round_cell = "Sells " + " \u00b7 ".join(f"{value:,.0f}" for value in sells) if sells else "On"
+            round_sub = (
+                f"Buy back {round_info['buy_back']:,.0f} \u00b7 exits above {round_info['out_above']:,.0f}"
+                if round_info["buy_back"] is not None
+                else f"Exits above {round_info['out_above']:,.0f}"
+            )
+
+    if state is None:
+        sold_cell = "&mdash;"
+        sold_sub = "State file not read"
+    else:
+        open_lots = state.get("lots") or []
+        slice_count = len(config.get("slices") or []) if config else 3
+        sold_cell = f"{len(open_lots)} of {slice_count} slices"
+        if config and config.get("slices"):
+            shares = " \u00b7 ".join(btc_percent_label(value) for value in config["slices"])
+            sold_sub = f"Slices are {shares} of the starting BTC"
+        else:
+            sold_sub = "Controller settings unavailable"
+
+    if state is None:
+        loss_cell = "&mdash;"
+        loss_sub = "State file not read"
+        loss_meter = 0.0
+    elif config is None or not config.get("starting_btc") or config.get("starting_btc") <= 0 or config.get("run_stop_pct") is None:
+        loss_cell = "&mdash;"
+        loss_sub = "Controller settings unavailable"
+        loss_meter = 0.0
+    else:
+        starting = Decimal(str(config["starting_btc"]))
+        loss_btc = Decimal(str(state.get("loss_btc") or 0))
+        used_fraction = loss_btc / starting if starting else Decimal(0)
+        stop_fraction = Decimal(str(config["run_stop_pct"]))
+        used_pct = used_fraction * 100
+        stop_label = btc_percent_label(float(stop_fraction))
+        loss_cell = f"{used_pct:.2f}% used of {stop_label}"
+        loss_sub = f"Halts and buys back at a {stop_label} BTC loss"
+        loss_meter = (
+            min(100.0, float(used_fraction / stop_fraction * 100))
+            if stop_fraction > 0
+            else 0.0
+        )
+
+    trading = row.get("trading") if isinstance(row.get("trading"), dict) else {}
+    trade_state = trading.get("state")
+    if trade_state == "unavailable":
+        fills = None
+        volume = None
+    elif trade_state in {"ok", "live", "summary"}:
+        fills = trading.get("fills")
+        volume = trading.get("volume")
+    else:
+        fills = 0
+        volume = None
+    if fills is None:
+        activity_cell = "Trading numbers unavailable"
+    else:
+        try:
+            volume_text = btc_usd(Decimal(str(volume))) if volume is not None else "&mdash;"
+        except Exception:
+            volume_text = "&mdash;"
+        activity_cell = f"{fills} fills \u00b7 Volume {volume_text}"
+    if state is None:
+        activity_sub = "Closed trades unavailable"
+    else:
+        closed = state.get("trades") or []
+        closed_total = Decimal(0)
+        for trade in closed:
+            try:
+                amount = Decimal(str(trade.get("pnl_btc")))
+            except Exception:
+                continue
+            if amount.is_finite():
+                closed_total += amount
+        sign_text = f"{closed_total:+.5f}".replace("-", "\u2212")
+        noun = "trade" if len(closed) == 1 else "trades"
+        activity_sub = f"{len(closed)} closed {noun} · {sign_text} BTC"
+
+    parts.append(
+        '<section class="btc-status" aria-label="Bot state">'
+        '<div class="st"><h3>Round mode</h3>'
+        f'<p class="st-v">{round_cell}</p><p class="st-s">{html.escape(round_sub)}</p></div>'
+        '<div class="st"><h3>Sold, waiting to buy back</h3>'
+        f'<p class="st-v">{sold_cell}</p><p class="st-s">{html.escape(sold_sub)}</p></div>'
+        '<div class="st"><h3>Loss stop</h3>'
+        f'<p class="st-v">{loss_cell}</p>'
+        f'<div class="meter" aria-hidden="true"><span style="width:{loss_meter:.1f}%"></span></div>'
+        f'<p class="st-s">{html.escape(loss_sub)}</p></div>'
+        '<div class="st"><h3>Activity</h3>'
+        f'<p class="st-v">{activity_cell}</p><p class="st-s">{html.escape(activity_sub)}</p></div>'
+        "</section>"
+    )
+
+    if config is None:
+        modes_html = (
+            '<p class="modes"><span class="m-lbl">Modes</span>'
+            '<span class="mode off">Modes unavailable</span></p>'
+        )
+    else:
+        mode_chips = []
+        for active, label in (
+            (config.get("round_enabled"), "Round number"),
+            (config.get("candle_sell"), "Daily candle sell"),
+            (config.get("candle_buy_back"), "Wick buy-back"),
+            (config.get("rally_enabled"), "Rally"),
+            (config.get("dump_enabled"), "Dump"),
+        ):
+            css = "mode on" if active else "mode off"
+            text = label if active else f"{label} off"
+            mode_chips.append(f'<span class="{css}">{html.escape(text)}</span>')
+        modes_html = f'<p class="modes"><span class="m-lbl">Modes</span>{"".join(mode_chips)}</p>'
+    parts.append(modes_html)
+
+    script, settings = script_parts(row.get("script") or "")
+    parts.append('<footer class="foot btc-foot">')
+    if script:
+        parts.append("<section><h3>Script</h3>")
+        parts.append(f"<code>{html.escape(script)}</code>")
+        if settings:
+            parts.append(f"<code>{html.escape(settings)}</code>")
+        parts.append("</section>")
+    parts.append(f'<section class="ctr"><h3>Container</h3><code>{name}</code></section>')
+    parts.append("</footer></article>")
+    return "".join(parts)
+
+
+BTC_RANGE_SCRIPT = """<script>
+(function () {
+  var key = "btcChartRange";
+  var valid = ["30d", "90d", "1y"];
+  var saved = "30d";
+  try { saved = localStorage.getItem(key) || "30d"; } catch (e) {}
+  if (valid.indexOf(saved) < 0) { saved = "30d"; }
+  document.querySelectorAll(".btc-card").forEach(function (card) {
+    function show(range) {
+      if (valid.indexOf(range) < 0) { return; }
+      card.querySelectorAll(".range button").forEach(function (button) {
+        button.setAttribute("aria-pressed", String(button.getAttribute("data-range") === range));
+      });
+      card.querySelectorAll(".btc-range-panel").forEach(function (panel) {
+        panel.hidden = panel.getAttribute("data-range") !== range;
+      });
+    }
+    card.querySelectorAll(".range button").forEach(function (button) {
+      button.addEventListener("click", function () {
+        var range = button.getAttribute("data-range");
+        show(range);
+        try { localStorage.setItem(key, range); } catch (e) {}
+      });
+    });
+    show(saved);
+  });
+})();
+</script>"""
 
 
 def bot_card(row: dict) -> str:
@@ -3640,7 +4882,15 @@ def type_body(
             message = f"No bot carries this type. Set a container's style in {labels_file}."
         body.append(f'<p class="empty-type">{html.escape(message)}</p>')
     if cards:
-        body.append('<div class="grid">' + "".join(bot_card(row) for row in cards) + "</div>")
+        if slug == "btc-spot-directional":
+            body.append(
+                '<div class="grid btc-grid">'
+                + "".join(btc_bot_card(row) for row in cards)
+                + "</div>"
+            )
+            body.append(BTC_RANGE_SCRIPT)
+        else:
+            body.append('<div class="grid">' + "".join(bot_card(row) for row in cards) + "</div>")
     if standby:
         body.append(standby_card(standby))
     return "".join(body)
