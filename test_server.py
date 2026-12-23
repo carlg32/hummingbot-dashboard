@@ -87,6 +87,8 @@ Intents:
   On standby counts, and five P&L tiles linking to their pages using each bot's latest
   run P&L, skipping and counting runs whose P&L was not read; an Unlabeled strip shows
   only when an untyped bot exists. Navigation is one Bots rail icon with named type tabs.
+- Remove the KuCoin cards from Accounts: no KuCoin card in any section, and the Total
+  Balance, Connected count and Dashboard account tiles leave KuCoin out and still agree.
 """
 
 import json
@@ -2717,6 +2719,12 @@ def parse_labels(html_text):
     return parser
 
 
+def kucoin_shown():
+    """The labels fixtures' only exchange Vault is a KuCoin account, which Accounts leaves
+    off; tests about Vault cards in general show it again rather than lose that coverage."""
+    return mock.patch.object(server, "HIDDEN_ACCOUNT_VENUES", set())
+
+
 class AccountLabelsTest(unittest.TestCase):
     """HUD-50: label chips on Dashboard and Accounts, split Spot/Perps/Vault, label-only Vault cards."""
 
@@ -2998,7 +3006,7 @@ class AccountLabelsTest(unittest.TestCase):
             server, "api_get", fake_api
         ), mock.patch.object(server, "load_account_labels", lambda: labels), mock.patch.object(
             server.subprocess, "run", bridge
-        ), mock.patch.object(server, "instance_root", lambda name: None):
+        ), mock.patch.object(server, "instance_root", lambda name: None), kucoin_shown():
             accounts, _note = server.build_accounts()
         html = server.accounts_page(accounts, "")
         parsed = parse_labels(html)
@@ -3034,6 +3042,50 @@ class AccountLabelsTest(unittest.TestCase):
         notes = {card["account"]: card["note"] for card in shell.accounts}
         self.assertEqual(notes["derive_perpetual"], "Balances unavailable right now")
         self.assertEqual(notes["kucoin"], "No non-zero balances reported")
+
+    def test_accounts_and_dashboard_leave_kucoin_out(self):
+        # Ask: remove the KuCoin cards from Accounts; Dashboard account tiles agree with it.
+        # The fixture's kucoin-test02 Vault label has no key file here, so it is label-only.
+        labels = self.load_fixture()
+        bridge = FakeBridge(
+            totals={
+                "hb1": {"binance_perpetual": {"USDT": "99.63"}, "kucoin_perpetual": {}},
+                "hummingbot": {"binance": {"USDT": "56.24"}, "kucoin_vault": {"USDT": "0.0051"}},
+            },
+        )
+
+        def fake_api(path):
+            if path == "/docker/active-containers":
+                return 200, [{"name": "hb1", "status": "running"}, {"name": "hummingbot", "status": "running"}]
+            return 404, None
+
+        with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server, "api_get", fake_api
+        ), mock.patch.object(server, "load_account_labels", lambda: labels), mock.patch.object(
+            server.subprocess, "run", bridge
+        ), mock.patch.object(server, "instance_root", lambda name: None):
+            accounts, _note = server.build_accounts()
+
+        html = server.accounts_page(accounts, "")
+        parsed = parse_labels(html)
+        self.assertEqual(
+            [(section["purpose"], section["accounts"]) for section in parsed.sections],
+            [("spot", ["binance"]), ("perps", ["binance_perpetual"])],
+        )
+        self.assertNotIn("KuCoin", [card["title"] for card in parsed.accounts])
+        shell = parse_shell(html)
+        # 56.24 + 99.63; KuCoin's 0.0051 USDT would round it to $155.88.
+        self.assertEqual(shell.total_value, "$155.87")
+        self.assertEqual(parse_dashboard(html).stats, {"Connected": "2"})
+
+        dash = parse_dashboard(server.page(DASHBOARD_ROWS, accounts))
+        tiles = {tile["aria"]: tile for tile in dash.dash_tiles}
+        self.assertEqual(clean(tiles["Total balance"]["value"]), "$155.87")
+        self.assertEqual(clean(tiles["Accounts"]["value"]), "2")
+        self.assertEqual(
+            [clean(part) for part in tiles["Accounts"]["splits"]],
+            ["1 spot \u00b7 1 perps", "0 vault"],
+        )
 
     def test_accounts_omits_empty_spot_or_perps_group(self):
         # Separate spot and perps bots on Accounts: a market with no cards is left out.
@@ -3123,7 +3175,7 @@ class AccountLabelsTest(unittest.TestCase):
             server, "load_account_labels", lambda: labels
         ), mock.patch.object(server.subprocess, "run", bridge), mock.patch.object(
             server, "instance_root", lambda name: None
-        ), mock.patch.object(server, "collect_fill_prices", lambda names: {}):
+        ), mock.patch.object(server, "collect_fill_prices", lambda names: {}), kucoin_shown():
             accounts, _note = server.build_accounts()
         self.assertEqual(len(accounts), 1)
         self.assertEqual(server.account_purpose(accounts[0]), "vault")
@@ -3166,7 +3218,7 @@ class AccountLabelsTest(unittest.TestCase):
             server, "load_account_labels", lambda: labels
         ), mock.patch.object(server.subprocess, "run", bridge), mock.patch.object(
             server, "instance_root", lambda name: None
-        ), mock.patch.object(server, "collect_fill_prices", lambda names: {}):
+        ), mock.patch.object(server, "collect_fill_prices", lambda names: {}), kucoin_shown():
             accounts, _note = server.build_accounts()
 
         self.assertEqual(server.account_purpose(accounts[0]), "vault")
@@ -3323,7 +3375,7 @@ class ChainWalletBalancesTest(unittest.TestCase):
             server, "api_post", lambda path, payload: (200, {"rates": {}, "prices": {}})
         ), mock.patch.object(server.subprocess, "run", bridge), mock.patch.object(
             server, "instance_root", lambda name: None
-        ), mock.patch.object(server, "collect_fill_prices", lambda names: {}):
+        ), mock.patch.object(server, "collect_fill_prices", lambda names: {}), kucoin_shown():
             accounts, _note = server.build_accounts()
 
         # Wallet rows add no bridge call: only the one balances sweep and one key listing run.
