@@ -6,6 +6,7 @@ A left rail of large icons (a top bar on a phone) switches between five sections
 
 - **Dashboard** (the default at `/`): stat tiles only, no bot cards. It shows Total Balance and the account count equal to the Accounts page, each with a Spot, Perps and Vault split; the Running, With data and On standby bot counts; and one P&L tile for each of the six bot types in the order Perps XEMM, Spot XEMM, Arbitrage, Market Making, Perps Directional, BTC Spot Directional, each with its bot count and linking to its page. A run whose P&L the review left null (or whose trading numbers could not be read) is skipped and the tile says how many. An Unlabeled strip appears only when an untyped bot exists, and opens `/unlabeled`. A Dashboard visit schedules both the Dashboard and Accounts snapshots; account figures say Loading until the Accounts snapshot exists.
 - **Bots**: one rail icon marked current on every type page, with named tabs for the six types at `/perps-xemm`, `/spot-xemm`, `/arbitrage`, `/market-making`, `/perps-directional` and `/btc-spot-directional`, plus `/unlabeled` for untyped bots. Each type page shows today's bot cards, unchanged, for bots of that type, a header with the type name, bot count and the same P&L as its Dashboard tile, any skipped-run count, that type's standby bots by name, and the wallet line. A type with no bots says so and names the labels file (`/var/lib/openbot/bot-labels.yml`). Type comes from the labels file's `style` line, ignoring case; `Directional` reads as Perps Directional, `BTC Spot Directional` is its own type, and anything outside the six types (`Unlabeled`, `XEMM`, or no label) is untyped and listed at `/unlabeled`. `bot-labels.example.yml` lists the six names.
+- **Profit and leftovers** at `/spot-xemm/leftovers`, under the Spot XEMM tab: what the bots earned from trading, what the coins left over from those runs earned or lost, and the two added together. `/spot-xemm` shows the same four headline numbers above its bot cards and links here. See Leftover coins below.
 - **Accounts** at `/accounts`: every connector Hummingbot has keys for except KuCoin, such as Binance, Hyperliquid, Evedex, GRVT, Lighter, dYdX and Derive, with the balances each exchange reports as a USDT total and a pie chart, split into Spot, Perps and Vault sections (bot keys by market from the connector; `_perpetual` is perps); a Vault wallet with a public address shows the chain balances last saved for it
 - **Notes** at `/notes`: one searchable grid of notes (words and `#tag`, focused with `/`), tag chips with counts, and Manage tags to add, rename, merge or delete tags. New note (or the `n` key) opens an editor with title, body, tags and pin; Ctrl+Enter saves, and Escape asks before dropping edits. Pinned notes sit above Others, and a 2 or 4 column switch is remembered by the browser.
 - **Tasks** at `/tasks`: two fixed cards, Hummingbot first and Duma second, side by side on a wide screen and stacked on a phone. Each has its open count, an add row that clears after saving, open tasks with dated ones earliest first then undated newest first, Overdue/Today/date chips by Manila date, a WIP toggle chip, Edit (title, due date, list), Delete with a confirm, and a Done section with Clear done and a confirm. Ticking a task moves it to Done.
@@ -43,6 +44,21 @@ Each card with a strategy shows a Trading strip under Phase: P&L, trading volume
 P&L is sells minus buys, minus fees, plus funding payments, plus any base asset still held at its last fill price. Volume adds each fill's price times its amount. USDT, USDC, USD, FDUSD, USDE and DAI count as $1; fills in other quotes are left out and the card says how many. Hyperliquid's USOL, UBTC and UETH count as SOL, BTC and ETH. The numbers are as of the last fill, not a live price. FundingPayment timestamps may be milliseconds (as TradeFill), whole seconds, or milliseconds / 1e6; the page tells those units apart so a payment inside the run window is counted either way.
 
 The page opens each file read-only, runs only reads, and closes it straight away. A locked or damaged file makes that card's strip say the numbers are unavailable, while the rest of the page still loads. A result is reused until the file's size or modification time changes.
+
+## Leftover coins
+
+A Spot XEMM run can end with coins still in the account, so its trading P&L is only half the story. The strategy's own tracker, `inventory_pnl.py`, works out both halves after each cycle and writes two files, which the page only reads:
+
+```
+/var/lib/openbot/hummingbot-strategies/_factory/inventory-pnl.json
+/var/lib/openbot/hummingbot-strategies/_factory/inventory-pnl-history.csv
+```
+
+- **Trading profit** is the matched buys and sells after fees. **Leftover coins** is everything those runs' other coins gained or lost, sold or still held. **Real total** is the two together. These cover every run on file, while the P&L at the top of `/spot-xemm` covers only each bot's latest run, so the two differ.
+- **Coins held now** is compared with the $60 limit above which the strategy buys no new starter coins (`MAX_LEFTOVER_USDT` in its `seed_check.py`; `LEFTOVER_CAP_USD` here must match it). Withdrawn coins are not counted.
+- **Coins still held** lists each coin with its amount, average buy price, price now, dollars paid, worth now, and P&L in dollars and percent. P&L is what selling now would give after the sale fee. Withdrawn coins are valued at today's price, and their real outcome is unknown.
+- Three charts show how trading profit turns into the real total, the result by coin, and the change over time.
+- Numbers older than 45 minutes carry a warning. A missing or damaged file shows no numbers at all, and an unknown buy price reads not known; nothing is estimated.
 
 ## Run numbers
 
