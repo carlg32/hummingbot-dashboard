@@ -822,6 +822,12 @@ def one_off(settings: Path) -> bool:
     return scalars.get("script_file_name", "").endswith("_once.py")
 
 
+def perp_one_off(settings: Path) -> bool:
+    """A one-off script of the perps strategy, such as a position read or a close-out."""
+    scalars, _lists = simple_yaml(settings)
+    return scalars.get("script_file_name", "").startswith("perp")
+
+
 def active_script(root: Path | None) -> tuple[str, list[tuple[str, str]]]:
     if root is None:
         return "", []
@@ -1036,6 +1042,11 @@ def trading_summary(root: Path | None, settings: str) -> dict:
             start = min(fill_times) if fill_times else None
         readings = [strategy]
         for settings_file in one_off_settings_files(root):
+            # Perps close-outs (perp_*_once.py) belong to the run they close. Spot one-offs
+            # (spot_market_once.py seeds and leftover sells) are inventory moves, not a run:
+            # the card ignores them, so seeds, sells and tests of other assets never count.
+            if not perp_one_off(settings_file):
+                continue
             one_off_file = sqlite_path(root, settings_file.name)
             if one_off_file is None or one_off_file == strategy_file:
                 continue
