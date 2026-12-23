@@ -2646,11 +2646,12 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .track[data-at="3"]::after { width: 66.8%; }
 .track[data-at="0"]::before { height: 0; background: none; border-top: 2px dashed var(--line); }
 .track[data-at="0"] li::before { border-style: dashed; }
-.trade-nums { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; margin: 0; }
-.trade-nums div { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 6px 6px 7px; min-width: 0; }
-.trade-nums dt { font: 600 10px/1.2 system-ui, sans-serif; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.trade-nums dd { margin: 3px 0 0; font: 600 15px/1.2 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.trade-nums div:last-child dd { font-size: 13.5px; line-height: 1.25; min-height: 1.25em; }
+/* Two rows of two: a card can be 300px wide, and four in a row cut the figures off. */
+.trade-nums { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin: 0; }
+.trade-nums div { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 7px 9px 8px; min-width: 0; }
+.trade-nums dt { font: 600 10.5px/1.2 system-ui, sans-serif; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trade-nums dd { margin: 3px 0 0; font: 600 17px/1.2 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); overflow-wrap: anywhere; }
+.trade-nums div:last-child dd { font-size: 15px; line-height: 1.25; min-height: 1.25em; }
 .trade-nums dd.pos { color: var(--ok); }
 .trade-nums dd.neg { color: var(--bad); }
 .trade-nums dd.none { color: var(--muted); }
@@ -2797,12 +2798,6 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
   .acct-total { font-size: 24px; }
   .card, .acct-card { min-height: 0; }
   .standby { padding: 16px; }
-  /* Four tiles stay readable on a single-column card; Duration is not clipped. */
-  .trade-nums { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
-  .trade-nums div { padding: 7px 9px 8px; }
-  .trade-nums dt { font-size: 10.5px; }
-  .trade-nums dd { font-size: 17px; }
-  .trade-nums div:last-child dd { font-size: 15px; }
   .all-runs table { min-width: max-content; width: 100%; font-size: 11.5px; }
   .all-runs th, .all-runs td { padding: 5px 0 5px 6px; }
   .all-runs small { font-size: 10.5px; }
