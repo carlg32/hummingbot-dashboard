@@ -167,6 +167,16 @@ def make_row(name, phase="Unlabeled", style="Unlabeled", legs=(), script="", not
     }
 
 
+def direct_handler(path, send_html):
+    """Handler for a direct do_GET call, with the Host header a real request carries."""
+    handler = server.Handler.__new__(server.Handler)
+    handler.path = path
+    handler.headers = {"Host": "127.0.0.1:8091"}
+    handler.log_error = lambda *args: None
+    handler._send_html = send_html
+    return handler
+
+
 class PageParser(HTMLParser):
     """Reads each card's title, container name, section headings in page order, status
     pill and venue/pair rows, and the standby names."""
@@ -1645,11 +1655,8 @@ class BalancesTest(unittest.TestCase):
         server.PAGE_STATE["dashboard"]["rows"] = LIVE_ROWS
         server.PAGE_STATE["dashboard"]["problem"] = ""
         server.PAGE_STATE["dashboard"]["built_at"] = time.monotonic()
-        handler = server.Handler.__new__(server.Handler)
         seen = []
-        handler.path = "/"
-        handler._send_html = lambda payload: seen.append(payload.decode())
-        handler.log_error = lambda *args: None
+        handler = direct_handler("/", lambda payload: seen.append(payload.decode()))
 
         with mock.patch.object(server, "build_rows", side_effect=AssertionError("sync build")):
             with mock.patch.object(server, "schedule_page_refresh"):
@@ -1666,10 +1673,8 @@ class BalancesTest(unittest.TestCase):
     def test_page_request_without_snapshot_returns_loading_shell(self):
         # HUD-27: first hit before the background build finishes is a short loading page.
         server.reset_page_cache()
-        handler = server.Handler.__new__(server.Handler)
         seen = []
-        handler.path = "/accounts"
-        handler._send_html = lambda payload: seen.append(payload.decode())
+        handler = direct_handler("/accounts", lambda payload: seen.append(payload.decode()))
 
         with mock.patch.object(server, "schedule_page_refresh"):
             handler.do_GET()
@@ -2206,15 +2211,12 @@ class RailAndAccountsTest(unittest.TestCase):
         self.assertEqual(totals["grvt_perpetual"], "$10.00USDT equivalent")
 
     def test_handler_serves_dashboard_by_default_and_accounts_at_its_path(self):
-        handler = server.Handler.__new__(server.Handler)
         seen = []
 
         def fake_send(payload):
             seen.append(payload.decode())
 
-        handler.path = "/"
-        handler._send_html = fake_send
-        handler.log_error = lambda *args: None
+        handler = direct_handler("/", fake_send)
         server.PAGE_STATE["dashboard"]["rows"] = LIVE_ROWS
         server.PAGE_STATE["dashboard"]["problem"] = ""
         server.PAGE_STATE["dashboard"]["built_at"] = time.monotonic()
@@ -4154,10 +4156,8 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         self.assertFalse(any(tab["current"] for tab in unlabeled_shell.tabs))
 
     def test_handler_serves_each_type_page_and_unlabeled_from_the_snapshot(self):
-        handler = server.Handler.__new__(server.Handler)
-        handler._send_html = lambda payload: seen.append(payload.decode())
-        handler.log_error = lambda *args: None
         seen = []
+        handler = direct_handler("/", lambda payload: seen.append(payload.decode()))
         server.PAGE_STATE["dashboard"]["rows"] = DASHBOARD_ROWS
         server.PAGE_STATE["dashboard"]["problem"] = ""
         server.PAGE_STATE["dashboard"]["built_at"] = time.monotonic()
@@ -4185,11 +4185,8 @@ class DashboardAndTypePagesTest(unittest.TestCase):
                 self.assertEqual([card["container"] for card in parser.cards], containers)
 
     def test_type_page_first_visit_loads_with_rail_and_named_tabs(self):
-        handler = server.Handler.__new__(server.Handler)
         seen = []
-        handler._send_html = lambda payload: seen.append(payload.decode())
-        handler.log_error = lambda *args: None
-        handler.path = "/arbitrage"
+        handler = direct_handler("/arbitrage", lambda payload: seen.append(payload.decode()))
         with mock.patch.object(server, "schedule_page_refresh") as schedule,                 mock.patch.object(server, "build_rows", side_effect=AssertionError("sync")),                 mock.patch.object(server, "build_accounts", side_effect=AssertionError("sync")):
             handler.do_GET()
         self.assertEqual([call.args[0] for call in schedule.call_args_list], ["dashboard"])
@@ -4208,17 +4205,14 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         )
 
     def test_dashboard_visit_schedules_both_refreshes_and_shows_loading(self):
-        handler = server.Handler.__new__(server.Handler)
         seen = []
-        handler._send_html = lambda payload: seen.append(payload.decode())
-        handler.log_error = lambda *args: None
+        handler = direct_handler("/", lambda payload: seen.append(payload.decode()))
         server.PAGE_STATE["dashboard"]["rows"] = DASHBOARD_ROWS
         server.PAGE_STATE["dashboard"]["problem"] = ""
         server.PAGE_STATE["dashboard"]["built_at"] = time.monotonic()
         server.PAGE_STATE["accounts"]["accounts"] = None
         server.PAGE_STATE["accounts"]["problem"] = ""
         server.PAGE_STATE["accounts"]["built_at"] = None
-        handler.path = "/"
         with mock.patch.object(server, "schedule_page_refresh") as schedule, \
                 mock.patch.object(server, "build_rows", side_effect=AssertionError("sync")), \
                 mock.patch.object(server, "build_accounts", side_effect=AssertionError("sync")):
@@ -4576,6 +4570,8 @@ class NotesTasksTest(unittest.TestCase):
                 status, headers, body = send("GET", path)
                 self.assertEqual(status, 200, path)
                 self.assertEqual(headers.get("content-type"), "text/html; charset=utf-8")
+                self.assertEqual(headers.get("x-frame-options"), "DENY")
+                self.assertEqual(headers.get("content-security-policy"), "frame-ancestors 'none'")
                 if path in ("/notes", "/tasks"):
                     self.assertNotIn(b'http-equiv="refresh"', body)
             status, headers, body = send("GET", "/api/notes")

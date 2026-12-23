@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Private read-only list of Hummingbot containers.
+"""Private dashboard for Hummingbot containers, venue accounts, notes and tasks.
 
 Listens on 127.0.0.1 only. Reads the API password and the bridge's client password in
 memory and never writes either.
-GET requests only. No start, stop, or trade actions.
+Pages are read-only except Notes and Tasks, which save through JSON writes on /api/notes,
+/api/tags and /api/tasks into data/notes.db. No start, stop, or trade actions.
 """
 
 from __future__ import annotations
@@ -37,7 +38,6 @@ DATA_DIR = Path(__file__).resolve().parent / "data"
 DEFAULT_NOTES_DB_PATH = DATA_DIR / "notes.db"
 NOTES_DB_PATH = DEFAULT_NOTES_DB_PATH
 NOTES_BACKUP_KEEP = 14
-MANILA_TZ = timezone(timedelta(hours=8))
 API_BASE = "http://127.0.0.1:8000"
 DOCKER = "/usr/bin/docker"
 LABELS_PATH = Path("/var/lib/openbot/bot-labels.yml")
@@ -3407,7 +3407,7 @@ def utc_now() -> str:
 
 
 def manila_today(now: datetime | None = None) -> str:
-    return (now or datetime.now(timezone.utc)).astimezone(MANILA_TZ).strftime("%Y-%m-%d")
+    return (now or datetime.now(timezone.utc)).astimezone(MANILA).strftime("%Y-%m-%d")
 
 
 def notes_db_connect(path: Path | None = None) -> sqlite3.Connection:
@@ -3610,16 +3610,21 @@ def _clean_note(body: object, require_content: bool) -> tuple[dict | None, str |
     return out, None
 
 
-def list_notes() -> list[dict]:
+def _notes_listing() -> tuple[list[dict], list[dict]]:
     with _NOTES_LOCK:
         conn = notes_db_connect()
         try:
             rows = conn.execute(
                 "SELECT * FROM notes ORDER BY pinned DESC, updated_at DESC, id DESC"
             ).fetchall()
-            return [_note_row(conn, row) for row in rows]
+            return [_note_row(conn, row) for row in rows], _list_tag_rows(conn)
         finally:
             conn.close()
+
+
+def list_notes() -> list[dict]:
+    notes, _tags = _notes_listing()
+    return notes
 
 
 def list_tags() -> list[dict]:
@@ -3797,16 +3802,7 @@ def notes_handle(method: str, path: str, body: object = None) -> tuple[int, dict
         return 404, {"error": "not found"}
     if len(parts) == 2:
         if method == "GET":
-            with _NOTES_LOCK:
-                conn = notes_db_connect()
-                try:
-                    rows = conn.execute(
-                        "SELECT * FROM notes ORDER BY pinned DESC, updated_at DESC, id DESC"
-                    ).fetchall()
-                    notes = [_note_row(conn, row) for row in rows]
-                    tags = _list_tag_rows(conn)
-                finally:
-                    conn.close()
+            notes, tags = _notes_listing()
             return 200, {"notes": notes, "tags": tags}
         if method == "POST":
             return create_note(body)
@@ -5448,39 +5444,20 @@ def host_is_ours(host_header: object) -> bool:
     return True
 
 
-def _write_route(method: str, path: str) -> str | None:
-    """Name the API family for a write path this server accepts, else None."""
+def _api_family(path: str) -> str | None:
     parts = [p for p in path.split("/") if p]
-    if len(parts) < 2 or parts[0] != "api":
-        return None
-    family, rest = parts[1], parts[2:]
-    if family == "notes":
-        if method == "POST" and not rest:
-            return "notes"
-        if method in {"PUT", "DELETE"} and len(rest) == 1 and rest[0].isdigit():
-            return "notes"
-        return None
-    if family == "tags":
-        if method == "POST" and not rest:
-            return "tags"
-        if method in {"PUT", "DELETE"} and len(rest) == 1 and rest[0].isdigit():
-            return "tags"
-        return None
-    if family == "tasks":
-        if method == "POST" and not rest:
-            return "tasks"
-        if method in {"PUT", "DELETE"} and len(rest) == 1 and rest[0].isdigit():
-            return "tasks"
-        if method == "DELETE" and rest == ["done"]:
-            return "tasks"
-        return None
+    if len(parts) >= 2 and parts[0] == "api" and parts[1] in {"notes", "tags", "tasks"}:
+        return parts[1]
     return None
 
 
-def _api_get_path(path: str) -> bool:
-    return path in {"/api/notes", "/api/tags", "/api/tasks"} or path.startswith(
-        ("/api/notes/", "/api/tags/", "/api/tasks/")
-    )
+def _api_call(method: str, path: str, query: dict, body: object) -> tuple[int, dict]:
+    family = _api_family(path)
+    if family == "notes":
+        return notes_handle(method, path, body)
+    if family == "tags":
+        return tags_handle(method, path, body)
+    return tasks_handle(method, path, query, body)
 
 
 def reset_page_cache() -> None:
@@ -5651,15 +5628,9 @@ TYPE_PATHS["/" + UNLABELED_SLUG] = UNLABELED_SLUG
 class Handler(BaseHTTPRequestHandler):
     def _check_host(self) -> bool:
         """Refuse a host name that is not an IP address or localhost on every route."""
-        headers = getattr(self, "headers", None)
-        if headers is None:
-            return True  # direct method call in a unit test, not an HTTP request
-        if host_is_ours(headers.get("Host")):
+        if host_is_ours(self.headers.get("Host")):
             return True
-        try:
-            self._read_body()
-        except Exception:
-            pass
+        self._read_body()
         self._send_json(
             {"error": "unknown host name: open the page by its address or localhost"},
             status=403,
@@ -5667,15 +5638,14 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def _declares_json(self) -> bool:
-        headers = getattr(self, "headers", None)
-        raw = headers.get("Content-Type") if headers is not None else ""
-        ctype = (raw or "").split(";")[0].strip().lower()
+        raw = self.headers.get("Content-Type") or ""
+        ctype = raw.split(";")[0].strip().lower()
         return ctype == "application/json"
 
     def _read_body(self) -> bytes:
         try:
             length = int(self.headers.get("Content-Length", 0))
-        except (ValueError, AttributeError):
+        except ValueError:
             return b""
         if length <= 0:
             return b""
@@ -5697,19 +5667,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(payload)
 
     def _serve_api_get(self, path: str) -> bool:
-        if not _api_get_path(path):
+        if _api_family(path) is None:
             return False
         query = parse_qs(urlsplit(self.path).query)
-        if path == "/api/notes" or path.startswith("/api/notes/"):
-            status, payload = notes_handle("GET", path, None)
-        elif path == "/api/tags" or path.startswith("/api/tags/"):
-            status, payload = tags_handle("GET", path, None)
-        else:
-            status, payload = tasks_handle("GET", path, query, None)
+        status, payload = _api_call("GET", path, query, None)
         self._send_json(payload, status=status)
         return True
 
@@ -5740,7 +5707,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._check_host():
             return
         path = url_path(self.path)
-        family = _write_route(method, path)
+        family = _api_family(path)
         if family is None:
             self._read_body()
             self._send_json({"error": "method not allowed"}, status=405)
@@ -5759,12 +5726,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
         query = parse_qs(urlsplit(self.path).query)
         try:
-            if family == "notes":
-                status, payload = notes_handle(method, path, body)
-            elif family == "tags":
-                status, payload = tags_handle(method, path, body)
-            else:
-                status, payload = tasks_handle(method, path, query, body)
+            status, payload = _api_call(method, path, query, body)
         except Exception:
             logger.exception("%s request failed: %s %s", family, method, path)
             status, payload = 500, {"error": "%s unavailable" % family}
