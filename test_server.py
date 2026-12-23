@@ -89,6 +89,9 @@ Intents:
   only when an untyped bot exists. Navigation is one Bots rail icon with named type tabs.
 - Remove the KuCoin cards from Accounts: no KuCoin card in any section, and the Total
   Balance, Connected count and Dashboard account tiles leave KuCoin out and still agree.
+- Port the live perps one-off rule: a card without a run summary still counts later
+  perps one-off runs (perp_*_once.py close-outs), but no longer counts spot one-off runs
+  (spot_market_once.py seeds and leftover sells), which move inventory, not the strategy.
 """
 
 import json
@@ -654,6 +657,28 @@ class TradingNumbersTest(unittest.TestCase):
 
     def test_later_one_off_runs_count_their_close_out_fills(self):
         self.write_hb1()
+
+        result = server.trading_summary(self.root, "conf_perp_xemm_bnb_grvt_lighter.yml")
+
+        self.assertEqual(result["fills"], 4)
+        self.assertEqual(result["volume"], Decimal("72.828164"))
+        self.assertEqual(result["pnl"], Decimal("-0.028865"))
+        self.assertEqual(result["last_fill"], 1797148874000)
+
+    def test_spot_one_off_runs_leave_the_card_while_perps_close_outs_stay(self):
+        # A seed buy and a leftover sell through spot_market_once.py move inventory
+        # inside the strategy's window; counting them would change hb1's figures.
+        self.write_hb1()
+        self.settings_file("conf_spot_seed_binance.yml", "spot_market_once.py")
+        self.database(
+            "conf_spot_seed_binance.sqlite",
+            [("binance", "BNB", "USDT", 1797140000000, "BUY", 455_000_000, 1_000_000, 455_000)],
+        )
+        self.settings_file("conf_spot_sell_binance.yml", "spot_market_once.py")
+        self.database(
+            "conf_spot_sell_binance.sqlite",
+            [("binance", "SOL", "USDT", 1797150000000, "SELL", 180_000_000, 500_000, 90_000)],
+        )
 
         result = server.trading_summary(self.root, "conf_perp_xemm_bnb_grvt_lighter.yml")
 
