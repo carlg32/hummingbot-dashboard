@@ -896,6 +896,14 @@ class TradingNumbersTest(unittest.TestCase):
 
 
 class TradingStripRenderTest(unittest.TestCase):
+    def test_figures_sit_two_per_row_and_are_never_cut_off(self):
+        rules = re.findall(r"^\s*\.trade-nums(?: dd| div:last-child dd)? \{[^}]*\}", server.PAGE_STYLE, re.M)
+        self.assertEqual(len(rules), 3)  # one set for every width, no phone copy
+        self.assertIn("repeat(2, minmax(0, 1fr))", rules[0])
+        for rule in rules:
+            self.assertNotIn("ellipsis", rule)
+            self.assertNotIn("nowrap", rule)
+
     def test_the_card_shows_the_numbers_built_from_its_strategy_file(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "hb1"
