@@ -126,7 +126,7 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import Path
@@ -156,6 +156,11 @@ def setUpModule():
     )
     wallet_patcher.start()
     unittest.addModuleCleanup(wallet_patcher.stop)
+    # The host's real tracker files must never reach a test page either.
+    for name in ("INVENTORY_PNL_PATH", "INVENTORY_HISTORY_PATH"):
+        tracker_patcher = mock.patch.object(server, name, Path(_RUNS_FOLDER.name) / f"none-{name}")
+        tracker_patcher.start()
+        unittest.addModuleCleanup(tracker_patcher.stop)
     unittest.addModuleCleanup(_RUNS_FOLDER.cleanup)
 
 
@@ -3988,6 +3993,189 @@ def parse_dashboard(html_bytes):
 
 def clean(text):
     return " ".join((text or "").split())
+
+
+TRACKER_NOW = datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc)
+
+
+def tracker_file(**changes):
+    """Made-up tracker output: one coin held, one withdrawn, one sold."""
+    def lot(venue, qty, bid, value, cost, gain, withdrawn):
+        return {"venue": venue, "qty": qty, "bid": bid, "value_usd": value, "cost": cost,
+                "open_usd": gain, "since": TRACKER_NOW.timestamp() - 5 * 3600, "withdrawn": withdrawn}
+    data = {
+        "updated_utc": "2026-01-02T11:50:00Z",
+        "sums": {"trading": 5.0, "leftover": -3.0, "total": 2.0, "held_usd": 38.0, "held_live_usd": 18.0},
+        "rows": [
+            {"coin": "AAA", "total": 0.0, "trading": 2.0, "leftover": -2.0, "held_usd": 18.0,
+             "holdings": [lot("okx", 100000.0, 0.00018, 18.0, 0.0002, -2.0, False)]},
+            {"coin": "BBB", "total": 0.0, "trading": 2.0, "leftover": -2.0, "held_usd": 20.0,
+             "holdings": [lot("kucoin", 10.0, 2.0, 20.0, 2.2, -2.0, True)]},
+            {"coin": "CCC", "total": 2.0, "trading": 1.0, "leftover": 1.0, "held_usd": 0.0, "holdings": []},
+            {"coin": "DDD", "total": 0.0, "trading": 0.0, "leftover": 0.0, "held_usd": 0.0, "holdings": []},
+        ],
+    }
+    data.update(changes)
+    return data
+
+
+HISTORY_TEXT = (
+    "utc,trading,leftover,total,held_usd,held_live_usd\n"
+    "2026-01-02T10:00:00Z,4.0,-1.0,3.0,30.0,10.0\n"
+    "2026-01-02T11:50:00Z,5.0,-3.0,2.0,38.0,18.0\n"
+)
+
+
+class LeftoversTest(unittest.TestCase):
+    """Spot XEMM's profit and leftovers page, and its four tiles on the Spot XEMM page."""
+
+    def inventory(self, history=HISTORY_TEXT, **changes):
+        parsed = server.parse_inventory(tracker_file(**changes))
+        self.assertIsNotNone(parsed)
+        parsed["history"] = server.parse_inventory_history(history)
+        return parsed
+
+    def body(self, inventory):
+        return server.leftovers_body(inventory, TRACKER_NOW)
+
+    def files(self, data, history=HISTORY_TEXT):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        paths = {"INVENTORY_PNL_PATH": data, "INVENTORY_HISTORY_PATH": history}
+        for name, text in paths.items():
+            path = Path(folder.name) / name
+            if text is not None:
+                path.write_text(text, encoding="utf-8")
+            patcher = mock.patch.object(server, name, path)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_tiles_show_profit_leftovers_total_and_the_limit(self):
+        tiles = server.leftover_tiles(self.inventory())
+        self.assertIn('<p class="tb-value pos">+$5.00</p>', tiles)
+        self.assertIn('<p class="tb-value neg">\u2212$3.00</p>', tiles)
+        self.assertIn('<p class="tb-value pos">+$2.00</p>', tiles)
+        self.assertIn('<p class="tb-value">$18.00</p>', tiles)
+        self.assertIn("Of the $60.00 limit", tiles)
+        self.assertIn('<div class="meter"><i style="width:30%">', tiles)
+
+    def test_holdings_over_the_limit_say_so_and_fill_the_bar(self):
+        sums = dict(tracker_file()["sums"], held_live_usd=75.0)
+        tiles = server.leftover_tiles(self.inventory(sums=sums))
+        self.assertIn("Over the $60.00 limit", tiles)
+        self.assertIn('<div class="meter over"><i style="width:100%">', tiles)
+
+    def test_table_shows_bought_at_price_now_and_gain_in_dollars_and_percent(self):
+        body = self.body(self.inventory())
+        self.assertIn(
+            '<tr><th scope="row">AAA<small>OKX</small></th><td>100,000</td><td>$0.0002000</td>'
+            '<td>$0.0001800</td><td>$20.00</td><td>$18.00</td><td class="neg">\u2212$2.00</td>'
+            '<td class="neg">\u221210.0%</td><td>5 h</td><td>Held</td></tr>',
+            body,
+        )
+        self.assertIn("BBB<small>KuCoin</small>", body)
+        self.assertIn("<td>Withdrawn</td>", body)
+        self.assertIn("their real outcome is unknown", body)
+
+    def test_money_steps_add_up_to_the_real_total(self):
+        steps = server.money_steps(self.inventory())
+        shown = re.findall(r'<div class="lo-bar"><span>([^<]+)</span>.*?<span class="lo-val [a-z]*">([^<]+)</span>', steps)
+        self.assertEqual(shown, [
+            ("Trading profit", "+$5.00"), ("Already sold", "+$1.00"), ("Still held", "\u2212$2.00"),
+            ("Withdrawn", "\u2212$2.00"), ("Real total", "+$2.00"),
+        ])
+
+    def test_unknown_buy_price_reads_not_known_and_is_never_split(self):
+        rows = tracker_file()["rows"]
+        rows[0]["holdings"][0].update(cost=None, open_usd=None, since=None)
+        inventory = self.inventory(rows=rows)
+        self.assertIn("<td>not known</td>", self.body(inventory))
+        steps = server.money_steps(inventory)
+        self.assertIn("Leftover coins", steps)
+        self.assertNotIn("Still held", steps)
+
+    def test_coins_with_almost_no_result_are_counted_not_drawn(self):
+        body = self.body(self.inventory())
+        self.assertIn("1 with under 5 cents either way left out.", body)
+        self.assertNotIn("<span>DDD</span>", body)
+
+    def test_names_from_the_file_are_escaped(self):
+        rows = tracker_file()["rows"]
+        rows[0]["coin"] = "<script>x"
+        rows[0]["holdings"][0]["venue"] = "<b>venue"
+        body = self.body(self.inventory(rows=rows))
+        self.assertNotIn("<script>", body)
+        self.assertNotIn("<b>", body.lower())
+
+    def test_old_numbers_carry_a_warning(self):
+        self.assertIn("Leftover tracker updated 10 min ago", self.body(self.inventory()))
+        old = self.body(self.inventory(updated_utc="2026-01-02T09:00:00Z"))
+        self.assertIn("Old numbers: the leftover tracker last ran 3h ago", old)
+
+    def test_one_bad_number_rejects_the_whole_file(self):
+        for bad in (float("nan"), float("inf"), "5", None, True):
+            with self.subTest(bad=bad):
+                rows = tracker_file()["rows"]
+                rows[2]["total"] = bad
+                self.assertIsNone(server.parse_inventory(tracker_file(rows=rows)))
+        for broken in (None, [], {}, tracker_file(updated_utc="soon"), tracker_file(rows=None)):
+            self.assertIsNone(server.parse_inventory(broken))
+
+    def test_missing_or_broken_file_shows_no_numbers(self):
+        for text in (None, "", "{", "[]", "[" * 100_000):
+            with self.subTest(text=(text or "")[:5]):
+                self.files(text)
+                self.assertIsNone(server.load_inventory())
+        self.assertIn("so no numbers are shown", self.body(None))
+        self.assertIn("not available right now", server.leftover_summary(None))
+
+    def test_missing_history_keeps_the_rest_of_the_page(self):
+        self.files(json.dumps(tracker_file()), history=None)
+        body = self.body(server.load_inventory())
+        self.assertIn("Not enough history yet", body)
+        self.assertIn("+$5.00", body)
+
+    def test_history_skips_damaged_and_unfinished_lines(self):
+        text = HISTORY_TEXT + "nonsense\n2026-01-02T12:00:00Z,nan,1,1,1,1\n2026-01-02T12:05:00Z,6.0,-3.0,3.0,38.0,1"
+        self.assertEqual(len(server.parse_inventory_history(text)), 2)
+
+    def test_long_history_is_read_from_its_end_and_keeps_the_newest_point(self):
+        start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        lines = [
+            f"{start + timedelta(minutes=15 * n):%Y-%m-%dT%H:%M:%SZ},{n},-1.0,{n - 1},38.0,18.0\n" for n in range(9000)
+        ]
+        self.files(json.dumps(tracker_file()), history="".join(lines))
+        history = server.load_inventory()["history"]
+        self.assertLessEqual(len(history), server.INVENTORY_HISTORY_POINTS)
+        self.assertEqual(history[-1][1], 8999)
+        self.assertGreater(history[0][1], 0)
+
+    def test_chart_draws_three_lines_inside_its_frame(self):
+        chart = server.history_chart(self.inventory()["history"])
+        lines = re.findall(r'<polyline class="s-(\w+)" points="([^"]+)"', chart)
+        self.assertEqual([name for name, _points in lines], ["trading", "leftover", "total"])
+        for _name, points in lines:
+            for value in re.split("[ ,]", points):
+                self.assertTrue(0 <= float(value) <= 1000)
+
+    def test_route_serves_the_page_under_the_spot_xemm_tab(self):
+        self.files(json.dumps(tracker_file()))
+        sent = []
+        direct_handler("/spot-xemm/leftovers", sent.append).do_GET()
+        page = sent[0].decode()
+        self.assertIn("<h1>Profit and leftovers</h1>", page)
+        self.assertIn('<a href="/spot-xemm" aria-label="Spot XEMM" aria-current="page">', page)
+
+    def test_tiles_and_link_appear_on_spot_xemm_only(self):
+        self.files(json.dumps(tracker_file()))
+        state = {"dashboard": {"rows": [make_row("hb1", style="Spot XEMM", script="run.yml")], "problem": "", "built_at": None}}
+        with mock.patch.object(server, "PAGE_STATE", state), mock.patch.object(server, "schedule_page_refresh"):
+            spot = server.serve_type("spot-xemm").decode()
+            perps = server.serve_type("perps-xemm").decode()
+        self.assertIn('href="/spot-xemm/leftovers"', spot)
+        self.assertLess(spot.index("Real total"), spot.index('<div class="grid">'))
+        self.assertNotIn("leftovers", perps)
+        self.assertNotIn("Real total", perps)
 
 
 class DashboardAndTypePagesTest(unittest.TestCase):

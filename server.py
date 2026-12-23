@@ -127,6 +127,16 @@ RUNS_ROOT = Path("/var/lib/openbot/hummingbot-strategies/runs")
 RUN_SUMMARY_GLOB = "*/06-review/run-summary.json"
 RUN_SUMMARY_MAX_BYTES = 64 * 1024
 RUN_SUMMARY_CACHE: dict[str, tuple[int, int, dict | None]] = {}
+# Spot XEMM's leftover-coin tracker writes both files after each cycle. Read only, never written.
+INVENTORY_PNL_PATH = Path("/var/lib/openbot/hummingbot-strategies/_factory/inventory-pnl.json")
+INVENTORY_HISTORY_PATH = Path("/var/lib/openbot/hummingbot-strategies/_factory/inventory-pnl-history.csv")
+INVENTORY_MAX_BYTES = 256 * 1024  # the history is read from its end, so it may grow past this
+INVENTORY_HISTORY_POINTS = 400
+INVENTORY_STALE_SECONDS = 45 * 60  # three missed cycles
+# Same limit as MAX_LEFTOVER_USDT in the strategy's seed_check.py: no starter buys above it.
+LEFTOVER_CAP_USD = Decimal("60")
+LEFTOVERS_PATH = "/spot-xemm/leftovers"
+LEFTOVER_VENUE_NAMES = {"okx": "OKX", "mexc": "MEXC"}
 SETTINGS_STEM_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 QUOTE_NOTE = "USDT and USDC counted as $1"
 BRIDGE_PASSWORD = Path("/etc/hummingbot-bridge/password")
@@ -2712,6 +2722,11 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
   margin: 6px 0 0; font: 600 32px/1.1 system-ui, sans-serif; font-variant-numeric: tabular-nums;
   color: var(--ink); letter-spacing: -0.02em;
 }
+.dash-tile .tb-value.pos { color: var(--ok); }
+.dash-tile .tb-value.neg { color: var(--bad); }
+.meter { height: 6px; margin-top: 10px; background: var(--line); border-radius: 3px; overflow: hidden; }
+.meter i { display: block; height: 100%; background: var(--ok); }
+.meter.over i { background: var(--bad); }
 .dash-tile .tb-split { margin: 8px 0 0; font-size: 12.5px; color: var(--soft); }
 .pnl-heading {
   margin: 0 0 10px; font: 600 12px/1.2 system-ui, sans-serif; letter-spacing: .08em;
@@ -2740,6 +2755,7 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
   margin-top: 18px; padding: 12px 16px; border: 1px dashed var(--line);
   border-radius: 12px; color: var(--soft); text-decoration: none; font-size: 13.5px;
 }
+.leftover-link { flex-wrap: wrap; margin: 0 0 24px; }
 .unlabeled-strip:hover { color: var(--ink); border-color: var(--muted); }
 .unlabeled-strip .open { white-space: nowrap; color: var(--muted); }
 .type-summary { margin-top: 4px; font-size: 14px; color: var(--soft); }
@@ -2774,6 +2790,10 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
   .stats div { min-width: 84px; padding: 8px 12px 9px; }
   .stats dd { font-size: 25px; }
   .total-balance .tb-value { font-size: 30px; }
+  .lo-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .lo-tiles .dash-tile { padding: 12px 14px 14px; }
+  .lo-tiles .tb-label { font-size: 11px; letter-spacing: .04em; }
+  .lo-tiles .tb-value { font-size: 24px; }
   .acct-total { font-size: 24px; }
   .card, .acct-card { min-height: 0; }
   .standby { padding: 16px; }
@@ -3160,7 +3180,406 @@ def page(
     )
 
 
-def type_body(slug: str, rows: list[dict], problem: str = "", built_at: float | None = None) -> str:
+def finite_decimal(value: object) -> Decimal | None:
+    """A JSON number as Decimal; None for text, true/false, NaN, infinity or an absurd size."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = Decimal(str(value))
+    return number if number.is_finite() and abs(number) < Decimal("1e15") else None
+
+
+def tracker_time(value: object) -> datetime:
+    return datetime.strptime(str(value), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def parse_inventory(raw: object) -> dict | None:
+    """The tracker's JSON with every number checked, or None.
+
+    One bad row rejects the whole file: the sums cover all rows, so a dropped row would leave
+    a page that does not add up. Cost, gain and buy time may be null; those read "not known".
+    """
+    def need(value: object) -> Decimal:
+        number = finite_decimal(value)
+        if number is None:
+            raise ValueError("not a number")
+        return number
+
+    def optional(value: object) -> Decimal | None:
+        return None if value is None else need(value)
+
+    try:
+        sums = {key: need(raw["sums"][key]) for key in ("trading", "leftover", "total", "held_live_usd")}
+        coins, holdings = [], []
+        for row in raw["rows"]:
+            coin = row["coin"]
+            if not isinstance(coin, str) or not coin:
+                raise ValueError("no coin name")
+            coins.append({"coin": coin, **{key: need(row[key]) for key in ("trading", "leftover", "total")}})
+            for lot in row["holdings"]:
+                if not isinstance(lot["venue"], str) or not isinstance(lot["withdrawn"], bool):
+                    raise ValueError("bad holding")
+                qty, cost = need(lot["qty"]), optional(lot["cost"])
+                holdings.append({
+                    "coin": coin, "venue": lot["venue"], "withdrawn": lot["withdrawn"],
+                    "qty": qty, "cost": cost, "bid": need(lot["bid"]), "value": need(lot["value_usd"]),
+                    "open": optional(lot["open_usd"]), "since": optional(lot["since"]),
+                    "paid": None if cost is None else qty * cost,
+                })
+        return {"updated": tracker_time(raw["updated_utc"]), "sums": sums, "coins": coins, "holdings": holdings}
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def parse_inventory_history(text: str) -> list[tuple]:
+    """(time, trading, leftover, total) per complete line; damaged lines are skipped."""
+    points = []
+    for line in text[: text.rfind("\n") + 1].splitlines():
+        cells = line.split(",")
+        if len(cells) != 6:
+            continue
+        try:
+            moment = tracker_time(cells[0])
+            values = [finite_decimal(float(cell)) for cell in cells[1:4]]
+        except ValueError:
+            continue
+        if None not in values:
+            points.append((moment, *values))
+    points.sort(key=lambda point: point[0])
+    step = max(1, math.ceil(len(points) / INVENTORY_HISTORY_POINTS))
+    return points[::-1][::step][::-1]  # counted from the end, so the newest point always stays
+
+
+def load_inventory() -> dict | None:
+    """The leftover tracker's latest numbers and their history; None when missing or unreadable."""
+    try:
+        with open(INVENTORY_PNL_PATH, "rb") as handle:
+            data = handle.read(INVENTORY_MAX_BYTES + 1)
+        if len(data) > INVENTORY_MAX_BYTES:
+            return None
+        inventory = parse_inventory(json.loads(data))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if inventory is None:
+        return None
+    try:
+        with open(INVENTORY_HISTORY_PATH, "rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            start = max(0, size - INVENTORY_MAX_BYTES)
+            handle.seek(start)
+            text = handle.read(INVENTORY_MAX_BYTES).decode("utf-8", "replace")
+        # A read that starts mid-file most likely starts mid-line; that line is dropped.
+        inventory["history"] = parse_inventory_history(text.split("\n", 1)[-1] if start else text)
+    except OSError:
+        inventory["history"] = []
+    return inventory
+
+
+def cents(value: Decimal, signed: bool = False) -> str:
+    """Dollars with two decimals, so a column of small gains and losses lines up."""
+    rounded = value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    sign = "\u2212" if rounded < 0 else "+" if signed and rounded > 0 else ""
+    return f"{sign}${abs(rounded):,.2f}"
+
+
+def coin_price(value: Decimal) -> str:
+    """Four significant digits and never an exponent: 0.00003652, 1.945, 87,250.00."""
+    return f"{value:,.{max(2, 3 - value.adjusted()) if value else 2}f}"
+
+
+def tone_of(value: Decimal | None) -> str:
+    return "" if not value else "pos" if value > 0 else "neg"
+
+
+def held_time(since: Decimal | None, now: datetime) -> str:
+    if since is None:
+        return "not known"
+    hours = max(0, int((now.timestamp() - float(since)) // 3600))
+    return f"{hours} h" if hours < 72 else f"{hours // 24} d"
+
+
+def inventory_age(inventory: dict, now: datetime) -> str:
+    """When the tracker last ran, as a warning once it has missed three cycles."""
+    seconds = (now - inventory["updated"]).total_seconds()
+    age = html.escape(format_age(seconds))
+    if seconds > INVENTORY_STALE_SECONDS:
+        return f'<p class="problem">Old numbers: the leftover tracker last ran {age}. Prices may have moved since.</p>'
+    return f'<p class="acct">Leftover tracker updated {age}</p>'
+
+
+def leftover_tiles(inventory: dict) -> str:
+    """Trading profit, leftover result, their sum, and coins held against the buying limit."""
+    sums = inventory["sums"]
+    tiles = []
+    for label, key, note in (
+        ("Trading profit", "trading", "Matched buys and sells, after fees"),
+        ("Leftover coins", "leftover", "Coins already sold and coins still held"),
+        ("Real total", "total", "The number to judge by"),
+    ):
+        tone = tone_of(sums[key])
+        tiles.append(
+            f'<section class="dash-tile" aria-label="{label}"><p class="tb-label">{label}</p>'
+            f'<p class="tb-value{" " + tone if tone else ""}">{html.escape(cents(sums[key], signed=True))}</p>'
+            f'<p class="tb-split">{note}</p></section>'
+        )
+    held = sums["held_live_usd"]
+    over = held > LEFTOVER_CAP_USD
+    share = min(Decimal(100), max(Decimal(0), held / LEFTOVER_CAP_USD * 100))
+    note = f"Over the {cents(LEFTOVER_CAP_USD)} limit" if over else f"Of the {cents(LEFTOVER_CAP_USD)} limit"
+    tiles.append(
+        '<section class="dash-tile" aria-label="Coins held now"><p class="tb-label">Coins held now</p>'
+        f'<p class="tb-value">{html.escape(cents(held))}</p>'
+        f'<p class="tb-split">{html.escape(note)}, withdrawn coins not counted</p>'
+        f'<div class="meter{" over" if over else ""}"><i style="width:{share:.0f}%"></i></div></section>'
+    )
+    return f'<div class="dash-cards lo-tiles">{"".join(tiles)}</div>'
+
+
+def leftover_summary(inventory: dict | None, now: datetime | None = None) -> str:
+    """The block above the Spot XEMM cards: four tiles and the way to the full page."""
+    link = '<span class="open">Open profit and leftovers &rsaquo;</span></a>'
+    strip = f'<a class="unlabeled-strip leftover-link" href="{LEFTOVERS_PATH}">'
+    if inventory is None:
+        return f"{strip}<span>Leftover coin numbers are not available right now.</span>{link}"
+    return (
+        '<section aria-label="Profit and leftovers"><h2 class="pnl-heading">Profit and leftovers</h2>'
+        f"{inventory_age(inventory, now or datetime.now(timezone.utc))}{leftover_tiles(inventory)}"
+        f"{strip}<span>All Spot XEMM runs on file, leftover coins included. "
+        f"The P&amp;L at the top covers only each bot's latest run.</span>{link}</section>"
+    )
+
+
+LEFTOVERS_CSS = """
+.acct a { color: var(--soft); text-underline-offset: 3px; }
+.lo-card { margin: 0 0 16px; padding: 18px 20px 20px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
+.lo-card h2 { margin: 0 0 4px; font: 20px/1.15 Georgia, serif; }
+.lo-card > p { margin: 0 0 14px; font-size: 13px; color: var(--muted); }
+.lo-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr)); gap: 0 16px; align-items: start; }
+.lo-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.lo-table { width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.lo-table th, .lo-table td { padding: 9px 8px; text-align: right; border-bottom: 1px solid var(--line); color: var(--ink); }
+.lo-table th:first-child { position: sticky; left: 0; padding-left: 0; text-align: left; background: var(--card); }
+.lo-table thead th { font-size: 12px; font-weight: 500; color: var(--muted); }
+.lo-table small { display: block; font-size: 12px; font-weight: 500; color: var(--muted); }
+.lo-table .lo-sum th, .lo-table .lo-sum td { font-weight: 650; }
+.lo-table .pos, .lo-val.pos { color: var(--ok); }
+.lo-table .neg, .lo-val.neg { color: var(--bad); }
+.lo-bar { display: grid; grid-template-columns: 112px minmax(0, 1fr) 68px; gap: 10px; align-items: center; padding: 5px 0; font-size: 13px; }
+.lo-val { text-align: right; font-weight: 650; font-variant-numeric: tabular-nums; }
+.lo-track { position: relative; height: 22px; }
+.lo-track i { position: absolute; min-width: 2px; border-radius: 2px; }
+.lo-track .zero { top: -5px; bottom: -5px; width: 1px; min-width: 1px; background: var(--muted); }
+.c-pos { background: var(--ok); } .c-neg { background: var(--bad); } .c-all { background: var(--soft); }
+.c-trading { background: var(--xemm); } .c-leftover { background: var(--arb); }
+.lo-key { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0 0 12px; font-size: 13px; color: var(--soft); }
+.lo-key i { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 2px; }
+.lo-plot { position: relative; height: 230px; margin-left: 46px; }
+.lo-plot svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.lo-plot polyline { fill: none; stroke-width: 2.5; vector-effect: non-scaling-stroke; }
+.lo-plot .s-trading { stroke: var(--xemm); } .lo-plot .s-leftover { stroke: var(--arb); } .lo-plot .s-total { stroke: var(--ink); }
+.lo-tick { position: absolute; left: 0; right: 0; border-top: 1px solid var(--line); }
+.lo-tick.zero { border-color: var(--muted); }
+.lo-tick span { position: absolute; white-space: nowrap; right: 100%; top: -8px; padding-right: 8px; font-size: 12px; line-height: 16px; color: var(--muted); }
+.lo-times { display: flex; justify-content: space-between; margin: 8px 0 0 46px; font-size: 12px; color: var(--muted); }
+"""
+
+
+def holdings_table(holdings: list[dict], now: datetime) -> str:
+    def cell(value: Decimal | None, text: str = "", tone: str = "") -> str:
+        shown = html.escape(text) if value is not None else "not known"
+        return f'<td class="{tone}">{shown}</td>' if tone else f"<td>{shown}</td>"
+
+    def gain_cells(gain: Decimal | None, paid: Decimal | None) -> str:
+        share = gain / paid * 100 if gain is not None and paid else None
+        percent = "" if share is None else f"{share:+.1f}%".replace("-", "\u2212")
+        dollars = "" if gain is None else cents(gain, signed=True)
+        return cell(gain, dollars, tone_of(gain)) + cell(share, percent, tone_of(share))
+
+    def total_of(lots: list[dict], key: str) -> Decimal | None:
+        values = [lot[key] for lot in lots]
+        return None if None in values else sum(values, Decimal(0))
+
+    lines = []
+    for withdrawn, name in ((False, "On our venues"), (True, "Withdrawn")):
+        lots = [lot for lot in holdings if lot["withdrawn"] is withdrawn]
+        if not lots:
+            continue
+        for lot in sorted(lots, key=lambda lot: lot["value"], reverse=True):
+            venue = LEFTOVER_VENUE_NAMES.get(lot["venue"], venue_name(lot["venue"]))
+            paid = lot["paid"]
+            lines.append(
+                f'<tr><th scope="row">{html.escape(lot["coin"])}<small>{html.escape(venue)}</small></th>'
+                f'<td>{lot["qty"]:,.{0 if abs(lot["qty"]) >= 1000 else 2}f}</td>'
+                + cell(lot["cost"], "" if lot["cost"] is None else "$" + coin_price(lot["cost"]))
+                + f'<td>${coin_price(lot["bid"])}</td>'
+                + cell(paid, "" if paid is None else cents(paid))
+                + f'<td>{html.escape(cents(lot["value"]))}</td>'
+                + gain_cells(lot["open"], paid)
+                + f'<td>{held_time(lot["since"], now)}</td><td>{"Withdrawn" if withdrawn else "Held"}</td></tr>'
+            )
+        paid, gain = total_of(lots, "paid"), total_of(lots, "open")
+        lines.append(
+            f'<tr class="lo-sum"><th scope="row">{name}</th><td></td><td></td><td></td>'
+            + cell(paid, "" if paid is None else cents(paid))
+            + f'<td>{html.escape(cents(total_of(lots, "value")))}</td>{gain_cells(gain, paid)}<td></td><td></td></tr>'
+        )
+    head = "".join(
+        f'<th scope="col">{name}</th>' for name in
+        ("Coin", "Amount", "Bought at", "Price now", "Paid", "Worth now", "P&amp;L $", "P&amp;L %", "Held for", "Status")
+    )
+    return (
+        '<div class="lo-scroll" tabindex="0" role="region" aria-label="Coins still held">'
+        f'<table class="lo-table"><thead><tr>{head}</tr></thead><tbody>{"".join(lines)}</tbody></table></div>'
+    )
+
+
+def bar_rows(rows: list[tuple]) -> str:
+    """Rows of (label, [(from, to, colour)], result) drawn on one shared dollar scale."""
+    ends = [end for _label, spans, _result in rows for start, stop, _colour in spans for end in (start, stop)]
+    low, high = min([Decimal(0), *ends]), max([Decimal(0), *ends])
+    width = (high - low) or Decimal(1)
+    zero = f'<i class="zero" style="left:{-low / width * 100:.2f}%"></i>'
+    parts = []
+    for label, spans, result in rows:
+        height = 100 // len(spans)
+        bars = "".join(
+            f'<i class="{colour}" style="left:{(min(start, stop) - low) / width * 100:.2f}%;'
+            f'width:{abs(stop - start) / width * 100:.2f}%;top:{index * height}%;height:{height - 8}%"></i>'
+            for index, (start, stop, colour) in enumerate(spans)
+        )
+        parts.append(
+            f'<div class="lo-bar"><span>{html.escape(label)}</span><div class="lo-track">{zero}{bars}</div>'
+            f'<span class="lo-val {tone_of(result)}">{html.escape(cents(result, signed=True))}</span></div>'
+        )
+    return "".join(parts)
+
+
+def money_steps(inventory: dict) -> str:
+    """Trading profit, then what each group of leftover coins added or took, then the real total."""
+    sums, holdings = inventory["sums"], inventory["holdings"]
+    steps = [("Trading profit", sums["trading"])]
+    if any(lot["open"] is None for lot in holdings):
+        steps.append(("Leftover coins", sums["leftover"]))  # no buy price, so no honest split
+    else:
+        held = sum((lot["open"] for lot in holdings if not lot["withdrawn"]), Decimal(0))
+        gone = sum((lot["open"] for lot in holdings if lot["withdrawn"]), Decimal(0))
+        steps += [("Already sold", sums["leftover"] - held - gone), ("Still held", held)]
+        if any(lot["withdrawn"] for lot in holdings):
+            steps.append(("Withdrawn", gone))
+    rows, running = [], Decimal(0)
+    for label, change in steps:
+        rows.append((label, [(running, running + change, "c-pos" if change >= 0 else "c-neg")], change))
+        running += change
+    rows.append(("Real total", [(Decimal(0), sums["total"], "c-all")], sums["total"]))
+    return bar_rows(rows)
+
+
+def chart_ticks(low: Decimal, high: Decimal) -> list[Decimal]:
+    """Round dollar steps covering low to high, five or so lines at most."""
+    span = max(high - low, Decimal("0.04"))
+    unit = Decimal(10) ** (span / 4).adjusted()
+    step = next(unit * size for size in (1, 2, 5, 10) if unit * size * 4 >= span)
+    first, last = math.floor(low / step), math.ceil(high / step)
+    return [step * index for index in range(first, max(last, first + 1) + 1)]
+
+
+def history_chart(history: list[tuple]) -> str:
+    if len(history) < 2 or history[0][0] == history[-1][0]:
+        return '<p class="empty-type">Not enough history yet. The tracker adds one point per cycle.</p>'
+    values = [value for point in history for value in point[1:]]
+    ticks = chart_ticks(min([Decimal(0), *values]), max([Decimal(0), *values]))
+    low, high = ticks[0], ticks[-1]
+    start, end = history[0][0], history[-1][0]
+    lines, key = [], []
+    for column, (name, label) in enumerate(
+        (("trading", "Trading"), ("leftover", "Leftover"), ("total", "Real total")), start=1
+    ):
+        points = " ".join(
+            f"{(point[0] - start) / (end - start) * 1000:.1f},{(high - point[column]) / (high - low) * 1000:.1f}"
+            for point in history
+        )
+        lines.append(f'<polyline class="s-{name}" points="{points}"/>')
+        colour = "background:var(--ink)" if name == "total" else ""
+        key.append(
+            f'<span><i class="c-{name}" style="{colour}"></i>{label} '
+            f"{html.escape(cents(history[-1][column], signed=True))}</span>"
+        )
+    grid = "".join(
+        f'<div class="lo-tick{" zero" if not tick else ""}" style="top:{(high - tick) / (high - low) * 100:.2f}%">'
+        f"<span>{html.escape(axis_dollars(tick))}</span></div>"
+        for tick in ticks
+    )
+    times = "".join(
+        f"<span>{html.escape(manila_time(int(moment.timestamp() * 1000)))}</span>" for moment in (start, end)
+    )
+    return (
+        f'<div class="lo-key">{"".join(key)}</div><div class="lo-plot" role="img" '
+        f'aria-label="Trading, leftover and real total in dollars over time">{grid}'
+        f'<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">{"".join(lines)}</svg></div>'
+        f'<div class="lo-times">{times}</div>'
+    )
+
+
+def axis_dollars(value: Decimal) -> str:
+    sign = "\u2212" if value < 0 else ""
+    return f"{sign}${abs(value):,.{0 if value == value.to_integral_value() else 2}f}"
+
+
+def leftovers_body(inventory: dict | None, now: datetime | None = None) -> str:
+    now = now or datetime.now(timezone.utc)
+    head = (
+        '<header class="head"><div><h1>Profit and leftovers</h1>'
+        "<p>Read only. All Spot XEMM runs on file. It refreshes every 10 minutes.</p>"
+        '<p class="acct"><a href="/spot-xemm">&lsaquo; Back to Spot XEMM</a></p>'
+    )
+    if inventory is None:
+        return (
+            f"{head}</div></header>"
+            '<p class="empty-type">The leftover tracker\'s file is missing or could not be read, '
+            "so no numbers are shown. They return after its next good run.</p>"
+        )
+    coins = sorted(inventory["coins"], key=lambda row: row["total"], reverse=True)
+    small = Decimal("0.05")
+    shown = [row for row in coins if max(abs(row["trading"]), abs(row["leftover"])) >= small]
+    hidden = len(coins) - len(shown)
+    left_out = f" {hidden} with under 5 cents either way left out." if hidden else ""
+    by_coin = bar_rows([
+        (row["coin"], [(Decimal(0), row["trading"], "c-trading"), (Decimal(0), row["leftover"], "c-leftover")], row["total"])
+        for row in shown
+    ])
+    note = "P&amp;L is what selling now would give, after the sale fee."
+    if any(lot["withdrawn"] for lot in inventory["holdings"]):
+        note += " Withdrawn coins are valued at today's price; their real outcome is unknown."
+    table = (
+        holdings_table(inventory["holdings"], now) if inventory["holdings"]
+        else '<p class="empty-type">No coins held.</p>'
+    )
+    return (
+        f"{head}{inventory_age(inventory, now)}</div></header>{leftover_tiles(inventory)}"
+        f'<section class="lo-card"><h2>Coins still held</h2><p>{note}</p>{table}</section>'
+        '<div class="lo-two"><section class="lo-card"><h2>Where the money went</h2>'
+        f"<p>From trading profit down to the real total.</p>{money_steps(inventory)}</section>"
+        f'<section class="lo-card"><h2>Result by coin</h2><p>Best first.{left_out}</p>'
+        '<div class="lo-key"><span><i class="c-trading"></i>Trading</span>'
+        f'<span><i class="c-leftover"></i>Leftover</span></div>{by_coin}</section></div>'
+        '<section class="lo-card"><h2>Over time</h2><p>One point per tracker run, times in Manila.</p>'
+        f'{history_chart(inventory["history"])}</section>'
+    )
+
+
+def leftovers_page(inventory: dict | None, now: datetime | None = None) -> bytes:
+    """Spot XEMM's trading profit next to what its leftover coins earned or lost."""
+    return document(
+        "Profit and leftovers · Hummingbot",
+        "bots",
+        leftovers_body(inventory, now),
+        tabs=type_tabs("spot-xemm"),
+        extra_css=LEFTOVERS_CSS,
+    )
+
+
+def type_body(
+    slug: str, rows: list[dict], problem: str = "", built_at: float | None = None, top: str = ""
+) -> str:
     name = BOT_TYPE_NAMES.get(slug, UNLABELED_NAME)
     type_rows = rows_for_type(rows, slug)
     cards = [row for row in type_rows if not on_standby(row)]
@@ -3184,6 +3603,7 @@ def type_body(slug: str, rows: list[dict], problem: str = "", built_at: float | 
     body.append("</div></header>")
     if problem:
         body.append(f"<p class='problem'>{html.escape(problem)}</p>")
+    body.append(top)
     if not type_rows and not problem:
         labels_file = LABELS_PATH.as_posix()
         if slug == UNLABELED_SLUG:
@@ -3198,13 +3618,15 @@ def type_body(slug: str, rows: list[dict], problem: str = "", built_at: float | 
     return "".join(body)
 
 
-def type_page(slug: str, rows: list[dict], problem: str = "", built_at: float | None = None) -> bytes:
-    """One bot type's page (or the Unlabeled list), with today's bot cards unchanged."""
+def type_page(
+    slug: str, rows: list[dict], problem: str = "", built_at: float | None = None, top: str = ""
+) -> bytes:
+    """One bot type's page (or the Unlabeled list); `top` is ready HTML shown above the bot cards."""
     name = BOT_TYPE_NAMES.get(slug, UNLABELED_NAME)
     return document(
         f"{name} · Hummingbot",
         "bots",
-        type_body(slug, rows, problem=problem, built_at=built_at),
+        type_body(slug, rows, problem=problem, built_at=built_at, top=top),
         tabs=type_tabs(slug),
     )
 
@@ -5613,7 +6035,8 @@ def serve_type(slug: str) -> bytes:
             "Loading bot data…",
             tabs=type_tabs(slug),
         )
-    return type_page(slug, rows or [], problem, built_at=built_at)
+    top = leftover_summary(load_inventory()) if slug == "spot-xemm" else ""
+    return type_page(slug, rows or [], problem, built_at=built_at, top=top)
 
 
 def serve_accounts() -> bytes:
@@ -5707,6 +6130,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/tasks":
             self._send_html(tasks_page())
+            return
+        if path == LEFTOVERS_PATH:
+            self._send_html(leftovers_page(load_inventory()))
             return
         if path in TYPE_PATHS:
             self._send_html(serve_type(TYPE_PATHS[path]))
