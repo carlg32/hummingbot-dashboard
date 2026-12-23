@@ -110,6 +110,9 @@ Intents:
   after Perps Directional: its own tab and page at /btc-spot-directional, typed from the
   labels file's style ignoring case, and a Dashboard P&L tile like the others (bot count,
   P&L, link to its page).
+- One venue on BTC Spot Directional cards: such a bot trades one pair on one venue, so its
+  card drops the second venue and second Balance row that its controller's price-feed
+  connector added, and its balance shows BTC and/or USDT. Other types keep every leg.
 """
 
 import http.client
@@ -458,6 +461,26 @@ sell_levels_targets_amount:
   - ["0.0027", "1"]
 
 min_profitability: 0.0001
+"""
+
+HB6_BTC_MANAGER = """\
+script_file_name: v2_with_controllers.py
+controllers_config:
+- btc_manager.yml
+max_global_drawdown_quote: null
+max_controller_drawdown_quote: null
+"""
+
+HB6_BTC_MANAGER_CONTROLLER = """\
+id: btc_manager
+controller_name: btc_manager
+controller_type: generic
+connector_name: binance.test03
+trading_pair: BTC-USDT
+candles_connector: binance
+total_amount_quote: 1400
+dry_run: false         # REAL ORDERS
+check_balance: true
 """
 
 
@@ -1444,6 +1467,44 @@ class BalancesTest(unittest.TestCase):
         card = parse([make_row("hummingbot", style="Directional", script="btc.py", balances=balances)]).cards[0]
 
         self.assertEqual(card["balances"]["rows"], [["Binance", "0.00642 BTC · 1250.40 USDT"]])
+
+    def test_btc_spot_directional_card_shows_one_venue_and_its_btc_and_usdt(self):
+        # One venue on BTC Spot Directional cards: hb6 trades BTC-USDT on binance.test03,
+        # and its candles_connector (plain binance, no key file on hb6) is only a price feed.
+        root = self.folder / "hb6"
+        write_instance(
+            root, {"btc_manager.yml": HB6_BTC_MANAGER}, {"btc_manager.yml": HB6_BTC_MANAGER_CONTROLLER},
+            [("logs_btc_manager.log", 0)],
+        )
+        labels = self.folder / "bot-labels.yml"
+        live = {"BTC": "0.02979235", "USDT": "0", "BNB": "0.00071"}
+        after_first_slice = {"BTC": "0.01787541", "USDT": "554.62", "BNB": "0.00071"}
+        cases = (
+            ("BTC Spot Directional", live, [["Binance", "BTC-USDT"]], [["Binance", "0.02979 BTC"]]),
+            (
+                "BTC Spot Directional", after_first_slice,
+                [["Binance", "BTC-USDT"]], [["Binance", "0.01788 BTC · 554.62 USDT"]],
+            ),
+            (
+                "Perps Directional", live,
+                [["Binance", "BTC-USDT"], ["Binance", ""]],
+                [["Binance", "0.02979 BTC"], ["Binance", "No keys on this host"]],
+            ),
+        )
+        for style, answer, venues, balance_rows in cases:
+            with self.subTest(style=style, answer=answer):
+                server.BALANCE_CACHE.clear()
+                labels.write_text(f"hb6:\n  phase: Initial Connector Test\n  style: {style}\n", encoding="utf-8")
+                bridge = FakeBridge(
+                    totals={"hb6": {"binance.test03": answer}}, connectors={"hb6": ["binance.test03"]}
+                )
+                with mock.patch.object(server, "LABELS_PATH", labels):
+                    rows, note = self.build(bridge, [{"name": "hb6", "status": "running"}], {"hb6": root})
+                card = parse_type(server.bot_type(style), rows, note).cards[0]
+
+                self.assertEqual(card["container"], "hb6")
+                self.assertEqual(card["rows"], venues)
+                self.assertEqual(card["balances"]["rows"], balance_rows)
 
     def test_a_traded_asset_with_zero_balance_is_left_out(self):
         # HUD-22: zero balances stay hidden even when the asset is on a pair.
