@@ -4733,8 +4733,13 @@ def load_spot_xemm_runs() -> list[dict]:
     return runs
 
 
-def runs_body(runs: list[dict]) -> str:
-    """One table of Spot XEMM runs, newest first, with the page's money format."""
+def runs_body(runs: list[dict], inventory: dict | None = None, now: datetime | None = None) -> str:
+    """The leftovers page's four tiles, then one table of Spot XEMM runs, newest first."""
+    if inventory is None:
+        age, tiles = "", '<p class="empty-type">Leftover coin numbers are not available right now.</p>'
+    else:
+        age = inventory_age(inventory, now or datetime.now(timezone.utc))
+        tiles = leftover_tiles(inventory)
     count = len(runs)
     noun = "run" if count == 1 else "runs"
     lines = []
@@ -4771,7 +4776,7 @@ def runs_body(runs: list[dict]) -> str:
         '<header class="head"><div><h1>Runs</h1>'
         "<p>Read only. Every reviewed Spot XEMM run, newest first. It refreshes every 10 minutes.</p>"
         '<p class="acct"><a href="/spot-xemm">&lsaquo; Back to Spot XEMM</a></p>'
-        "</div></header>"
+        f"{age}</div></header>{tiles}"
         f'<section class="runs-card"><h2>{count} {noun}</h2>'
         "<p>Net P&amp;L and volume as each run's review gives them, USDT and USDC counted as $1. Dates in Manila.</p>"
         '<div class="runs-scroll" tabindex="0" role="region" aria-label="Spot XEMM runs">'
@@ -4780,12 +4785,12 @@ def runs_body(runs: list[dict]) -> str:
     )
 
 
-def runs_page(runs: list[dict]) -> bytes:
-    """Spot XEMM's reviewed runs in one table, read from the run summary files."""
+def runs_page(runs: list[dict], inventory: dict | None = None, now: datetime | None = None) -> bytes:
+    """Spot XEMM's reviewed runs in one table, under the same four tiles as the leftovers page."""
     return document(
         "Runs · Hummingbot",
         "bots",
-        runs_body(runs),
+        runs_body(runs, inventory, now),
         tabs=type_tabs("spot-xemm"),
         extra_css=RUNS_CSS,
     )
@@ -7630,7 +7635,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_html(leftovers_page(load_inventory()))
             return
         if path == RUNS_PATH:
-            self._send_html(runs_page(load_spot_xemm_runs()))
+            self._send_html(runs_page(load_spot_xemm_runs(), load_inventory()))
             return
         if path in TYPE_PATHS:
             self._send_html(serve_type(TYPE_PATHS[path]))
