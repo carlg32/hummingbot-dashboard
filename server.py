@@ -4525,6 +4525,7 @@ def parse_inventory(raw: object) -> dict | None:
 
     One bad row rejects the whole file: the sums cover all rows, so a dropped row would leave
     a page that does not add up. Cost, gain and buy time may be null; those read "not known".
+    "frozen_at" is when a withdrawn coin's price was locked; older tracker files leave it out.
     """
     def need(value: object) -> Decimal:
         number = finite_decimal(value)
@@ -4551,6 +4552,7 @@ def parse_inventory(raw: object) -> dict | None:
                     "coin": coin, "venue": lot["venue"], "withdrawn": lot["withdrawn"],
                     "qty": qty, "cost": cost, "bid": need(lot["bid"]), "value": need(lot["value_usd"]),
                     "open": optional(lot["open_usd"]), "since": optional(lot["since"]),
+                    "frozen": optional(lot.get("frozen_at")) if lot["withdrawn"] else None,
                     "paid": None if cost is None else qty * cost,
                 })
         return {"updated": tracker_time(raw["updated_utc"]), "sums": sums, "coins": coins, "holdings": holdings}
@@ -4618,10 +4620,12 @@ def tone_of(value: Decimal | None) -> str:
     return "" if not value else "pos" if value > 0 else "neg"
 
 
-def held_time(since: Decimal | None, now: datetime) -> str:
+def held_time(since: Decimal | None, now: datetime, frozen: Decimal | None = None) -> str:
+    """How long a coin was held, up to the moment its price was locked if it was withdrawn."""
     if since is None:
         return "not known"
-    hours = max(0, int((now.timestamp() - float(since)) // 3600))
+    end = now.timestamp() if frozen is None else float(frozen)
+    hours = max(0, int((end - float(since)) // 3600))
     return f"{hours} h" if hours < 72 else f"{hours // 24} d"
 
 
@@ -4733,7 +4737,10 @@ def holdings_table(holdings: list[dict], now: datetime) -> str:
             continue
         for lot in sorted(lots, key=lambda lot: lot["value"], reverse=True):
             venue = LEFTOVER_VENUE_NAMES.get(lot["venue"], venue_name(lot["venue"]))
-            paid = lot["paid"]
+            paid, frozen = lot["paid"], lot["frozen"]
+            status = "Withdrawn" if withdrawn else "Held"
+            if frozen is not None:
+                status += f"<small>Frozen {html.escape(manila_time(int(frozen * 1000)))}</small>"
             lines.append(
                 f'<tr><th scope="row">{html.escape(lot["coin"])}<small>{html.escape(venue)}</small></th>'
                 f'<td>{lot["qty"]:,.{0 if abs(lot["qty"]) >= 1000 else 2}f}</td>'
@@ -4742,7 +4749,7 @@ def holdings_table(holdings: list[dict], now: datetime) -> str:
                 + cell(paid, "" if paid is None else cents(paid))
                 + f'<td>{html.escape(cents(lot["value"]))}</td>'
                 + gain_cells(lot["open"], paid)
-                + f'<td>{held_time(lot["since"], now)}</td><td>{"Withdrawn" if withdrawn else "Held"}</td></tr>'
+                + f'<td>{held_time(lot["since"], now, frozen)}</td><td>{status}</td></tr>'
             )
         paid, gain = total_of(lots, "paid"), total_of(lots, "open")
         lines.append(
@@ -4875,7 +4882,13 @@ def leftovers_body(inventory: dict | None, now: datetime | None = None) -> str:
         for row in shown
     ])
     note = "P&amp;L is what selling now would give, after the sale fee."
-    if any(lot["withdrawn"] for lot in inventory["holdings"]):
+    gone = [lot for lot in inventory["holdings"] if lot["withdrawn"]]
+    if gone and all(lot["frozen"] is not None for lot in gone):
+        note += (
+            " Withdrawn coins are frozen at the price when they were marked withdrawn, so they no longer move."
+            " Their real sale prices are not on file."
+        )
+    elif gone:
         note += " Withdrawn coins are valued at today's price; their real outcome is unknown."
     table = (
         holdings_table(inventory["holdings"], now) if inventory["holdings"]
