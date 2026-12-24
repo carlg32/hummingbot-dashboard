@@ -15,7 +15,7 @@ Notes and Tasks do not auto-refresh, so typing is never lost; both load their da
 
 Each bot card on a type page shows:
 
-- whether the container is running, and Bot has stopped when the bot program inside it is not running
+- two separate badges: the container's state read from Docker (Container running since its start time, or Container state unknown), and the bot program's state (Bot running, Bot has stopped, or Bot state unknown)
 - phase: Initial Connector Test, Live Run Test, Production Run, or Unlabeled
 - trading style: Perps XEMM, Spot XEMM, Arbitrage, Market Making, Perps Directional, BTC Spot Directional, or another labels-file style such as Unlabeled
 - trading numbers: the run number, with P&L, trading volume, fill count and duration from that run's review summary or, before a review, from the bot's strategy database, and an All Runs list of every finished run
