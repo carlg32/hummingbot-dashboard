@@ -2,11 +2,12 @@
 
 A private page that lists running Hummingbot bots and connected venue accounts, and keeps private notes and tasks. It saves notes and tasks only; it cannot place, cancel, start, or stop a trade.
 
-A left rail of large icons (a top bar on a phone) switches between five sections, with a thin divider before Notes and Tasks, and the Bots section has a row of named type tabs:
+A left rail of large icons (a top bar on a phone) switches between six sections, in the order Dashboard, Bots, Dry Runs, Accounts, then a thin divider before Notes and Tasks. The Bots and Dry Runs sections each have a row of named tabs:
 
 - **Dashboard** (the default at `/`): stat tiles only, no bot cards. It shows Total Balance and the account count equal to the Accounts page, each with a Spot, Perps and Vault split; the Running, With data and On standby bot counts; and one P&L tile for each of the six bot types in the order Perps XEMM, Spot XEMM, Arbitrage, Market Making, Perps Directional, BTC Spot Directional, each with its bot count and linking to its page. A run whose P&L the review left null (or whose trading numbers could not be read) is skipped and the tile says how many. An Unlabeled strip appears only when an untyped bot exists, and opens `/unlabeled`. A Dashboard visit schedules both the Dashboard and Accounts snapshots; account figures say Loading until the Accounts snapshot exists.
 - **Bots**: one rail icon marked current on every type page, with named tabs for the six types at `/perps-xemm`, `/spot-xemm`, `/arbitrage`, `/market-making`, `/perps-directional` and `/btc-spot-directional`, plus `/unlabeled` for untyped bots. Each type page shows today's bot cards, unchanged, for bots of that type, a header with the type name, bot count and the same P&L as its Dashboard tile, any skipped-run count, that type's standby bots by name, and the wallet line. The exception is `BTC Spot Directional` bots, which use the full-width card described below. A type with no bots says so and names the labels file (`/var/lib/openbot/bot-labels.yml`). Type comes from the labels file's `style` line, ignoring case; `Directional` reads as Perps Directional, `BTC Spot Directional` is its own type, and anything outside the six types (`Unlabeled`, `XEMM`, or no label) is untyped and listed at `/unlabeled`. `bot-labels.example.yml` lists the six names.
 - **Profit and leftovers** at `/spot-xemm/leftovers`, under the Spot XEMM tab: what the bots earned from trading, what the coins left over from those runs earned or lost, and the two added together. `/spot-xemm` shows the same four headline numbers above its bot cards and links here. See Leftover coins below.
+- **Dry Runs**: one flask icon, after Bots, marked current on both pages, with two named tabs: Session Breakout at `/dry-runs/session-breakout` (the icon opens it) and Squeeze Breakout at `/dry-runs/squeeze-breakout`. Each page shows one paper run's full-width card, read only. See Dry Runs below.
 - **Accounts** at `/accounts`: every connector Hummingbot has keys for except KuCoin, such as Binance, Hyperliquid, Evedex, GRVT, Lighter, dYdX and Derive, with the balances each exchange reports as a USDT total and a pie chart, split into Spot, Perps and Vault sections (bot keys by market from the connector; `_perpetual` is perps); a Vault wallet with a public address shows the chain balances last saved for it
 - **Notes** at `/notes`: one searchable grid of notes (words and `#tag`, focused with `/`), tag chips with counts, and Manage tags to add, rename, merge or delete tags. New note (or the `n` key) opens an editor with title, body, tags and pin; Ctrl+Enter saves, and Escape asks before dropping edits. Pinned notes sit above Others, and a 2 or 4 column switch is remembered by the browser.
 - **Tasks** at `/tasks`: two fixed cards, Hummingbot first and Duma second, side by side on a wide screen and stacked on a phone. Each has its open count, an add row that clears after saving, open tasks with dated ones earliest first then undated newest first, Overdue/Today/date chips by Manila date, a WIP toggle chip, Edit (title, due date, list), Delete with a confirm, and a Done section with Clear done and a confirm. Ticking a task moves it to Done.
@@ -95,6 +96,32 @@ The page reads these files and never writes to that folder. It groups them by co
 `/spot-xemm` shows a second strip directly below the profit and leftovers strip, reading "Every reviewed Spot XEMM run in one table, with net P&L, pair, venues and volume." with a Runs link on the right. It appears even when the leftover numbers are unavailable, and only on the Spot XEMM page. It opens `/spot-xemm/runs`, under the Spot XEMM tab, with a Back to Spot XEMM link, the same four tiles as the profit and leftovers page (Trading profit, Leftover coins, Real total, Coins held now) with the tracker's age, and one table of Spot XEMM runs, newest first. The tiles come from the leftover tracker's file, not from adding up the table. When that file is missing or unreadable, a short line replaces the tiles and the table still shows.
 
 The table has the columns Run, Date, Net P&L, Pair, Venues and Volume. It reads the same schema 1 `*/06-review/run-summary.json` files under the runs folder as All Runs, keeping only files whose settings name says spot XEMM and that name a run number. Run reads `Run N`; Date is the Manila day of `start_utc`, or `end_utc` when the start was not read, as All Runs shows. Net P&L and Volume use the page's money format, and a null value reads `not read`. A pair written twice is shown once, and venue names drop a trailing ` spot`, with `okx` and `mexc` shown as OKX and MEXC and `gate_io` as Gate. Every value is escaped; a bad file is skipped and logged once per version. The page is read only and refreshes every 10 minutes.
+
+## Dry Runs
+
+The two Dry Runs pages show paper runs of perps strategies that trade with paper money inside a separate practice machine (the Incus instance `openrig-sandbox`, which runs its own Docker). They are read only: they cannot trade, start, or stop a bot, and they write nothing to the run's files. Each page says so and refreshes every 10 minutes.
+
+Each page has one card in the BTC Spot Directional card's layout:
+
+- a header with the strategy name, the container's state, the bot's state, and a Paper chip; the venue line Binance perps with the pair SOL-USDT
+- the SOL price now and its change since the 8:00 AM Manila daily open
+- a daily SOL-USDT candle chart with 30D, 90D and 1Y ranges (30D default, the chosen range remembered in the browser). When a paper position is open, its entry price is a dashed line and its entry day is marked. There are no sell bands or buy-back lines, because these strategies have none.
+- tiles for Start capital, P&L and the paper position
+- Script and Container at the bottom
+
+**Session Breakout** (container `hb-session-breakout`) reads three files from its paper run's folder in the practice machine, `/home/team/hummingbot/session-breakout/data/dry_run/session-breakout/v1/`, with `incus file pull` to standard output:
+
+- `state.json` (schema 1): `balance_start_usdt` is Start capital, `virtual_balance_usdt` is the paper balance, `deadline` is the run's end shown in Manila time, and `open_position` gives the side, size, entry price, entry bid and ask, entry time and funding
+- `events.jsonl`: the count of each event kind, such as start and entry, and the newest event
+- `trades.jsonl`, which the paper runner writes when a paper trade closes: a missing file means no trade has closed
+
+P&L is the paper balance minus Start capital once a paper trade has closed, or No closed trade yet. While a position is open and the price was read, the tile adds an unrealized figure, labeled unrealized, with the entry and the price it used, before fees and funding. A missing or unreadable `state.json`, or one that is not schema 1, makes the card say The dry-run file was not read while the rest of the page still loads.
+
+**Squeeze Breakout** (container `hb-squeeze-breakout`) has no paper run yet, so its card says Dry run has not started and shows no position and no P&L. Its reviewed build config names SOL-USDT on `binance_perpetual`; the page names that config but does not open it, since a config is not a position.
+
+The container's state comes from `docker inspect` inside the practice machine. Bot running means the container's process list (`docker top`) includes the paper runner, `run_dry.py`. The page service runs as root and calls `incus` directly; anyone else calls it through `sudo -n`. No connector login file is opened.
+
+The candles are daily SOL-USDT perps candles from Binance's public `fapi/v1/klines` endpoint, with no key. They are cached in memory for ten minutes, and the last good candles stay in use if a later fetch fails. When no candles were read, the chart says Chart unavailable right now and the rest of the card stays. Both pages share one snapshot, built in the background like the other pages, so a page request never waits on the practice machine.
 
 ## Account balances
 
