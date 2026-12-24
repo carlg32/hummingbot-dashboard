@@ -823,7 +823,8 @@ def collect_markets(conf: Path, script_path: Path, seen: set[Path] | None = None
     by_prefix: dict[str, list[str]] = {}
     for key, value in scalars.items():
         prefix = leg_prefix(key, "connector_name", "_connector")
-        if prefix is not None and CONNECTOR_RE.fullmatch(value):
+        # candles_connector is a public price feed, not a login the bot trades with.
+        if prefix is not None and prefix != "candles" and CONNECTOR_RE.fullmatch(value):
             by_prefix.setdefault(prefix, ["", ""])[0] = value
         prefix = leg_prefix(key, "trading_pair", "_trading_pair")
         if prefix is not None and PAIR_RE.fullmatch(value):
@@ -2240,21 +2241,62 @@ def trading_strip(trading: dict | None) -> str:
     )
 
 
+BOT_STATE_UNKNOWN = "Bot state unknown"
+# Every `hbot start` ends in this engine process. The `hbot` command itself (status, logs, stop and
+# so on) runs for a moment in idle containers too, so it never counts as a bot.
+BOT_PROCESS = re.compile(
+    r"^\s*\d+\s+(?:\S*/)?python[\d.]*\s+(?:-\S+\s+)*?(?:-m\s+hummingbot\.cli\.engine|\S*hummingbot_quickstart\.py)(?:\s|$)"
+)
+
+
+def container_state(name: str) -> dict:
+    """The container's own state from Docker, apart from the bot program inside it.
+
+    Any failed or odd read gives "unknown", never a guess.
+    """
+    unknown = {"status": "unknown", "since_ms": None}
+    try:
+        result = subprocess.run(
+            [DOCKER, "inspect", "--type", "container", name, "--format", "{{json .State}}"],
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        state = json.loads(result.stdout or "null") if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return unknown
+    status = state.get("Status") if isinstance(state, dict) else None
+    if status not in {"created", "running", "paused", "restarting", "removing", "exited", "dead"}:
+        return unknown
+    since_ms = None
+    if status == "running":
+        try:
+            started = datetime.fromisoformat(str(state.get("StartedAt"))[:19]).replace(tzinfo=timezone.utc)
+            since_ms = int(started.timestamp() * 1000)
+        except ValueError:
+            pass
+    return {"status": status, "since_ms": since_ms}
+
+
 def strategy_note(name: str) -> str:
-    result = subprocess.run(
-        [DOCKER, "top", name, "-eo", "pid,cmd"],
-        text=True,
-        capture_output=True,
-        timeout=15,
-    )
+    """"" only when the bot program is seen running; an unreadable list says so."""
+    try:
+        result = subprocess.run(
+            [DOCKER, "top", name, "-eo", "pid,cmd"],
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return BOT_STATE_UNKNOWN
     if result.returncode != 0:
-        return ""
+        return BOT_STATE_UNKNOWN
     commands = result.stdout.lower()
-    if any(token in commands for token in ("hummingbot.cli", "hummingbot_quickstart", "bin/hbot")):
+    if any(BOT_PROCESS.search(line) for line in commands.splitlines()):
         return ""
     if "sleep infinity" in commands:
         return "bot program not started"
-    return ""
+    return BOT_STATE_UNKNOWN
 
 
 def short(value: object) -> str:
@@ -2670,6 +2712,7 @@ def build_rows() -> tuple[list[dict], str]:
         row = {
             "bot": name,
             "running": short(item.get("status")) or "unknown",
+            "container_state": container_state(name),
             "phase": phase,
             "style": style,
             "legs": [
@@ -2992,11 +3035,11 @@ p { margin: 0; color: var(--soft); font-size: 14px; }
 .top { display: flex; flex-direction: column; gap: 9px; }
 .card h2 { margin: 0; font: 26px/1.1 Georgia, serif; overflow-wrap: anywhere; }
 .tags { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px 3px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
-.pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-.pill.ok { color: var(--ok); background: var(--ok-bg); }
-.pill.wait { color: var(--wait); background: var(--wait-bg); }
-.pill.other { color: var(--muted); background: var(--line); }
+.pill, .ctr-state { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px 3px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.pill::before, .ctr-state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.pill.ok, .ctr-state.ok { color: var(--ok); background: var(--ok-bg); }
+.pill.wait, .ctr-state.wait { color: var(--wait); background: var(--wait-bg); }
+.pill.other, .ctr-state.other { color: var(--muted); background: var(--line); }
 .card h2.unl-title { color: var(--muted); font-style: italic; }
 h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
 .track { position: relative; display: grid; grid-template-columns: repeat(3, 1fr); margin: 0; padding: 0; list-style: none; }
@@ -3319,8 +3362,23 @@ def status_pill(row: dict) -> tuple[str, str]:
     if note:
         return "other", note
     if not running or running.lower() in {"running", "up", "started", "healthy"}:
-        return "ok", "Running"
+        return "ok", "Bot running"
     return "other", running
+
+
+def container_badge(row: dict) -> str:
+    """The container's state beside the bot's pill, so an idle container never reads as a stopped one."""
+    state = row.get("container_state")
+    if not isinstance(state, dict):
+        return ""  # a row that is not a container on this server
+    status = state.get("status") or "unknown"
+    if status == "unknown":
+        tone, text = "other", "Container state unknown"
+    else:
+        tone, text = ("ok" if status == "running" else "wait"), f"Container {status}"
+        if status == "running" and state.get("since_ms"):
+            text += f" since {manila_time(state['since_ms'])}"
+    return f'<span class="ctr-state {tone}">{html.escape(text)}</span>'
 
 
 def card_title(style: str) -> tuple[str, str]:
@@ -3775,7 +3833,7 @@ def btc_bot_card(row: dict) -> str:
     parts.append(
         '<header class="btc-head"><div class="btc-id">'
         f'<h2{title_attr}>{html.escape(title)}</h2>'
-        f'<div class="tags"><span class="pill {pill_class}">{html.escape(pill_text)}</span>{orders_chip}</div>'
+        f'<div class="tags">{container_badge(row)}<span class="pill {pill_class}">{html.escape(pill_text)}</span>{orders_chip}</div>'
         + (f'<div class="btc-venue">{"".join(venue_bits)}</div>' if venue_bits else "")
         + "</div>" + "".join(price_block) + "</header>"
     )
@@ -4132,7 +4190,7 @@ def bot_card(row: dict) -> str:
     parts = [
         f'<article class="card" data-style="{STYLE_CLASS.get(style, "unl")}">',
         f'<div class="top"><h2{title_attr}>{html.escape(title)}</h2><div class="tags">',
-        f'<span class="pill {pill_class}">{html.escape(pill_text)}</span></div></div>',
+        f'{container_badge(row)}<span class="pill {pill_class}">{html.escape(pill_text)}</span></div></div>',
         '<section class="phase"><h3>Phase</h3>',
         f'<ol class="track" data-at="{step}"><li>Connector test</li><li>Live run</li><li>Production</li></ol>',
     ]

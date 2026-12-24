@@ -2010,6 +2010,69 @@ accounts:
 """
 
 
+class ContainerStateTest(unittest.TestCase):
+    """The card shows the container's state and the bot's state as two separate facts."""
+
+    ROW = {"bot": "hb4", "running": "running", "note": "bot program not started", "script": "a.py", "legs": []}
+
+    def docker(self, code=0, out=""):
+        return mock.patch.object(
+            server.subprocess, "run", return_value=subprocess.CompletedProcess([], code, out, ""))
+
+    def test_idle_container_shows_both_states(self):
+        with self.docker(out='{"Status":"running","StartedAt":"2026-12-23T14:00:19.968502007Z"}'):
+            state = server.container_state("hb4")
+        card = server.bot_card({**self.ROW, "container_state": state})
+        self.assertIn("Container running since Dec 23, 10:00 PM<", card)
+        self.assertIn(">Bot has stopped<", card)
+        self.assertNotIn("Bot running", card)
+
+    def test_failed_reads_say_unknown(self):
+        for run in (self.docker(1), self.docker(0, "not json"), self.docker(0, "[]"), mock.patch.object(
+                server.subprocess, "run", side_effect=subprocess.TimeoutExpired("docker", 15))):
+            with run:
+                self.assertEqual(server.container_state("hb4")["status"], "unknown")
+                self.assertEqual(server.strategy_note("hb4"), "Bot state unknown")
+        card = server.bot_card({**self.ROW, "note": "Bot state unknown", "container_state": {"status": "unknown"}})
+        self.assertIn("Container state unknown", card)
+        self.assertIn("Bot state unknown", card)
+        self.assertNotIn("Bot running", card)
+
+    def test_bot_state_comes_from_the_process_list(self):
+        for out, note in (("1 sleep infinity", "bot program not started"), ("1 bash", "Bot state unknown"),
+                          ("1 sleep infinity\n2 python -m hummingbot.cli.engine --name x", "")):
+            with self.docker(out=out):
+                self.assertEqual(server.strategy_note("hb4"), note)
+
+    def test_a_price_feed_is_not_a_login_the_bot_runs_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp)
+            settings = conf / "btc.yml"
+            settings.write_text(
+                "connector_name: binance.sub1\ntrading_pair: BTC-USDT\ncandles_connector: binance\n"
+            )
+            legs, _script = server.collect_markets(conf, settings)
+        self.assertEqual(legs, [("binance.sub1", "BTC-USDT")])
+
+    def test_only_the_engine_counts_as_a_running_bot(self):
+        idle = "447730 /sbin/docker-init -- /bin/bash -lc exec sleep infinity\n447745 sleep infinity\n"
+        python = "/home/hummingbot/.venv/bin/python"
+        engine = f"502064 {python} -m hummingbot.cli.engine --name btc_manager --script-config btc_manager.yml\n"
+        stopped = "bot program not started"
+        for command in ("status --json", "logs", "configs", "stop", "start --controller x.yml"):
+            helper = f"9 {python} /home/hummingbot/bin/hbot {command}\n"
+            with self.docker(out=idle + helper):
+                self.assertEqual(server.strategy_note("hummingbot"), stopped, command)
+            with self.docker(out=idle + engine + helper):
+                self.assertEqual(server.strategy_note("hb6"), "", command)
+            with self.docker(out=helper):
+                self.assertEqual(server.strategy_note("hb6"), "Bot state unknown", command)
+        for line, note in ((engine, ""), (f"9 {python} bin/hummingbot_quickstart.py -f a.yml\n", ""),
+                           ("9 grep hummingbot.cli.engine\n", stopped)):
+            with self.docker(out="PID CMD\n" + idle + line):
+                self.assertEqual(server.strategy_note("hb6"), note, line)
+
+
 class BtcCardTest(unittest.TestCase):
     """The redesigned BTC Spot Directional card on its type page."""
 
@@ -2131,7 +2194,7 @@ class BtcCardTest(unittest.TestCase):
         change_pct = abs((price - Decimal(str(latest["open"]))) / Decimal(str(latest["open"])) * 100)
 
         self.assertEqual(btc_text(parser, "h2", anc_tag="article", anc_cls="btc-card"), ["BTC Spot Directional"])
-        self.assertEqual(btc_text(parser, "span", cls="pill"), ["Running"])
+        self.assertEqual(btc_text(parser, "span", cls="pill"), ["Bot running"])
         self.assertEqual(btc_text(parser, "span", cls="chip-real"), ["Real orders"])
         venue = btc_find(parser, "div", cls="btc-venue")
         self.assertEqual(len(venue), 1)
