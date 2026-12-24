@@ -146,6 +146,7 @@ INVENTORY_STALE_SECONDS = 45 * 60  # three missed cycles
 # Same limit as MAX_LEFTOVER_USDT in the strategy's seed_check.py: no starter buys above it.
 LEFTOVER_CAP_USD = Decimal("60")
 LEFTOVERS_PATH = "/spot-xemm/leftovers"
+RUNS_PATH = "/spot-xemm/runs"
 LEFTOVER_VENUE_NAMES = {"okx": "OKX", "mexc": "MEXC"}
 SETTINGS_STEM_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 QUOTE_NOTE = "USDT and USDC counted as $1"
@@ -1208,6 +1209,14 @@ def parse_run_summary(raw: bytes) -> dict:
     fills = body.get("fills")
     if fills is not None and (type(fills) is not int or fills < 0):
         raise ValueError("fills is not a count")
+    pair = body.get("pair")
+    if pair is not None and not isinstance(pair, str):
+        raise ValueError("pair is not text")
+    venues = body.get("venues")
+    if venues is not None and (
+        not isinstance(venues, list) or not all(isinstance(venue, str) for venue in venues)
+    ):
+        raise ValueError("venues is not a list of names")
     # Duration is the review's own text ("13 min"); null or missing stays blank, never estimated.
     return {
         "run": run,
@@ -1221,6 +1230,8 @@ def parse_run_summary(raw: bytes) -> dict:
         "fills": fills,
         "result": summary_text(body, "result"),
         "quote_note": summary_text(body, "quote_note"),
+        "pair": pair.strip() if pair else None,
+        "venues": [venue.strip() for venue in venues or [] if venue.strip()],
     }
 
 
@@ -3163,7 +3174,8 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
   margin-top: 18px; padding: 12px 16px; border: 1px dashed var(--line);
   border-radius: 12px; color: var(--soft); text-decoration: none; font-size: 13.5px;
 }
-.leftover-link { flex-wrap: wrap; margin: 0 0 24px; }
+.leftover-link { flex-wrap: wrap; margin: 0; }
+.runs-link { flex-wrap: wrap; margin: 10px 0 24px; }
 .unlabeled-strip:hover { color: var(--ink); border-color: var(--muted); }
 .unlabeled-strip .open { white-space: nowrap; color: var(--muted); }
 .type-summary { margin-top: 4px; font-size: 14px; color: var(--soft); }
@@ -4666,6 +4678,119 @@ def leftover_tiles(inventory: dict) -> str:
     return f'<div class="dash-cards lo-tiles">{"".join(tiles)}</div>'
 
 
+def pair_label(pair: str | None) -> str:
+    """A pair as the summary writes it, with two identical halves shown once."""
+    text = (pair or "").strip()
+    halves = [part.strip() for part in text.split("/")]
+    if len(halves) == 2 and halves[0] and halves[0] == halves[1]:
+        return halves[0]
+    return text
+
+
+def run_venue_name(venue: str) -> str:
+    """A summary venue as the table shows it, using the page's venue names."""
+    name = venue.strip()
+    if name.lower().endswith(" spot"):
+        name = name[:-5].strip()
+    key = name.lower()
+    if key in LEFTOVER_VENUE_NAMES:
+        return LEFTOVER_VENUE_NAMES[key]
+    if key in {"gate_io", "gate"}:
+        return "Gate"
+    return venue_name(key)
+
+
+def runs_link() -> str:
+    """The strip under the leftovers strip on Spot XEMM that opens the Runs page."""
+    return (
+        f'<a class="unlabeled-strip runs-link" href="{RUNS_PATH}">'
+        "<span>Every reviewed Spot XEMM run in one table, with net P&amp;L, pair, venues and volume.</span>"
+        '<span class="open">Runs &rsaquo;</span></a>'
+    )
+
+
+def load_spot_xemm_runs() -> list[dict]:
+    """Every Spot XEMM run summary, newest first. Other strategies never reach the table."""
+    try:
+        paths = sorted(RUNS_ROOT.glob(RUN_SUMMARY_GLOB)) if RUNS_ROOT.is_dir() else []
+    except OSError as exc:
+        logger.warning("run summaries unavailable: %s", type(exc).__name__)
+        return []
+    newest: dict[int, tuple[int, dict]] = {}
+    for path in paths:
+        summary, modified = cached_run_summary(path)
+        if summary is None or strategy_kind(summary["settings"]) != "spot-xemm":
+            continue
+        kept = newest.get(summary["run"])
+        if kept is None or modified > kept[0]:
+            newest[summary["run"]] = (modified, summary)
+
+    def when_of(run: dict) -> int | None:
+        return run["start"] if run["start"] is not None else run["end"]
+
+    runs = [summary for _modified, summary in newest.values()]
+    runs.sort(key=lambda run: (when_of(run) is not None, when_of(run) or 0, run["run"]), reverse=True)
+    return runs
+
+
+def runs_body(runs: list[dict]) -> str:
+    """One table of Spot XEMM runs, newest first, with the page's money format."""
+    count = len(runs)
+    noun = "run" if count == 1 else "runs"
+    lines = []
+    for run in runs:
+        when = run["start"] if run["start"] is not None else run["end"]
+        date = manila_date(when) if when is not None else NOT_READ
+        pnl = run.get("pnl")
+        pnl_class = " ".join(filter(None, ("num", tone_of(pnl) if pnl is not None else "unread")))
+        pnl_text = NOT_READ if pnl is None else money(pnl, signed=True)
+        volume = run.get("volume")
+        volume_class = "num" if volume is not None else "num unread"
+        volume_text = NOT_READ if volume is None else money(volume)
+        venues = ", ".join(run_venue_name(venue) for venue in run.get("venues") or [])
+        lines.append(
+            f'<tr><th scope="row">{html.escape("Run %s" % run["run"])}</th>'
+            f'<td>{html.escape(date)}</td>'
+            f'<td class="{pnl_class}">{html.escape(pnl_text)}</td>'
+            f'<td>{html.escape(pair_label(run.get("pair")))}</td>'
+            f'<td>{html.escape(venues)}</td>'
+            f'<td class="{volume_class}">{html.escape(volume_text)}</td></tr>'
+        )
+    head = "".join(
+        f'<th scope="col"{num}>{label}</th>'
+        for label, num in (
+            ("Run", ""),
+            ("Date", ""),
+            ("Net P&amp;L", ' class="num"'),
+            ("Pair", ""),
+            ("Venues", ""),
+            ("Volume", ' class="num"'),
+        )
+    )
+    return (
+        '<header class="head"><div><h1>Runs</h1>'
+        "<p>Read only. Every reviewed Spot XEMM run, newest first. It refreshes every 10 minutes.</p>"
+        '<p class="acct"><a href="/spot-xemm">&lsaquo; Back to Spot XEMM</a></p>'
+        "</div></header>"
+        f'<section class="runs-card"><h2>{count} {noun}</h2>'
+        "<p>Net P&amp;L and volume as each run's review gives them, USDT and USDC counted as $1. Dates in Manila.</p>"
+        '<div class="runs-scroll" tabindex="0" role="region" aria-label="Spot XEMM runs">'
+        f'<table class="runs-table"><thead><tr>{head}</tr></thead><tbody>{"".join(lines)}</tbody></table>'
+        "</div></section>"
+    )
+
+
+def runs_page(runs: list[dict]) -> bytes:
+    """Spot XEMM's reviewed runs in one table, read from the run summary files."""
+    return document(
+        "Runs · Hummingbot",
+        "bots",
+        runs_body(runs),
+        tabs=type_tabs("spot-xemm"),
+        extra_css=RUNS_CSS,
+    )
+
+
 def leftover_summary(inventory: dict | None, now: datetime | None = None) -> str:
     """The block above the Spot XEMM cards: four tiles and the way to the full page."""
     link = '<span class="open">Open profit and leftovers &rsaquo;</span></a>'
@@ -4678,6 +4803,25 @@ def leftover_summary(inventory: dict | None, now: datetime | None = None) -> str
         f"{strip}<span>All Spot XEMM runs on file, leftover coins included. "
         f"The P&amp;L at the top covers only each bot's latest run.</span>{link}</section>"
     )
+
+
+RUNS_CSS = """
+.acct a { color: var(--soft); text-underline-offset: 3px; }
+.runs-card { margin: 0 0 16px; padding: 18px 20px 20px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
+.runs-card h2 { margin: 0 0 4px; font: 20px/1.15 Georgia, serif; }
+.runs-card > p { margin: 0 0 14px; font-size: 13px; color: var(--muted); }
+.runs-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.runs-table { width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.runs-table th, .runs-table td { padding: 11px 8px; text-align: left; border-bottom: 1px solid var(--line); color: var(--ink); }
+.runs-table th:first-child, .runs-table td:first-child { padding-left: 0; }
+.runs-table th:last-child, .runs-table td:last-child { padding-right: 0; }
+.runs-table thead th { font-size: 12px; font-weight: 500; color: var(--muted); }
+.runs-table .num { text-align: right; }
+.runs-table tbody th { font-weight: 650; }
+.runs-table .pos { color: var(--ok); }
+.runs-table .neg { color: var(--bad); }
+.runs-table .unread { color: var(--muted); }
+"""
 
 
 LEFTOVERS_CSS = """
@@ -7384,7 +7528,9 @@ def serve_type(slug: str) -> bytes:
             "Loading bot data…",
             tabs=type_tabs(slug),
         )
-    top = leftover_summary(load_inventory()) if slug == "spot-xemm" else ""
+    top = ""
+    if slug == "spot-xemm":
+        top = leftover_summary(load_inventory()) + runs_link()
     return type_page(slug, rows or [], problem, built_at=built_at, top=top)
 
 
@@ -7482,6 +7628,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == LEFTOVERS_PATH:
             self._send_html(leftovers_page(load_inventory()))
+            return
+        if path == RUNS_PATH:
+            self._send_html(runs_page(load_spot_xemm_runs()))
             return
         if path in TYPE_PATHS:
             self._send_html(serve_type(TYPE_PATHS[path]))

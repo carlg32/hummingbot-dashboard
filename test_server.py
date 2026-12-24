@@ -122,6 +122,11 @@ Intents:
   Real orders or Dry run chip, Script and Container; Phase, Run, All Runs, Duration and the
   Venues table leave this card only. Candles come from the local API with Binance public
   klines fallback, cached ten minutes; missing state or candles cost only their part.
+- HUD-104 captain's ask (approved plan HUD-103): /spot-xemm shows a Runs strip below the
+  leftovers strip even when leftover numbers are unavailable, and /spot-xemm/runs lists
+  one table (Run, Date, Net P&L, Pair, Venues, Volume) newest first from schema 1
+  Spot XEMM run summaries, with money format, not-read values, pair halves shown once,
+  venue names, escaped values and bad files skipped and logged once.
 """
 
 import http.client
@@ -365,6 +370,57 @@ def parse(rows):
 def parse_type(slug, rows, problem=""):
     parser = PageParser()
     parser.feed(server.type_page(slug, rows, problem).decode())
+    return parser
+
+
+class RunsTableParser(HTMLParser):
+    """Reads the Runs page table's column labels and rows."""
+
+    def __init__(self):
+        super().__init__()
+        self.columns = []
+        self.rows = []
+        self.stack = []
+        self.target = None
+        self.in_thead = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "thead":
+            self.in_thead = True
+        if tag == "th" and self.in_thead:
+            self.columns.append("")
+            self.target = ("column", len(self.columns) - 1)
+        elif tag == "tr" and not self.in_thead and self.inside("tbody"):
+            self.rows.append([])
+            self.target = None
+        elif tag in {"th", "td"} and self.inside("tbody"):
+            self.rows[-1].append("")
+            self.target = ("cell", len(self.rows[-1]) - 1)
+        self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        if tag == "thead":
+            self.in_thead = False
+        while self.stack:
+            if self.stack.pop() == tag:
+                break
+        self.target = None
+
+    def handle_data(self, data):
+        if self.target:
+            kind, index = self.target
+            if kind == "column":
+                self.columns[index] += data.strip()
+            else:
+                self.rows[-1][index] += data.strip()
+
+    def inside(self, tag):
+        return tag in self.stack
+
+
+def parse_runs_table(page):
+    parser = RunsTableParser()
+    parser.feed(page)
     return parser
 
 
@@ -5015,6 +5071,190 @@ class LeftoversTest(unittest.TestCase):
         self.assertLess(spot.index("Real total"), spot.index('<div class="grid">'))
         self.assertNotIn("leftovers", perps)
         self.assertNotIn("Real total", perps)
+
+
+class SpotXemmRunsTest(unittest.TestCase):
+    """HUD-104: the Runs link on Spot XEMM and the /spot-xemm/runs table."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.runs = Path(folder.name) / "runs"
+        self.runs.mkdir()
+        patcher = mock.patch.object(server, "RUNS_ROOT", self.runs)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        server.RUN_SUMMARY_CACHE.clear()
+
+    def write_summary(self, folder, body):
+        path = self.runs / folder / "06-review" / "run-summary.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(body if isinstance(body, str) else json.dumps(body, indent=2), encoding="utf-8")
+
+    def spot_summary(self, folder, number, **changes):
+        body = {
+            "schema": 1, "run_number": number, "run_folder": folder, "container": "hb3",
+            "settings": "conf_v2_with_controllers_spot_xemm", "style": "Spot XEMM",
+            "pair": "NES-USDT", "venues": ["okx", "gate_io"],
+            "start_utc": "2026-12-24T05:47:59Z", "end_utc": "2026-12-24T06:20:46Z",
+            "duration": "33 min", "net_pnl_usd": 0.155, "volume_usd": 24.71,
+            "fills": 2, "funding_usd": None, "result": "Pass",
+            "quote_note": "USDT and USDC counted as $1", "written_utc": "2026-12-24T06:25:00Z",
+        }
+        body.update(changes)
+        return body
+
+    def test_table_has_the_six_columns_and_newest_spot_xemm_runs_only(self):
+        for folder, body in SPOT_RUN_SUMMARIES.items():
+            self.write_summary(folder, body)
+        for folder, body in HB1_RUN_SUMMARIES.items():
+            self.write_summary(folder, body)
+        self.write_summary("spot-xemm-okx-gate_io-nes-21", self.spot_summary("spot-xemm-okx-gate_io-nes-21", 21))
+        self.write_summary(
+            "spot-xemm-hl-binance-sol-6",
+            self.spot_summary(
+                "spot-xemm-hl-binance-sol-6", 6, pair="RUNE-USDT / RUNE-USDT",
+                venues=["Binance spot", "Bybit spot"], start_utc="2026-12-18T07:15:06Z",
+                net_pnl_usd=0.46, volume_usd=60.33,
+            ),
+        )
+        self.write_summary(
+            "spot-xemm-hl-binance-sol",
+            self.spot_summary(
+                "spot-xemm-hl-binance-sol", 5, pair="USOL-USDC / SOL-USDT",
+                venues=["Hyperliquid spot", "Binance spot"], start_utc="2026-12-16T09:18:57Z",
+                net_pnl_usd=None, volume_usd=137.18,
+            ),
+        )
+        self.write_summary(
+            "other-strategy",
+            {**self.spot_summary("other-strategy", 30), "settings": "conf_other_strategy"},
+        )
+
+        page = server.runs_body(server.load_spot_xemm_runs())
+        table = parse_runs_table(page)
+
+        self.assertEqual(table.columns, ["Run", "Date", "Net P&L", "Pair", "Venues", "Volume"])
+        self.assertEqual(
+            table.rows,
+            [
+                ["Run 21", "Dec 24", "+$0.1550", "NES-USDT", "OKX, Gate", "$24.71"],
+                ["Run 6", "Dec 18", "+$0.4600", "RUNE-USDT", "Binance, Bybit", "$60.33"],
+                ["Run 5", "Dec 16", "not read", "USOL-USDC / SOL-USDT", "Hyperliquid, Binance", "$137.18"],
+                ["Run 4", "Dec 13", "$0.0000", "SOL", "Hyperliquid, Binance", "$0.0000"],
+                ["Run 3", "Dec 13", "$0.0000", "SOL", "Hyperliquid, Binance", "$0.0000"],
+                ["Run 2", "Dec 13", "\u2212$0.0500", "SOL", "Hyperliquid, Binance", "$71.75"],
+                ["Run 1", "Dec 12", "\u2212$0.0200", "SOL", "Hyperliquid, Binance", "$35.88"],
+            ],
+        )
+        self.assertIn("7 runs", page)
+        self.assertIn('<td class="num pos">+$0.1550</td>', page)
+        self.assertIn('<td class="num neg">\u2212$0.0200</td>', page)
+        self.assertIn('<td class="num unread">not read</td>', page)
+
+    def test_a_missing_volume_and_missing_time_read_not_read(self):
+        self.write_summary(
+            "missing",
+            self.spot_summary(
+                "missing", 1, net_pnl_usd=None, volume_usd=None, start_utc=None, end_utc=None
+            ),
+        )
+
+        table = parse_runs_table(server.runs_body(server.load_spot_xemm_runs()))
+
+        self.assertEqual(
+            table.rows, [["Run 1", "not read", "not read", "NES-USDT", "OKX, Gate", "not read"]]
+        )
+
+    def test_venue_and_pair_names_follow_the_plan(self):
+        self.assertEqual(
+            [server.run_venue_name(name) for name in (
+                "okx", "mexc", "gate_io", "Gate spot", "Binance spot", "kucoin", "Hyperliquid spot"
+            )],
+            ["OKX", "MEXC", "Gate", "Gate", "Binance", "KuCoin", "Hyperliquid"],
+        )
+        self.assertEqual(server.pair_label("RUNE-USDT / RUNE-USDT"), "RUNE-USDT")
+        self.assertEqual(server.pair_label("USOL-USDC / SOL-USDT"), "USOL-USDC / SOL-USDT")
+
+    def test_names_from_the_summary_are_escaped(self):
+        self.write_summary(
+            "escape",
+            self.spot_summary(
+                "escape", 21, pair="<script>alert(1)</script>", venues=["<b>venue"]
+            ),
+        )
+
+        page = server.runs_body(server.load_spot_xemm_runs())
+
+        self.assertNotIn("<script>", page)
+        self.assertNotIn("<b>venue", page)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", page)
+        self.assertIn("&lt;b&gt;venue", page)
+
+    def test_a_bad_summary_file_is_skipped_and_logged_once(self):
+        self.write_summary("good", self.spot_summary("good", 21))
+        self.write_summary("bad-json", "{not json")
+        self.write_summary(
+            "bad-venues", {**self.spot_summary("bad-venues", 22), "venues": "okx"}
+        )
+        self.write_summary(
+            "staged-attempt",
+            {**self.spot_summary("staged-attempt", None), "start_utc": "2026-12-21T14:43:01Z"},
+        )
+
+        with self.assertLogs("bot-page", "WARNING") as logged:
+            first = server.load_spot_xemm_runs()
+            second = server.load_spot_xemm_runs()
+
+        output = "\n".join(logged.output)
+        self.assertEqual([run["run"] for run in first], [21])
+        self.assertEqual([run["run"] for run in second], [21])
+        self.assertIn("run summary skipped (bad-json): bad JSON", output)
+        self.assertIn("run summary skipped (bad-venues): venues is not a list of names", output)
+        self.assertIn("run summary skipped (staged-attempt): run_number is not a run number", output)
+        self.assertEqual(output.count("run summary skipped (bad-json)"), 1)
+
+    def test_route_serves_the_runs_page_under_the_spot_xemm_tab(self):
+        self.write_summary("spot-xemm-okx-gate_io-nes-21", self.spot_summary("spot-xemm-okx-gate_io-nes-21", 21))
+        sent = []
+
+        direct_handler("/spot-xemm/runs", sent.append).do_GET()
+
+        page = sent[0].decode()
+        self.assertIn("<h1>Runs</h1>", page)
+        self.assertIn('<a href="/spot-xemm" aria-label="Spot XEMM" aria-current="page">', page)
+        self.assertIn('<a href="/spot-xemm">&lsaquo; Back to Spot XEMM</a>', page)
+        self.assertIn("<title>Runs \u00b7 Hummingbot</title>", page)
+        self.assertIn("1 run", page)
+
+    def test_runs_link_sits_below_leftovers_strip_on_spot_xemm_only(self):
+        state = {
+            "dashboard": {
+                "rows": [make_row("hb1", style="Spot XEMM", script="run.yml")],
+                "problem": "", "built_at": None,
+            }
+        }
+        inventory = server.parse_inventory(tracker_file())
+        for available, marker in ((None, "not available right now"), (inventory, "Real total")):
+            with self.subTest(available=available is not None):
+                with mock.patch.object(server, "PAGE_STATE", state), mock.patch.object(
+                    server, "schedule_page_refresh"
+                ), mock.patch.object(server, "load_inventory", return_value=available):
+                    spot = server.serve_type("spot-xemm").decode()
+                    perps = server.serve_type("perps-xemm").decode()
+                self.assertIn(marker, spot)
+                self.assertIn('href="/spot-xemm/leftovers"', spot)
+                self.assertIn('href="/spot-xemm/runs"', spot)
+                self.assertLess(spot.index("leftover-link"), spot.index("runs-link"))
+                self.assertLess(spot.index("runs-link"), spot.index('<div class="grid">'))
+                self.assertIn(
+                    "Every reviewed Spot XEMM run in one table, with net P&amp;L, pair, venues and volume.",
+                    spot,
+                )
+                self.assertIn("Runs &rsaquo;", spot)
+                self.assertIn(".runs-link { flex-wrap: wrap; margin: 10px 0 24px; }", spot)
+                self.assertNotIn("/spot-xemm/runs", perps)
+                self.assertNotIn('class="unlabeled-strip runs-link"', perps)
 
 
 class DashboardAndTypePagesTest(unittest.TestCase):
