@@ -88,6 +88,12 @@ The page reads these files and never writes to that folder. It groups them by co
 - **No summary**: a card whose container and settings file no summary names keeps the count described above and says Run # not set, with no All Runs link. The page never guesses a run number.
 - **Bad file**: a summary that is not valid JSON, has a schema other than 1, or does not name a run number, container and settings file is skipped and logged once per version of the file. The rest of the page still loads.
 
+## Runs
+
+`/spot-xemm` shows a second strip directly below the profit and leftovers strip, reading "Every reviewed Spot XEMM run in one table, with net P&L, pair, venues and volume." with a Runs link on the right. It appears even when the leftover numbers are unavailable, and only on the Spot XEMM page. It opens `/spot-xemm/runs`, under the Spot XEMM tab, with a Back to Spot XEMM link and one table of Spot XEMM runs, newest first.
+
+The table has the columns Run, Date, Net P&L, Pair, Venues and Volume. It reads the same schema 1 `*/06-review/run-summary.json` files under the runs folder as All Runs, keeping only files whose settings name says spot XEMM and that name a run number. Run reads `Run N`; Date is the Manila day of `start_utc`, or `end_utc` when the start was not read, as All Runs shows. Net P&L and Volume use the page's money format, and a null value reads `not read`. A pair written twice is shown once, and venue names drop a trailing ` spot`, with `okx` and `mexc` shown as OKX and MEXC and `gate_io` as Gate. Every value is escaped; a bad file is skipped and logged once per version. The page is read only and refreshes every 10 minutes.
+
 ## Account balances
 
 Each Dashboard card with a strategy shows its Balances under Venues: one row per venue in the strategy, listing only the non-zero balances for assets named by the strategy pairs (each pair's base and quote). Amounts are shown to two decimal places, and BTC (Hyperliquid's UBTC included) to five, since 0.01 BTC is worth hundreds of dollars. Other coins the account holds, and zero balances, are left out. A venue with no key file on the host says No keys on this host. A venue whose key file exists but whose exchange refused the request, such as a failed login or a rate limit, says Unavailable instead of showing an empty wallet. A venue with nothing non-zero for the strategy pairs says no balance. A card with a script but no venue account says there is no strategy venue to ask.
