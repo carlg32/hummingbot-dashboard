@@ -2473,6 +2473,80 @@ class BtcCardTest(unittest.TestCase):
         tiles = self.state_tiles(parser)
         self.assertEqual(tiles["Sold, waiting to buy back"]["value"], "1 of 3 slices")
 
+    def transaction_rows(self, parser):
+        return [
+            [clean(cell["text"]) for cell in btc_find(parser, "td", anc_cls="btc-tx") if line in cell["ancestors"]]
+            for line in btc_find(parser, "tr", anc_cls="btc-tx")
+        ][1:]
+
+    def test_transactions_table_sits_under_modes_with_one_row_per_order(self):
+        root = self.hb6_root()
+        path = make_trading_db(
+            root / "data" / "btc_manager.sqlite",
+            [
+                ("binance", "BTC", "USDT", 1798000200000, "SELL", 48800000000, 10000, 488000),
+                ("binance", "BTC", "USDT", 1798003800000, "BUY", 46500000000, 4000, 186000),
+                ("binance", "BTC", "USDT", 1798003860000, "BUY", 46400000000, 6000, 278400),
+                ("binance", "SOL", "USDT", 1798003900000, "BUY", 100000000, 1000000, 100000),
+            ],
+            [("s1", 1798000000000)],
+        )
+        connection = sqlite3.connect(path)
+        connection.execute("UPDATE TradeFill SET order_id = 'b1' WHERE trade_type = 'BUY'")
+        connection.commit()
+        connection.close()
+        _, page = self.build_page(root)
+        parser = parse_btc(page)
+        self.assertEqual(
+            btc_text(parser, "th", anc_cls="btc-tx"), ["Time", "Side", "Price", "BTC", "USDT", "Fee", "Total value"]
+        )
+        self.assertEqual(
+            self.transaction_rows(parser),
+            [
+                [server.manila_time(1798003860000), "BUY", "$46,440.00", "0.01000", "$464.40", "$0.46", "$1,406.20"],
+                [server.manila_time(1798000200000), "SELL", "$48,800.00", "0.01000", "$488.00", "$0.49", "$1,453.38"],
+            ],
+        )
+        self.assertIn("1 buy \u00b7 1 sell", btc_text(parser, "p", cls="tx-note")[0])
+        self.assertLess(page.index('class="modes"'), page.index('class="btc-tx"'))
+        self.assertLess(page.index('class="btc-tx"'), page.index('class="foot btc-foot"'))
+
+    def test_total_value_is_a_dash_without_a_starting_amount(self):
+        controller = HB6_BTC_MANAGER_CONTROLLER.replace("starting_btc: 0.02979235", "starting_btc:")
+        root = self.hb6_root(controller=controller)
+        make_trading_db(
+            root / "data" / "btc_manager.sqlite",
+            [("binance", "BTC", "USDT", 1798000200000, "SELL", 48800000000, 10000, 488000)],
+        )
+        _, page = self.build_page(root)
+        self.assertEqual(self.transaction_rows(parse_btc(page))[0][-1], "\u2014")
+
+    def test_transactions_table_without_fills_or_with_a_damaged_file(self):
+        root = self.hb6_root()
+        _, page = self.build_page(root)
+        self.assertEqual(btc_text(parse_btc(page), "p", cls="tx-empty"), ["No buys or sells yet"])
+        (root / "data" / "btc_manager.sqlite").write_bytes(b"not a database" * 100)
+        _, page = self.build_page(root)
+        parser = parse_btc(page)
+        self.assertEqual(btc_text(parser, "p", cls="tx-empty"), ["Transactions unavailable right now"])
+        self.assertEqual(len(btc_find(parser, "article", cls="btc-card")), 1)
+
+    def test_transactions_without_an_order_id_stay_apart_and_only_the_latest_show(self):
+        root = self.hb6_root()
+        count = server.BTC_TRANSACTIONS_SHOWN + 2
+        make_trading_db(
+            root / "data" / "btc_manager.sqlite",
+            [("binance", "BTC", "USDT", 1798000200000 + n * 60000, "SELL", 48800000000, 1000, 0) for n in range(count)],
+        )
+        _, page = self.build_page(root)
+        parser = parse_btc(page)
+        rows = self.transaction_rows(parser)
+        self.assertEqual(len(rows), server.BTC_TRANSACTIONS_SHOWN)
+        self.assertEqual(rows[0][0], server.manila_time(1798000200000 + (count - 1) * 60000))
+        note = btc_text(parser, "p", cls="tx-note")[0]
+        self.assertIn(f"{count} sells", note)
+        self.assertIn(f"latest {server.BTC_TRANSACTIONS_SHOWN} shown", note)
+
     def test_halted_banner_round_off_loss_meter_trades_and_markers(self):
         state = json.loads(HB6_BTC_STATE)
         state.update(

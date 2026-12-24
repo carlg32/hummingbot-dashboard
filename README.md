@@ -35,6 +35,7 @@ A BTC Spot Directional bot gets one full-width card instead. Its header keeps th
 - Start capital, the starting BTC amount at that price, and a smaller P&L tile showing balances minus Start capital in dollars and percent of Start capital
 - a Balances tile with a BTC row and a USDT row (amount, dollar value, allocation bar and total) and their age
 - state tiles for round mode, slices sold and waiting to buy back, loss stop used against its 3% halt, and activity; mode chips; a Halted banner when the state file is halted
+- a Transactions table under the mode chips: one row per filled BUY or SELL order with its Manila time, average price, BTC amount, USDT amount, fee and Total value, newest first, the latest 50. Total value is the BTC and USDT held after that order, with the BTC at that order's price, worked out from `starting_btc` the way the controller books its fills. The Fee column is hidden on phones. It reads the bot's own trade file; an order filled in parts is one row, so the count can be lower than the Activity tile's fills
 - Script and Container at the bottom
 
 The BTC card leaves out Phase, the run line, All Runs, Duration and the Venues/Pairs table. Its controller settings (`conf/controllers/btc_manager.yml`) and state file (`data/btc_manager_state.json`) are read only. When the chart has no candles it says Chart unavailable right now and Start capital, P&L and balance values show a dash with a note; a missing or unreadable state file leaves the state tiles saying State file not read. Both cases keep the rest of the card and page.

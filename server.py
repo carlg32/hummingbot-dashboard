@@ -53,6 +53,7 @@ BTC_BINANCE_KLINES_URL = (
 BTC_RANGES = (("30d", "30D", 30), ("90d", "90D", 90), ("1y", "1Y", 365))
 BTC_CANDLES_CACHE: dict = {}
 BTC_CANDLES_LOCK = threading.Lock()
+BTC_TRANSACTIONS_SHOWN = 50  # rows in the BTC card's Transactions table
 # Dry Runs: paper runs inside the practice box, an Incus instance with its own Docker. The
 # page only pulls files out of it and asks its Docker for container state; it never runs a
 # strategy, starts or stops a container, or writes a file there.
@@ -1002,9 +1003,9 @@ def read_trade_file(path: Path) -> dict:
     connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
     try:
         connection.execute("PRAGMA query_only = 1")
-        fills = connection.execute(
+        rows = connection.execute(
             "SELECT timestamp, market, base_asset, quote_asset, trade_type, price, amount,"
-            " COALESCE(trade_fee_in_quote, 0) FROM TradeFill ORDER BY timestamp"
+            " COALESCE(trade_fee_in_quote, 0), order_id FROM TradeFill ORDER BY timestamp"
         ).fetchall()
         funding = connection.execute("SELECT timestamp, amount FROM FundingPayment").fetchall()
         orders = [
@@ -1017,7 +1018,8 @@ def read_trade_file(path: Path) -> dict:
     finally:
         connection.close()
     return {
-        "fills": fills,
+        "fills": [row[:8] for row in rows],
+        "fill_orders": [row[8] for row in rows],  # one order id per fill, in the same order
         "funding": funding,
         "first_order": orders[0] if orders else None,
         "orders": orders,
@@ -2585,10 +2587,75 @@ def read_btc_state(root: Path | None, config: dict | None) -> dict | None:
     }
 
 
+def read_btc_transactions(root: Path | None, settings: str, starting_btc: float | None = None) -> dict:
+    """The bot's BTC buys and sells from its own trade file, newest first.
+
+    An exchange can fill one order in many small parts, so the parts of an order make one
+    row: amounts, totals and fees added up, the price averaged by amount, the last part's time.
+
+    "value" is the bot's BTC and USDT after the order, the BTC at that order's own price. It
+    follows the controller's bookkeeping: starting_btc and no USDT at the start, a buy's fee
+    taken from the BTC bought and a sell's fee from the USDT received.
+    """
+    try:
+        path = sqlite_path(root, settings) if root is not None and settings else None
+        reading = cached_trade_file(path) if path is not None else None
+    except Exception as exc:  # a locked or damaged file costs this table, not the page
+        logger.warning("BTC transactions unavailable: %s", type(exc).__name__)
+        return {"state": "unavailable", "rows": []}
+    if reading is None:
+        return {"state": "ok", "rows": []}
+    orders: dict[tuple, dict] = {}
+    held_btc = Decimal(str(starting_btc)) if starting_btc else None
+    held_usdt = Decimal(0)
+    for index, (fill, order_id) in enumerate(zip(reading["fills"], reading["fill_orders"])):
+        timestamp, _market, base, quote, side, price, quantity, fee = fill
+        side = (side or "").upper()
+        if normalize_asset(base) != "BTC" or (quote or "").upper() not in PAR_QUOTES:
+            continue
+        if side not in {"BUY", "SELL"} or timestamp is None:
+            continue
+        amount = Decimal(str(quantity)) / SCALE
+        unit = Decimal(str(price)) / SCALE
+        cost = Decimal(str(fee)) / SCALE
+        if amount <= 0 or unit <= 0:
+            continue
+        key = (side, order_id) if order_id else (side, None, index)
+        row = orders.setdefault(
+            key, {"side": side, "time": 0, "btc": Decimal(0), "total": Decimal(0), "fee": Decimal(0)}
+        )
+        row["time"] = max(row["time"], int(timestamp))
+        row["btc"] += amount
+        row["total"] += amount * unit
+        row["fee"] += cost
+        if held_btc is not None:
+            if side == "SELL":
+                held_btc -= amount
+                held_usdt += amount * unit - cost
+            else:
+                held_btc += amount - cost / unit
+                held_usdt -= amount * unit
+        row["held"] = (held_btc, held_usdt)
+    rows = []
+    for row in orders.values():
+        average = row["total"] / row["btc"]
+        after_btc, after_usdt = row.pop("held")
+        value = None if after_btc is None else after_btc * average + after_usdt
+        rows.append({**row, "price": average, "value": value})
+    rows.sort(key=lambda row: row["time"], reverse=True)
+    return {"state": "ok", "rows": rows}
+
+
 def read_btc_bot(root: Path | None, shown_script: str) -> dict:
-    """Controller settings and state file for one BTC Spot Directional bot."""
+    """Controller settings, state file and transactions for one BTC Spot Directional bot."""
     config = btc_controller_config(root, shown_script)
-    return {"config": config, "state": read_btc_state(root, config)}
+    return {
+        "config": config,
+        "state": read_btc_state(root, config),
+        "transactions": read_btc_transactions(
+            root, settings_name(shown_script), (config or {}).get("starting_btc")
+        ),
+    }
 
 
 def btc_timestamp_ms(value: object) -> int | None:
@@ -3653,6 +3720,22 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .mode { padding: 2px 9px; border-radius: 999px; font: 600 11.5px/1.35 system-ui, sans-serif; border: 1px solid var(--line); }
 .mode.on { color: var(--ink); background: color-mix(in srgb, var(--acc) 14%, var(--card)); border-color: color-mix(in srgb, var(--acc) 45%, var(--line)); }
 .mode.off { color: var(--muted); background: transparent; border-style: dashed; }
+.btc-tx { padding: 12px 14px 6px; background: var(--bg); border: 1px solid var(--line); border-radius: 12px; }
+.tx-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; margin-bottom: 6px; }
+.tx-top h3 { margin: 0; }
+.tx-note { margin: 0; font-size: 11.5px; color: var(--muted); }
+.tx-help { padding: 8px 0 6px; border-top: 1px solid var(--line); }
+.btc-tx .tx-value { font-weight: 650; }
+.tx-empty { margin: 0 0 8px; font-size: 14px; color: var(--soft); }
+.btc-tx table { width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+.btc-tx th, .btc-tx td { padding: 8px 0 8px 12px; text-align: left; border-top: 1px solid var(--line); color: var(--ink); }
+.btc-tx th:first-child, .btc-tx td:first-child { padding-left: 0; }
+.btc-tx thead th { border-top: none; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.btc-tx .num { text-align: right; white-space: nowrap; }
+.tx-time span { white-space: nowrap; }
+.tx-side { font-weight: 650; }
+.tx-side.buy { color: var(--ok); }
+.tx-side.sell { color: var(--bad); }
 .btc-foot { flex-direction: row; gap: 48px; }
 @media (max-width: 900px) {
   .btc-main { grid-template-columns: 1fr; }
@@ -3672,6 +3755,12 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
   .btc-now-price { font-size: 28px; }
   .t-big { font-size: 26px; }
   .btc-foot { flex-direction: column; gap: 12px; }
+  .btc-tx { padding: 12px 6px 6px; overflow-x: auto; contain: inline-size; }
+  .btc-tx table { font-size: 10.5px; }
+  .btc-tx th, .btc-tx td { padding-left: 2px; }
+  .btc-tx thead th { font-size: 10px; letter-spacing: 0; }
+  .btc-tx .tx-fee { display: none; }
+  .btc-tx thead .num { white-space: normal; }
 }
 """
 
@@ -4078,6 +4167,56 @@ def btc_balance_view(row: dict, price: Decimal | None) -> dict:
     return result
 
 
+def tx_time(milliseconds: int) -> str:
+    """Manila date and time that break only between the two on a narrow screen."""
+    day, _, clock = manila_time(milliseconds).partition(", ")
+    return f"<span>{day},</span> <span>{clock}</span>"
+
+
+def btc_transactions_table(transactions: object) -> str:
+    """The card's Transactions table: one row per filled buy or sell order, newest first."""
+    data = transactions if isinstance(transactions, dict) else {"state": "unavailable"}
+    rows = data.get("rows") or []
+    note = ""
+    if data.get("state") != "ok":
+        body = '<p class="tx-empty">Transactions unavailable right now</p>'
+    elif not rows:
+        body = '<p class="tx-empty">No buys or sells yet</p>'
+    else:
+        sells = sum(1 for row in rows if row["side"] == "SELL")
+        buys = len(rows) - sells
+        note = (
+            f'{buys} {"buy" if buys == 1 else "buys"} \u00b7 {sells} {"sell" if sells == 1 else "sells"}'
+            " \u00b7 newest first, Manila time"
+        )
+        if len(rows) > BTC_TRANSACTIONS_SHOWN:
+            note += f" \u00b7 latest {BTC_TRANSACTIONS_SHOWN} shown"
+        lines = "".join(
+            f'<tr><td class="tx-time">{tx_time(row["time"])}</td>'
+            f'<td><span class="tx-side {row["side"].lower()}">{row["side"]}</span></td>'
+            f'<td class="num">{btc_usd(row["price"])}</td>'
+            f'<td class="num">{btc_qty("BTC", row["btc"])}</td>'
+            f'<td class="num">{btc_usd(row["total"])}</td>'
+            f'<td class="num tx-fee">{btc_usd(row["fee"])}</td>'
+            f'<td class="num tx-value">{"&mdash;" if row["value"] is None else btc_usd(row["value"])}</td></tr>'
+            for row in rows[:BTC_TRANSACTIONS_SHOWN]
+        )
+        body = (
+            '<table><thead><tr><th scope="col">Time</th><th scope="col">Side</th>'
+            '<th scope="col" class="num">Price</th><th scope="col" class="num">BTC</th>'
+            '<th scope="col" class="num">USDT</th><th scope="col" class="num tx-fee">Fee</th>'
+            '<th scope="col" class="num">Total value</th></tr></thead>'
+            f"<tbody>{lines}</tbody></table>"
+            '<p class="tx-note tx-help">Total value is the BTC and USDT held after the trade, in USDT, '
+            "with the BTC at that trade&#x27;s price.</p>"
+        )
+    note_html = f'<p class="tx-note">{note}</p>' if note else ""
+    return (
+        '<section class="btc-tx" aria-label="Transactions">'
+        f'<div class="tx-top"><h3>Transactions</h3>{note_html}</div>{body}</section>'
+    )
+
+
 def btc_bot_card(row: dict) -> str:
     """Full-width redesigned card for a BTC Spot Directional bot."""
     name = html.escape(row.get("bot") or "Unknown bot")
@@ -4475,6 +4614,7 @@ def btc_bot_card(row: dict) -> str:
             mode_chips.append(f'<span class="{css}">{html.escape(text)}</span>')
         modes_html = f'<p class="modes"><span class="m-lbl">Modes</span>{"".join(mode_chips)}</p>'
     parts.append(modes_html)
+    parts.append(btc_transactions_table(btc.get("transactions")))
 
     script, settings = script_parts(row.get("script") or "")
     parts.append('<footer class="foot btc-foot">')
