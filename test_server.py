@@ -1487,7 +1487,7 @@ class RunSummaryTest(unittest.TestCase):
         self.assertEqual(hb1["all_runs"][0]["cells"][4], "not read")
         self.assertEqual(hb1["all_runs"][1]["cells"][4], "not read")
 
-    def test_a_spot_card_keeps_every_run_including_its_no_fill_rows(self):
+    def test_a_spot_card_shows_only_its_last_run(self):
         # HUD-35: the Spot XEMM card keeps its list with the bot stopped and its 0-fill
         # rows stay as records, each row printing its own file's result and duration.
         for folder, body in SPOT_RUN_SUMMARIES.items():
@@ -1504,8 +1504,8 @@ class RunSummaryTest(unittest.TestCase):
             spot["note"],
             "Reviewed · ended Dec 13, 1:20 PM · Result Untested · USDT and USDC counted as $1",
         )
-        self.assertEqual(spot["all_runs_link"], "All Runs")
-        self.assertEqual(spot["all_runs"], [SPOT4_ROW, SPOT3_ROW, SPOT2_ROW, SPOT1_ROW])
+        # Only the last run stays on a Spot XEMM card; the Runs page lists every one.
+        self.assertEqual((spot["all_runs_link"], spot["all_runs"]), ("", []))
 
 
 
@@ -1842,6 +1842,47 @@ class BalancesTest(unittest.TestCase):
         self.assertEqual(parser.cards, [])
         self.assertEqual(parser.standby_names, ["hb2"])
         self.assertEqual(bridge.calls, [])
+
+    def idle_spot_rows(self, bridge):
+        with mock.patch.object(
+            server, "load_labels", return_value={"hb1": {"phase": "Live Run Test", "style": "Spot XEMM"}}
+        ):
+            rows, _note = self.build(
+                bridge, [{"name": "hb1", "status": "running"}], {"hb1": self.hb1_root()},
+                {"hb1": "bot program not started"},
+            )
+        return rows
+
+    def test_a_spot_container_with_no_run_of_its_type_gets_a_card_like_the_others(self):
+        # Its folder holds only a perps run, whose numbers and venues must not show here.
+        bridge = FakeBridge(
+            totals={"hb1": {
+                "okx": {"USDT": "50", "GALA": "7"}, "hyperliquid": {"USDC": "20"},
+                "okx_perpetual": {"USDT": "99"}, "kucoin": {"USDT": "5"},
+            }},
+            connectors=["bybit", "hyperliquid", "kucoin", "okx", "okx_perpetual"],
+        )
+        rows = self.idle_spot_rows(bridge)
+        parser = parse_type("spot-xemm", rows)
+
+        self.assertEqual(parser.standby_names, [])
+        self.assertEqual(len(parser.cards), 1)
+        card = parser.cards[0]
+        self.assertEqual((card["title"], card["container"]), ("Spot XEMM", "hb1"))
+        self.assertEqual(card["headings"], ["Phase", "Trading", "Balances", "Container"])
+        self.assertEqual(card["trade"]["run"], "No run yet")
+        self.assertEqual(set(card["trade"]["nums"].values()), {"\u2014"})
+        self.assertEqual(card["trade"]["note"], "No Spot XEMM run found on this container")
+        self.assertEqual(
+            [tuple(row) for row in card["balances"]["rows"]],
+            [("Bybit", "Unavailable"), ("Hyperliquid", "20.00 USDC"), ("Okx", "50.00 USDT")],
+        )
+        self.assertEqual(server.pnl_sum(rows), (Decimal(0), 0))
+
+    def test_an_idle_spot_card_survives_a_failing_bridge(self):
+        rows = self.idle_spot_rows(FakeBridge(fail="exit"))
+        self.assertEqual(rows[0]["balances"], {"state": "unavailable"})
+        self.assertEqual([card["container"] for card in parse_type("spot-xemm", rows).cards], ["hb1"])
 
     def test_a_stopped_bot_program_still_shows_its_balances(self):
         bridge = FakeBridge()
@@ -2984,7 +3025,9 @@ class RailAndAccountsTest(unittest.TestCase):
             server, "api_get", fake_api
         ), mock.patch.object(server, "instance_root", lambda name: root if name == "hb1" else None), mock.patch.object(
             server, "strategy_note", lambda name: "bot program not started"
-        ), mock.patch.object(server.subprocess, "run", bridge):
+        ), mock.patch.object(server, "load_labels", return_value={}), mock.patch.object(
+            server.subprocess, "run", bridge
+        ):
             server.build_rows()
             server.build_accounts()
 
@@ -5417,7 +5460,9 @@ class DashboardAndTypePagesTest(unittest.TestCase):
             make_row("hb2", style="Spot XEMM", note="bot program not started"),
             make_row("hb4", style="Unlabeled", note="bot program not started"),
         ]
-        self.assertEqual(parse_type("spot-xemm", rows).standby_names, ["hb2"])
+        spot = parse_type("spot-xemm", rows)
+        self.assertEqual(spot.standby_names, [])
+        self.assertEqual([card["container"] for card in spot.cards], ["hb2"])
         self.assertEqual(parse_type("perps-xemm", rows).standby_names, [])
         self.assertEqual(parse_type("unlabeled", rows).standby_names, ["hb4"])
 
