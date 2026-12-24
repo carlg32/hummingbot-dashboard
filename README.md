@@ -32,13 +32,13 @@ A BTC Spot Directional bot gets one full-width card instead. Its header keeps th
 
 - a daily BTC-USDT candle chart with 30D, 90D and 1Y ranges (30D default, the chosen range remembered in the browser) drawn from the bot's controller settings: the round level, sell band, buy-back line, exit-above line, open-lot buy lines and closed-trade markers
 - the BTC price now with its change since the 8:00 AM daily open
-- Start capital, the starting BTC amount at that price, and a smaller P&L tile showing balances minus Start capital in dollars and percent of Start capital
+- Start capital, the starting BTC amount at the BTC price of the second the bot first started. It is fixed: the time is the earliest `Controllers` row in the bot's own trade file, so a restart does not move it, and the price is that second's opening price from Binance's public klines. A smaller P&L tile shows balances now minus Start capital in dollars and percent of Start capital. The page header and the Dashboard tile for this bot type use the same P&L
 - a Balances tile with a BTC row and a USDT row (amount, dollar value, allocation bar and total) and their age
 - state tiles for round mode, slices sold and waiting to buy back, loss stop used against its 3% halt, and activity; mode chips; a Halted banner when the state file is halted
 - a Transactions table under the mode chips: one row per filled BUY or SELL order with its Manila time, average price, BTC amount, USDT amount, fee and Total value, newest first, the latest 50. Total value is the BTC and USDT held after that order, with the BTC at that order's price, worked out from `starting_btc` the way the controller books its fills. The Fee column is hidden on phones. It reads the bot's own trade file; an order filled in parts is one row, so the count can be lower than the Activity tile's fills
 - Script and Container at the bottom
 
-The BTC card leaves out Phase, the run line, All Runs, Duration and the Venues/Pairs table. Its controller settings (`conf/controllers/btc_manager.yml`) and state file (`data/btc_manager_state.json`) are read only. When the chart has no candles it says Chart unavailable right now and Start capital, P&L and balance values show a dash with a note; a missing or unreadable state file leaves the state tiles saying State file not read. Both cases keep the rest of the card and page.
+The BTC card leaves out Phase, the run line, All Runs, Duration and the Venues/Pairs table. Its controller settings (`conf/controllers/btc_manager.yml`) and state file (`data/btc_manager_state.json`) are read only. When the chart has no candles it says Chart unavailable right now and P&L and balance values show a dash with a note; Start capital and P&L do the same when the start time or start price cannot be read; a missing or unreadable state file leaves the state tiles saying State file not read. Both cases keep the rest of the card and page.
 
 It listens on 127.0.0.1 port 8091. It is not meant to be opened on the public internet.
 
