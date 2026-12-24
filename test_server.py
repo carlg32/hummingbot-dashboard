@@ -4898,6 +4898,24 @@ class LeftoversTest(unittest.TestCase):
         self.assertIn("<td>Withdrawn</td>", body)
         self.assertIn("their real outcome is unknown", body)
 
+    def test_withdrawn_coins_show_when_they_froze_and_stop_counting(self):
+        rows = tracker_file()["rows"]
+        rows[0]["holdings"][0]["frozen_at"] = None
+        rows[1]["holdings"][0]["frozen_at"] = TRACKER_NOW.timestamp() - 2 * 3600
+        inventory = self.inventory(rows=rows)
+        for later in (TRACKER_NOW, TRACKER_NOW + timedelta(days=30)):
+            body = server.leftovers_body(inventory, later)
+            self.assertIn("<td>3 h</td><td>Withdrawn<small>Frozen Jan 2, 6:00 PM</small></td>", body)
+            self.assertIn("frozen at the price when they were marked withdrawn", body)
+            self.assertNotIn("today's price", body)
+        self.assertIn("<td>30 d</td><td>Held</td>", body)
+        self.assertEqual(body.count("Frozen "), 1)
+
+    def test_a_damaged_freeze_time_rejects_the_file(self):
+        rows = tracker_file()["rows"]
+        rows[1]["holdings"][0]["frozen_at"] = "yesterday"
+        self.assertIsNone(server.parse_inventory(tracker_file(rows=rows)))
+
     def test_money_steps_add_up_to_the_real_total(self):
         steps = server.money_steps(self.inventory())
         shown = re.findall(r'<div class="lo-bar"><span>([^<]+)</span>.*?<span class="lo-val [a-z]*">([^<]+)</span>', steps)
