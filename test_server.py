@@ -1324,7 +1324,14 @@ class RunSummaryTest(unittest.TestCase):
         path.parent.mkdir(parents=True)
         path.write_text(body if isinstance(body, str) else json.dumps(body, indent=2), encoding="utf-8")
 
-    def cards(self):
+    # Labels as bot-labels.example.yml gives them. cards() patches load_labels with these so a
+    # test never reads /var/lib/openbot/bot-labels.yml, which only some machines have.
+    HOST_LABELS = {
+        "hb1": {"phase": "Live Run Test", "style": "Perps XEMM"},
+        "hummingbot": {"phase": "Live Run Test", "style": "Spot XEMM"},
+    }
+
+    def cards(self, labels=HOST_LABELS):
         roots = {"hb1": self.hb1, "hummingbot": self.hummingbot}
 
         def fake_api(path):
@@ -1341,7 +1348,7 @@ class RunSummaryTest(unittest.TestCase):
             server, "instance_root", roots.get
         ), mock.patch.object(server, "strategy_note", lambda name: ""), mock.patch.object(
             server, "RUNS_ROOT", self.runs
-        ):
+        ), mock.patch.object(server, "load_labels", lambda: labels):
             rows, _note = server.build_rows()
         return {card["container"]: card["trade"] for card in parse(rows).cards}
 
@@ -1523,24 +1530,27 @@ class RunSummaryTest(unittest.TestCase):
         self.assertEqual(hb1["all_runs"][1]["cells"][4], "not read")
 
     def test_a_spot_card_shows_only_its_last_run(self):
-        # HUD-35: the Spot XEMM card keeps its list with the bot stopped and its 0-fill
-        # rows stay as records, each row printing its own file's result and duration.
+        # HUD-35: the last run prints its own file's result and duration, 0 fills included.
+        # HUD-107: only that run stays on a Spot XEMM card, the Runs page lists every one, and
+        # a bot running Spot XEMM under an outdated Perps XEMM label gets the same card.
         for folder, body in SPOT_RUN_SUMMARIES.items():
             self.write_summary(folder, body)
 
-        spot = self.cards()["hummingbot"]
+        for style in ("Spot XEMM", "Perps XEMM"):
+            with self.subTest(label=style):
+                labels = {**self.HOST_LABELS, "hummingbot": {"phase": "Live Run Test", "style": style}}
+                spot = self.cards(labels)["hummingbot"]
 
-        self.assertEqual(spot["run"], "Run 4 · since Dec 13, 12:51 PM")
-        self.assertEqual(
-            spot["nums"],
-            {"P&L": "$0.0000", "Volume": "$0.0000", "Fills": "0", "Duration": "29 min"},
-        )
-        self.assertEqual(
-            spot["note"],
-            "Reviewed · ended Dec 13, 1:20 PM · Result Untested · USDT and USDC counted as $1",
-        )
-        # Only the last run stays on a Spot XEMM card; the Runs page lists every one.
-        self.assertEqual((spot["all_runs_link"], spot["all_runs"]), ("", []))
+                self.assertEqual(spot["run"], "Run 4 · since Dec 13, 12:51 PM")
+                self.assertEqual(
+                    spot["nums"],
+                    {"P&L": "$0.0000", "Volume": "$0.0000", "Fills": "0", "Duration": "29 min"},
+                )
+                self.assertEqual(
+                    spot["note"],
+                    "Reviewed · ended Dec 13, 1:20 PM · Result Untested · USDT and USDC counted as $1",
+                )
+                self.assertEqual((spot["all_runs_link"], spot["all_runs"]), ("", []))
 
 
 
