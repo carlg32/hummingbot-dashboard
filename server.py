@@ -5574,8 +5574,9 @@ def dry_run_chart_svg(
         out.append(
             f'<line x1="{pad_left:.1f}" x2="{pad_left + plot_w:.1f}" y1="{gy:.1f}" y2="{gy:.1f}" class="grid-l"/>'
         )
-        # The price tag sits on the same right-hand column and would cover a nearby label.
-        if price_y is None or abs(gy - price_y) >= 13:
+        # The price tag (18 units tall, centred on the price) shares the right-hand column;
+        # a label whose 8-unit glyphs come within 4 units of it would touch or hide under it.
+        if price_y is None or abs(gy - price_y) >= 18:
             out.append(
                 f'<text x="{width - 3:.1f}" y="{gy + 4:.1f}" class="ax" text-anchor="end">'
                 f"{axis_label(grid_value, step)}</text>"
