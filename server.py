@@ -53,6 +53,14 @@ BTC_BINANCE_KLINES_URL = (
 BTC_RANGES = (("30d", "30D", 30), ("90d", "90D", 90), ("1y", "1Y", 365))
 BTC_CANDLES_CACHE: dict = {}
 BTC_CANDLES_LOCK = threading.Lock()
+# Start capital is the starting BTC at the price of the second the bot first started. A past
+# second never changes, so a price once read is kept for as long as the page service runs.
+BTC_START_PRICE_URL = (
+    "https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1s&limit=1&startTime="
+)
+BTC_START_PRICE_RETRY = 60.0
+BTC_START_PRICES: dict = {}
+BTC_START_LOCK = threading.Lock()
 BTC_TRANSACTIONS_SHOWN = 50  # rows in the BTC card's Transactions table
 # Dry Runs: paper runs inside the practice box, an Incus instance with its own Docker. The
 # page only pulls files out of it and asks its Docker for container state; it never runs a
@@ -384,11 +392,20 @@ def pnl_sum(rows: list[dict]) -> tuple[Decimal, int]:
     """Latest-run P&L for these bots, plus how many runs had no P&L read.
 
     A bot with no run and no fills adds nothing; a run whose review left P&L null,
-    or whose trading numbers could not be read, is skipped and counted.
+    or whose trading numbers could not be read, is skipped and counted. A BTC Spot
+    Directional bot counts with its card's P&L: balances now minus Start capital.
     """
     total = Decimal(0)
     skipped = 0
     for row in rows:
+        if isinstance(row.get("btc"), dict) and not on_standby(row):
+            # This bot sells BTC it already held, so its fills alone give no profit.
+            pnl = btc_result(row)["pnl"]
+            if pnl is None:
+                skipped += 1
+            else:
+                total += pnl
+            continue
         trading = row.get("trading") or {}
         state = trading.get("state")
         if state == "unavailable":
@@ -2646,11 +2663,77 @@ def read_btc_transactions(root: Path | None, settings: str, starting_btc: float 
     return {"state": "ok", "rows": rows}
 
 
+def read_btc_started(root: Path | None, settings: str) -> int | None:
+    """When the bot first started, in milliseconds, or None when its file does not say.
+
+    Hummingbot adds one Controllers row at every start, so the earliest one is the first
+    start and a later restart does not move it.
+    """
+    path = sqlite_path(root, settings) if root is not None and settings else None
+    if path is None or not path.is_file():
+        return None
+    try:
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        try:
+            connection.execute("PRAGMA query_only = 1")
+            row = connection.execute("SELECT MIN(timestamp) FROM Controllers").fetchone()
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as exc:
+        logger.warning("BTC start time unavailable: %s", type(exc).__name__)
+        return None
+    return btc_timestamp_ms(row[0]) if row and row[0] else None
+
+
+def fetch_btc_price_at(second_ms: int) -> Decimal | None:
+    """BTC-USDT's opening price for one past second, from Binance's public klines."""
+    request = urllib.request.Request(
+        f"{BTC_START_PRICE_URL}{second_ms}", headers={"Accept": "application/json"}
+    )
+    with urllib.request.urlopen(request, timeout=12) as response:
+        rows = json.loads(response.read(10_000).decode(errors="replace") or "null")
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], list) or len(rows[0]) < 2:
+        return None
+    # Any other second would freeze the wrong price.
+    if rows[0][0] != second_ms:
+        return None
+    price = Decimal(str(rows[0][1]))
+    return price if price.is_finite() and price > 0 else None
+
+
+def btc_start_price(started_ms: int | None) -> Decimal | None:
+    """The BTC price when the bot first started, read once and then kept."""
+    if started_ms is None:
+        return None
+    second_ms = started_ms // 1000 * 1000
+    now = time.monotonic()
+    with BTC_START_LOCK:
+        known = BTC_START_PRICES.get(second_ms)
+        if known is not None and (known["price"] is not None or now - known["at"] < BTC_START_PRICE_RETRY):
+            return known["price"]
+    try:
+        price = fetch_btc_price_at(second_ms)
+    except Exception as exc:  # costs Start capital and P&L, not the page
+        logger.warning("BTC start price unavailable: %s", type(exc).__name__)
+        price = None
+    with BTC_START_LOCK:
+        BTC_START_PRICES[second_ms] = {"price": price, "at": time.monotonic()}
+    return price
+
+
+def reset_btc_start_prices() -> None:
+    with BTC_START_LOCK:
+        BTC_START_PRICES.clear()
+
+
 def read_btc_bot(root: Path | None, shown_script: str) -> dict:
-    """Controller settings, state file and transactions for one BTC Spot Directional bot."""
+    """Controller settings, state, first start and transactions for one BTC Spot Directional bot."""
     config = btc_controller_config(root, shown_script)
+    started = read_btc_started(root, settings_name(shown_script))
     return {
         "config": config,
+        "started": started,
+        "start_price": btc_start_price(started),
         "state": read_btc_state(root, config),
         "transactions": read_btc_transactions(
             root, settings_name(shown_script), (config or {}).get("starting_btc")
@@ -4167,6 +4250,33 @@ def btc_balance_view(row: dict, price: Decimal | None) -> dict:
     return result
 
 
+def btc_market_price(row: dict) -> Decimal | None:
+    """The latest daily candle's close, which is the BTC price now, or None."""
+    market = row.get("btc_market") if isinstance(row.get("btc_market"), dict) else {}
+    candles = market.get("candles") if market.get("state") == "ok" else None
+    try:
+        price = Decimal(str([c for c in candles if isinstance(c, dict)][-1]["close"]))
+    except Exception:
+        return None
+    return price if price.is_finite() and price > 0 else None
+
+
+def btc_result(row: dict) -> dict:
+    """Start capital, fixed at the bot's first start, and P&L: balances now minus it."""
+    btc = row.get("btc") if isinstance(row.get("btc"), dict) else {}
+    config = btc.get("config") if isinstance(btc.get("config"), dict) else {}
+    starting_btc = config.get("starting_btc")
+    start_price = btc.get("start_price")
+    price = btc_market_price(row)
+    balance = btc_balance_view(row, price)
+    start_capital = pnl = None
+    if starting_btc is not None and start_price is not None:
+        start_capital = Decimal(str(starting_btc)) * start_price
+        if price is not None and balance["available"]:
+            pnl = balance["btc"] * price + balance["usdt"] - start_capital
+    return {"start_capital": start_capital, "pnl": pnl}
+
+
 def tx_time(milliseconds: int) -> str:
     """Manila date and time that break only between the two on a narrow screen."""
     day, _, clock = manila_time(milliseconds).partition(", ")
@@ -4231,14 +4341,7 @@ def btc_bot_card(row: dict) -> str:
     candles = market.get("candles") if market.get("state") == "ok" else []
     candles = [c for c in candles if isinstance(c, dict)] if isinstance(candles, list) else []
     latest = candles[-1] if candles else None
-    price: Decimal | None = None
-    if latest is not None:
-        try:
-            price = Decimal(str(latest["close"]))
-            if not price.is_finite() or price <= 0:
-                price = None
-        except Exception:
-            price = None
+    price = btc_market_price(row)
 
     parts = [
         f'<article class="card btc-card" data-style="btc">',
@@ -4369,29 +4472,32 @@ def btc_bot_card(row: dict) -> str:
             "</section>"
         )
 
-    start_capital: Decimal | None = None
+    result = btc_result(row)
+    start_capital = result["start_capital"]
     starting_btc = config.get("starting_btc") if config else None
-    if config is not None and starting_btc is not None and price is not None:
-        start_capital = Decimal(str(starting_btc)) * price
+    if start_capital is not None:
         start_value = btc_usd(start_capital)
-        start_note = f"{starting_btc:.8f} BTC at today's {btc_usd(price)}"
+        start_note = (
+            f"{starting_btc:.8f} BTC at {btc_usd(btc['start_price'])}, "
+            f"the price at the start, {manila_time(btc['started'])}"
+        )
     else:
         start_value = "&mdash;"
         if config is None:
             start_note = "Controller settings unavailable"
         elif starting_btc is None:
             start_note = "Starting BTC not read from controller settings"
-        elif price is None:
-            start_note = "Price unavailable right now"
+        elif btc.get("started") is None:
+            start_note = "Start time not read from the bot's file"
         else:
-            start_note = "Start capital unavailable right now"
+            start_note = "Start price unavailable right now"
 
     balance = btc_balance_view(row, price)
-    if price is not None and start_capital is not None and balance["available"]:
+    if result["pnl"] is not None:
         btc_value = balance["btc"] * price
         usdt_value = balance["usdt"]
         total_value = btc_value + usdt_value
-        pnl = total_value - start_capital
+        pnl = result["pnl"]
         pnl_pct = pnl / start_capital * 100 if start_capital else None
         if abs(pnl) < Decimal("0.005"):
             pnl_tone = "zero"
@@ -4403,7 +4509,7 @@ def btc_bot_card(row: dict) -> str:
             f'<p class="t-mid {pnl_tone}">{btc_usd(pnl, signed=True)}'
             f'<span class="pct">{btc_signed_pct(pnl_pct)}</span></p>'
         )
-        pnl_note = "Balances minus start capital"
+        pnl_note = "Balances now minus start capital"
     else:
         btc_value = usdt_value = total_value = None
         pnl_value = '<p class="t-mid zero">&mdash;</p>'

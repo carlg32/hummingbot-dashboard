@@ -116,8 +116,9 @@ Intents:
 - BTC Spot Directional card plan: /btc-spot-directional renders one full-width card
   with daily BTC-USDT candles (30D default, 90D/1Y remembered in localStorage), round-mode
   sell band, buy-back line, whole-number line, open-lot and closed-trade markers, BTC price
-  now with change since the daily open, Start capital = starting_btc x price, a P&L tile as
-  balances minus start capital, BTC and USDT balances with values and allocation, state
+  now with change since the daily open, Start capital = starting_btc x the price when the bot
+  first started, which never moves, a P&L tile as balances now minus start capital (also in
+  the page header and the Dashboard tile), BTC and USDT balances with values and allocation, state
   tiles (round mode, sold slices, loss stop, activity), mode chips, a Halted banner, a
   Real orders or Dry run chip, Script and Container; Phase, Run, All Runs, Duration and the
   Venues table leave this card only. Candles come from the local API with Binance public
@@ -141,6 +142,7 @@ Intents:
 """
 
 import http.client
+import io
 import json
 import os
 import re
@@ -2119,6 +2121,11 @@ def btc_text(parser, tag=None, cls=None, anc_tag=None, anc_cls=None, anc_attrs=N
     ]
 
 
+# A made-up first start and the made-up BTC price at that second.
+BTC_STARTED = 1797998400500
+BTC_START_PRICE = Decimal("40000")
+
+
 def btc_expected_usd(value: Decimal, signed: bool = False) -> str:
     if value < 0:
         return "\u2212$" + f"{abs(value):,.2f}"
@@ -2212,12 +2219,14 @@ class BtcCardTest(unittest.TestCase):
         server.BRIDGE_FAIL_UNTIL.clear()
         server.TRADING_CACHE.clear()
         server.reset_btc_candles_cache()
+        server.reset_btc_start_prices()
         server.reset_page_cache()
         self.addCleanup(server.BALANCE_CACHE.clear)
         self.addCleanup(server.BALANCE_LOCKS.clear)
         self.addCleanup(server.BRIDGE_FAIL_UNTIL.clear)
         self.addCleanup(server.TRADING_CACHE.clear)
         self.addCleanup(server.reset_btc_candles_cache)
+        self.addCleanup(server.reset_btc_start_prices)
         self.addCleanup(server.reset_page_cache)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -2246,7 +2255,10 @@ class BtcCardTest(unittest.TestCase):
         style="BTC Spot Directional",
         page_slug="btc-spot-directional",
         reset_candles=True,
+        started=BTC_STARTED,
+        start_price=BTC_START_PRICE,
     ):
+        server.reset_btc_start_prices()
         if reset_candles:
             server.reset_btc_candles_cache()
             server.BALANCE_CACHE.clear()
@@ -2285,6 +2297,10 @@ class BtcCardTest(unittest.TestCase):
             server, "ACCOUNT_LABELS_PATH", account_labels
         ), mock.patch.object(
             server, "fetch_btc_candles", fetch_candles
+        ), mock.patch.object(
+            server, "read_btc_started", lambda root, settings: started
+        ), mock.patch.object(
+            server, "fetch_btc_price_at", lambda second_ms: start_price
         ):
             rows, note = server.build_rows()
         page = server.type_page(page_slug, rows, note).decode()
@@ -2320,7 +2336,8 @@ class BtcCardTest(unittest.TestCase):
         latest = BTC_CANDLES[-1]
         price = Decimal(str(latest["close"]))
         starting_btc = Decimal("0.02979235")
-        start_capital = starting_btc * price
+        start_capital = starting_btc * BTC_START_PRICE
+        worth_now = starting_btc * price
         change_pct = abs((price - Decimal(str(latest["open"]))) / Decimal(str(latest["open"])) * 100)
 
         self.assertEqual(btc_text(parser, "h2", anc_tag="article", anc_cls="btc-card"), ["BTC Spot Directional"])
@@ -2356,17 +2373,20 @@ class BtcCardTest(unittest.TestCase):
 
         self.assertEqual(btc_text(parser, "p", cls="t-big"), [btc_expected_usd(start_capital)])
         self.assertIn(
-            f"0.02979235 BTC at today's {btc_expected_usd(price)}",
+            f"0.02979235 BTC at $40,000.00, the price at the start, {server.manila_time(BTC_STARTED)}",
             btc_text(parser, "p", cls="t-sub", anc_cls="tile-start")[0],
         )
         pnl_tile = btc_find(parser, "section", cls="tile-pnl")[0]
         pnl_mid = clean(" ".join(
             child["text"] for child in btc_find(parser, "p", cls="t-mid") if pnl_tile in child["ancestors"]
         ))
-        self.assertEqual(pnl_mid, "$0.000.00%")
+        gain = worth_now - start_capital
+        self.assertEqual(
+            pnl_mid, f"{btc_expected_usd(gain, signed=True)}+{gain / start_capital * 100:.2f}%"
+        )
         self.assertEqual(
             btc_text(parser, "p", cls="t-sub", anc_cls="tile-pnl"),
-            ["Balances minus start capital"],
+            ["Balances now minus start capital"],
         )
 
         balance_tile = btc_find(parser, "section", cls="tile-bal")[0]
@@ -2379,11 +2399,11 @@ class BtcCardTest(unittest.TestCase):
         )
         self.assertEqual(
             btc_text(parser, "dd", cls="val", anc_cls="tile-bal"),
-            [btc_expected_usd(start_capital), "$0.00"],
+            [btc_expected_usd(worth_now), "$0.00"],
         )
         self.assertEqual(
             btc_text(parser, "p", cls="t-total", anc_cls="tile-bal"),
-            [f"Total{btc_expected_usd(start_capital)}"],
+            [f"Total{btc_expected_usd(worth_now)}"],
         )
         self.assertEqual(
             btc_text(parser, "p", cls="alloc-t", anc_cls="tile-bal"),
@@ -2451,7 +2471,7 @@ class BtcCardTest(unittest.TestCase):
         _, page = self.build_page(root, answer=answer)
         parser = parse_btc(page)
         price = Decimal(str(BTC_CANDLES[-1]["close"]))
-        start_capital = Decimal("0.02979235") * price
+        start_capital = Decimal("0.02979235") * BTC_START_PRICE
         total = Decimal("0.01787541") * price + Decimal("554.62")
         pnl = total - start_capital
         pnl_pct = pnl / start_capital * 100
@@ -2472,6 +2492,70 @@ class BtcCardTest(unittest.TestCase):
         )
         tiles = self.state_tiles(parser)
         self.assertEqual(tiles["Sold, waiting to buy back"]["value"], "1 of 3 slices")
+
+    def test_start_capital_stays_put_when_the_btc_price_moves(self):
+        root = self.hb6_root()
+        for close in (45000.0, 52000.0):
+            candles = [dict(c) for c in BTC_CANDLES]
+            candles[-1].update(close=close, high=60000.0)
+            rows, page = self.build_page(root, fetch_candles=lambda: candles)
+            parser = parse_btc(page)
+            self.assertEqual(btc_text(parser, "p", cls="t-big"), ["$1,191.69"])
+            gain = btc_expected_usd(Decimal("0.02979235") * (Decimal(str(close)) - 40000), signed=True)
+            self.assertIn(gain, btc_text(parser, "p", cls="t-mid", anc_cls="tile-pnl")[0])
+            # The page header and the Dashboard tile use the card's P&L, not the fills'.
+            self.assertIn(f"P&L {gain}", btc_text(parser, "p", cls="type-summary")[0])
+            self.assertEqual(btc_expected_usd(server.pnl_sum(rows)[0], signed=True), gain)
+
+    def test_unknown_start_time_or_price_leaves_start_capital_and_pnl_blank(self):
+        root = self.hb6_root()
+        for given, note in (
+            ({"started": None}, "Start time not read from the bot's file"),
+            ({"start_price": None}, "Start price unavailable right now"),
+        ):
+            rows, page = self.build_page(root, **given)
+            parser = parse_btc(page)
+            self.assertEqual(btc_text(parser, "p", cls="t-big"), ["\u2014"])
+            self.assertEqual(btc_text(parser, "p", cls="t-sub", anc_cls="tile-start"), [note])
+            self.assertEqual(btc_text(parser, "p", cls="t-sub", anc_cls="tile-pnl"), ["Start capital unavailable"])
+            self.assertEqual(server.pnl_sum(rows), (Decimal(0), 1))
+            self.assertTrue(btc_find(parser, "svg", cls="btc-chart-wide"))
+
+    def test_first_start_is_the_earliest_controllers_row(self):
+        root = self.hb6_root()
+        self.assertIsNone(server.read_btc_started(root, "btc_manager.yml"))
+        path = make_trading_db(root / "data" / "btc_manager.sqlite")
+        self.assertIsNone(server.read_btc_started(root, "btc_manager.yml"))
+        connection = sqlite3.connect(path)
+        connection.execute("CREATE TABLE Controllers (id TEXT, timestamp FLOAT)")
+        connection.commit()
+        self.assertIsNone(server.read_btc_started(root, "btc_manager.yml"))
+        connection.executemany(
+            "INSERT INTO Controllers VALUES ('btc_manager', ?)", [(1798100000.25,), (1797998400.5,)]
+        )
+        connection.commit()
+        connection.close()
+        self.assertEqual(server.read_btc_started(root, "btc_manager.yml"), 1797998400500)
+
+    def test_start_price_is_that_second_and_is_read_only_once(self):
+        answers = [b"[]", b'[[1797998401000,"41000.0"]]', b'[[1797998400000,"40000.5","1","1","1"]]']
+        asked = []
+
+        def urlopen(request, timeout):
+            asked.append(request.full_url)
+            return io.BytesIO(answers[len(asked) - 1])
+
+        with mock.patch.object(server.urllib.request, "urlopen", urlopen):
+            self.assertIsNone(server.btc_start_price(None))
+            self.assertIsNone(server.btc_start_price(BTC_STARTED))
+            self.assertIsNone(server.btc_start_price(BTC_STARTED))
+            self.assertEqual(len(asked), 1)  # a failed read waits before it is tried again
+            with mock.patch.object(server, "BTC_START_PRICE_RETRY", 0.0):
+                self.assertIsNone(server.btc_start_price(BTC_STARTED))  # another second's price
+                for _ in range(3):
+                    self.assertEqual(server.btc_start_price(BTC_STARTED), Decimal("40000.5"))
+        self.assertEqual(len(asked), 3)
+        self.assertTrue(asked[0].endswith("interval=1s&limit=1&startTime=1797998400000"))
 
     def transaction_rows(self, parser):
         return [
@@ -2688,11 +2772,8 @@ class BtcCardTest(unittest.TestCase):
             btc_text(parser, "div", cls="btc-chart-empty"), ["Chart unavailable right now"]
         )
         self.assertFalse(btc_find(parser, "svg", cls="btc-chart-wide"))
-        self.assertEqual(btc_text(parser, "p", cls="t-big"), ["\u2014"])
-        self.assertEqual(
-            btc_text(parser, "p", cls="t-sub", anc_cls="tile-start"),
-            ["Price unavailable right now"],
-        )
+        # Start capital is fixed, so it does not need today's price.
+        self.assertEqual(btc_text(parser, "p", cls="t-big"), ["$1,191.69"])
         self.assertEqual(
             clean(" ".join(btc_text(parser, "p", cls="t-mid", anc_cls="tile-pnl"))), "\u2014"
         )
