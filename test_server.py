@@ -127,6 +127,17 @@ Intents:
   one table (Run, Date, Net P&L, Pair, Venues, Volume) newest first from schema 1
   Spot XEMM run summaries, with money format, not-read values, pair halves shown once,
   venue names, escaped values and bad files skipped and logged once.
+- Dry Runs captain's ask: a Dry Runs rail icon right after Bots (current on both its pages,
+  opening Session Breakout), two named tabs at /dry-runs/session-breakout and
+  /dry-runs/squeeze-breakout, and read-only full-width cards in the BTC Spot Directional
+  layout: container and bot state, a Paper chip and never Real orders, Binance perps
+  SOL-USDT, daily candles from Binance public klines only (30D default, 90D, 1Y remembered),
+  Chart unavailable right now on failure, price now against the 8:00 AM Manila open, Start
+  capital, P&L (No closed trade yet, plus a labelled unrealized figure with entry and price
+  used) and position tiles, the deadline in Manila time, the entry marked with no sell bands
+  or buy-back lines, and Script and Container. Session Breakout reads its schema 1 state.json
+  and events.jsonl and says the dry-run file was not read when it cannot; Squeeze Breakout says
+  its dry run has not started. The pages only pull files and ask Docker for state.
 """
 
 import http.client
@@ -140,6 +151,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from html.parser import HTMLParser
@@ -353,6 +365,27 @@ TYPE_SLUGS = tuple(slug for slug, _name in BOT_TYPE_ORDER) + ("unlabeled",)
 
 def expected_tabs(current_slug):
     return [(f"/{slug}", name, slug == current_slug) for slug, name in BOT_TYPE_ORDER]
+
+
+# The rail in order: HUD-87's Notes and Tasks behind the divider, and the Dry Runs captain's
+# ask placing Dry Runs right after Bots. test_rail_has_six_items_behind_a_divider_on_every_page_
+# and_phone_bar owns this order; the other rail checks read it from here.
+RAIL = (
+    ("/", "Dashboard"),
+    ("/perps-xemm", "Bots"),
+    ("/dry-runs/session-breakout", "Dry Runs"),
+    ("/accounts", "Accounts"),
+    ("/notes", "Notes"),
+    ("/tasks", "Tasks"),
+)
+
+
+def expected_nav(current_label):
+    return [(href, label, label == current_label, True) for href, label in RAIL]
+
+
+def nav_current(shell, label):
+    return next(item["current"] for item in shell.nav if item["label"] == label)
 
 
 def parse(rows):
@@ -1977,7 +2010,7 @@ class BalancesTest(unittest.TestCase):
         self.assertIn("Loading account balances", seen[0])
         self.assertIn('content="2"', seen[0])
         shell = parse_shell(seen[0])
-        self.assertTrue(shell.nav[2]["current"])
+        self.assertTrue(nav_current(shell, "Accounts"))
 
     def test_a_missing_password_file_skips_the_call(self):
         bridge = FakeBridge()
@@ -2919,13 +2952,7 @@ class RailAndAccountsTest(unittest.TestCase):
 
         self.assertEqual(
             [(item["href"], item["label"], item["current"], item["has_svg"]) for item in shell.nav],
-            [
-                ("/", "Dashboard", True, True),
-                ("/perps-xemm", "Bots", False, True),
-                ("/accounts", "Accounts", False, True),
-                ("/notes", "Notes", False, True),
-                ("/tasks", "Tasks", False, True),
-            ],
+            expected_nav("Dashboard"),
         )
         self.assertTrue(all(item["title"] for item in shell.nav))
         self.assertIn('class="shell"', html)
@@ -2941,13 +2968,7 @@ class RailAndAccountsTest(unittest.TestCase):
 
         self.assertEqual(
             [(item["href"], item["label"], item["current"], item["has_svg"]) for item in shell.nav],
-            [
-                ("/", "Dashboard", False, True),
-                ("/perps-xemm", "Bots", False, True),
-                ("/accounts", "Accounts", True, True),
-                ("/notes", "Notes", False, True),
-                ("/tasks", "Tasks", False, True),
-            ],
+            expected_nav("Accounts"),
         )
         self.assertIn("Accounts", shell.title)
 
@@ -3251,9 +3272,7 @@ class RailAndAccountsTest(unittest.TestCase):
         with mock.patch.object(server, "schedule_page_refresh"):
             handler.do_GET()
         shell = parse_shell(seen[-1])
-        self.assertFalse(shell.nav[0]["current"])
-        self.assertFalse(shell.nav[1]["current"])
-        self.assertTrue(shell.nav[2]["current"])
+        self.assertEqual([item["label"] for item in shell.nav if item["current"]], ["Accounts"])
         self.assertEqual(shell.accounts[0]["title"], "Binance")
 
     def test_accounts_page_shows_pie_totals_and_hides_from_and_dust(self):
@@ -5406,13 +5425,7 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         self.assertEqual(clean(perps_shell.summary), "1 bot \u00b7 P&L $0.0000")
         self.assertEqual(
             [(item["href"], item["label"], item["current"], item["has_svg"]) for item in perps_shell.nav],
-            [
-                ("/", "Dashboard", False, True),
-                ("/perps-xemm", "Bots", True, True),
-                ("/accounts", "Accounts", False, True),
-                ("/notes", "Notes", False, True),
-                ("/tasks", "Tasks", False, True),
-            ],
+            expected_nav("Bots"),
         )
         self.assertIn(WALLET, perps_html.decode())
 
@@ -5596,13 +5609,7 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         shell = parse_shell(page_html)
         self.assertEqual(
             [(item["href"], item["label"], item["current"], item["has_svg"]) for item in shell.nav],
-            [
-                ("/", "Dashboard", False, True),
-                ("/perps-xemm", "Bots", True, True),
-                ("/accounts", "Accounts", False, True),
-                ("/notes", "Notes", False, True),
-                ("/tasks", "Tasks", False, True),
-            ],
+            expected_nav("Bots"),
         )
         self.assertEqual(
             [(item["href"], item["label"], item["current"]) for item in shell.tabs],
@@ -5698,34 +5705,32 @@ class NotesTasksTest(unittest.TestCase):
         server._NOTES_DB_READY.clear()
         self.addCleanup(server._NOTES_DB_READY.clear)
 
-    def test_rail_has_five_items_behind_a_divider_on_every_page_and_phone_bar(self):
+    def test_rail_has_six_items_behind_a_divider_on_every_page_and_phone_bar(self):
         pages = {
             "dashboard": (server.page([], []), "Dashboard"),
             "bots": (server.type_page("spot-xemm", [], ""), "Bots"),
+            "session breakout": (server.dry_run_page("session-breakout", {}), "Dry Runs"),
+            "squeeze breakout": (server.dry_run_page("squeeze-breakout", {}), "Dry Runs"),
             "accounts": (server.accounts_page([], ""), "Accounts"),
             "notes": (server.notes_page(), "Notes"),
             "tasks": (server.tasks_page(), "Tasks"),
         }
-        expected_nav = [
-            ("/", "Dashboard", True),
-            ("/perps-xemm", "Bots", True),
-            ("/accounts", "Accounts", True),
-            ("/notes", "Notes", True),
-            ("/tasks", "Tasks", True),
-        ]
         for name, (payload, current_label) in pages.items():
             with self.subTest(page=name):
                 html = payload.decode()
                 shell = parse_shell(payload)
                 self.assertEqual(
-                    [(item["href"], item["label"], item["has_svg"]) for item in shell.nav],
-                    expected_nav,
+                    [(item["href"], item["label"], item["current"], item["has_svg"]) for item in shell.nav],
+                    expected_nav(current_label),
                 )
-                self.assertEqual([item["label"] for item in shell.nav if item["current"]], [current_label])
                 self.assertTrue(all(item["title"] for item in shell.nav))
+                # Dry Runs sits right after Bots, and the divider still comes before Notes.
                 self.assertEqual(
                     shell.rail_sequence,
-                    ["a:/", "a:/perps-xemm", "a:/accounts", "divider", "a:/notes", "a:/tasks"],
+                    [
+                        "a:/", "a:/perps-xemm", "a:/dry-runs/session-breakout", "a:/accounts",
+                        "divider", "a:/notes", "a:/tasks",
+                    ],
                 )
                 # The same rail is the phone top bar.
                 self.assertIn("@media (max-width: 720px)", html)
@@ -6150,6 +6155,416 @@ class NotesTasksTest(unittest.TestCase):
             # Malformed JSON with the right type is a 400.
             status, _, _ = send("POST", "/api/notes", b"{not json", "application/json")
             self.assertEqual(status, 400)
+
+
+# Dry Runs captain's ask: real readings taken from the practice box on the day the section was
+# built. The Session Breakout paper run's state.json and events.jsonl as `incus file pull` gave
+# them, its container's `docker inspect` and `docker top`, the stopped Squeeze Breakout
+# container's `docker inspect`, and Binance's public SOLUSDT perps daily klines for that week.
+DRY_RUN_STATE = (
+    b'{"balance_start_usdt": "100", "controller": {"ambiguous_losses": [], "bucket_high": {"__dec__": "60.6550"}, '
+    b'"bucket_low": {"__dec__": "60.4150"}, "bucket_start": 1798123500.0, "completed_processed_until": null, '
+    b'"config_sha256": "095add83d501f4da1c1e7d4aa530448956f1646254bd3973e3a0e575e118abb3", '
+    b'"controller_sha256": "639d4789e9b26b86a777c3e522288dcf715ceec95c2b41c202ade5ff21898f41", '
+    b'"day": "2026-12-24", "day_outcome": "entered", "day_start": 1798070400.0, "guard_consumed": true, '
+    b'"position": {"break_level": {"__dec__": "59.82"}, "close_reason": null, "close_ts": 1798142400.0, '
+    b'"entry_candle_ts": 1798105500.0, "entry_price": {"__dec__": "60.3600"}, "entry_timestamp": 1798105632.833188, '
+    b'"executor_id": "AbQAUUUpoQqz7mHDYAZaMUjBa9KyW5b4GQXSBKMQX6RP", "seen": true, "side": {"__trade__": "BUY"}, '
+    b'"stop_level": {"__dec__": "59.756400"}, "stop_sent": false, "version_b_skip": false}, "range_candles": 28, '
+    b'"range_high": {"__dec__": "59.82"}, "range_low": {"__dec__": "58.78"}, "range_warned_day": null, '
+    b'"started_at": 1798105632.8326335, "state_schema": 1, "stops": [], "version_b_skips": []}, '
+    b'"deadline": 1798709708.0, "executors_info": {"custom_info": {"close_price": null, '
+    b'"current_position_average_price": "60.3600", "open_order_last_update": "1798105632.833188", "side": "BUY"}, '
+    b'"filled_amount_quote": "20", "id": "AbQAUUUpoQqz7mHDYAZaMUjBa9KyW5b4GQXSBKMQX6RP", "is_active": true, '
+    b'"is_done": false, "is_trading": true, "side": "BUY", "timestamp": 1798105632.833188}, '
+    b'"last_processed_ts": 1798123593.4511242, "open_position": {"entry_ask": "60.3600", "entry_bid": "60.3500", '
+    b'"entry_price": "60.3600", "entry_ts": 1798105632.833188, '
+    b'"executor_id": "AbQAUUUpoQqz7mHDYAZaMUjBa9KyW5b4GQXSBKMQX6RP", "funding": [], "open_funding_usdt": "0", '
+    b'"qty": "0.3313452617627567925778661365", "side": "BUY"}, "state_schema": 1, "virtual_balance_usdt": "100"}'
+)
+DRY_RUN_EVENTS = (
+    b'{"bar_ts": 1798105632.832636, "day": null, "deadline": 1798709708.0, "first_started_at": null, "kind": "start"}\n'
+    b'{"bar_ts": 1798105632.833188, "day": "2026-12-24", "kind": "entry", "price": "60.3600", "side": "BUY"}\n'
+)
+SESSION_INSPECT = '{"Status":"running","Running":true,"StartedAt":"2026-12-24T09:35:08.872475608Z"}'
+SQUEEZE_INSPECT = (
+    '{"Status":"exited","Running":false,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,'
+    '"Pid":0,"ExitCode":143,"Error":"","StartedAt":"2026-12-24T10:38:49.553980458Z",'
+    '"FinishedAt":"2026-12-24T10:39:15.70052083Z"}'
+)
+SESSION_TOP = (
+    "PID                 CMD\n"
+    "48027               /sbin/docker-init -- /usr/local/bin/docker-entrypoint.sh /bin/bash -lc exec sleep infinity\n"
+    "48076               sleep infinity\n"
+    "52531               /opt/conda/envs/hummingbot/bin/python "
+    "/home/hummingbot/data/dry_run/session-breakout/v1/code/run_dry.py --strategy session-breakout "
+    "--version v1 --deadline 1798709708\n"
+)
+SOL_KLINES = json.dumps([
+    [1797897600000, "58.0100", "62.5100", "56.4500", "60.3900", "23934094.21", 1797983999999,
+     "1405826957.240200", 1960073, "11978843.99", "703376516.690900", "0"],
+    [1797984000000, "60.4000", "60.5100", "57.9000", "59.1900", "18552798.67", 1798070399999,
+     "1092873296.971900", 1699067, "9110090.05", "536606954.762800", "0"],
+    [1798070400000, "59.1900", "60.8800", "58.7800", "60.6200", "8982009.68", 1798156799999,
+     "538521474.320600", 769805, "4427323.31", "265468374.242900", "0"],
+]).encode()
+
+
+class FakePracticeBox:
+    """Stands in for incus: answers file pulls and the practice box's docker inspect and top."""
+
+    def __init__(self, files=None, fail_pulls=False, session_top=SESSION_TOP):
+        self.files = {"state.json": DRY_RUN_STATE, "events.jsonl": DRY_RUN_EVENTS} if files is None else files
+        self.fail_pulls = fail_pulls
+        self.session_top = session_top
+        self.calls = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(list(argv))
+        text = kwargs.get("text")
+
+        def answer(code, out=b"", err=b""):
+            if text:
+                out, err = out.decode(), err.decode()
+            return subprocess.CompletedProcess(argv, code, out, err)
+
+        if "pull" in argv:
+            name = argv[argv.index("pull") + 1].rsplit("/", 1)[1]
+            if self.fail_pulls:
+                return answer(1, err=b"Error: permission denied")
+            if name in self.files:
+                return answer(0, self.files[name])
+            return answer(1, err=b"Error: Not Found")
+        if "inspect" in argv:
+            container = argv[argv.index("container") + 1]
+            state = SESSION_INSPECT if container == "hb-session-breakout" else SQUEEZE_INSPECT
+            return answer(0, state.encode())
+        if "top" in argv:
+            return answer(0, self.session_top.encode())
+        raise AssertionError(f"unexpected command {argv}")
+
+
+class FakeKlines:
+    """Stands in for urlopen against Binance's public klines."""
+
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.requests = []
+
+    def __call__(self, request, timeout=None):
+        self.requests.append(request)
+        if self.fail:
+            raise urllib.error.URLError("unreachable")
+        body = SOL_KLINES
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, limit=None):
+                return body
+
+        return Response()
+
+
+class VisibleText(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"script", "style", "title"}:
+            self.skip += 1
+
+    def handle_endtag(self, tag):
+        if tag in {"script", "style", "title"}:
+            self.skip -= 1
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(data)
+
+
+def visible_text(markup):
+    parser = VisibleText()
+    parser.feed(markup.decode() if isinstance(markup, bytes) else markup)
+    return " ".join(" ".join(parser.parts).split())
+
+
+def section_text(markup, label):
+    """Visible text of the first element carrying aria-label=label, up to its section's end."""
+    markup = markup.decode() if isinstance(markup, bytes) else markup
+    start = markup.index(f'aria-label="{label}"')
+    end = markup.index("</section>", start)
+    return visible_text(markup[markup.rindex("<", 0, start):end])
+
+
+class DryRunsTest(unittest.TestCase):
+    """Dry Runs captain's ask: a read-only Dry Runs rail icon after Bots, with Session Breakout and
+    Squeeze Breakout tabs and full-width paper-run cards."""
+
+    def setUp(self):
+        server.reset_page_cache()
+        server.reset_dry_run_candles_cache()
+        self.addCleanup(server.reset_page_cache)
+        self.addCleanup(server.reset_dry_run_candles_cache)
+
+    def snapshot(self, box=None, klines=None):
+        box = box or FakePracticeBox()
+        klines = klines or FakeKlines()
+        with mock.patch.object(server.subprocess, "run", side_effect=box), \
+                mock.patch.object(server.urllib.request, "urlopen", side_effect=klines):
+            return server.build_dry_runs()
+
+    def test_dry_runs_icon_stays_current_on_both_pages_with_two_named_tabs(self):
+        for slug in ("session-breakout", "squeeze-breakout"):
+            with self.subTest(slug=slug):
+                page = server.dry_run_page(slug, {}).decode()
+                shell = parse_shell(page)
+                self.assertEqual([item["label"] for item in shell.nav if item["current"]], ["Dry Runs"])
+                self.assertEqual(
+                    [(tab["href"], tab["label"], tab["current"]) for tab in shell.tabs],
+                    [
+                        ("/dry-runs/session-breakout", "Session Breakout", slug == "session-breakout"),
+                        ("/dry-runs/squeeze-breakout", "Squeeze Breakout", slug == "squeeze-breakout"),
+                    ],
+                )
+                self.assertNotIn("perp-trial", page.lower())
+                self.assertNotIn('href="/sb', page)
+                icon = re.search(r'<a href="/dry-runs/session-breakout"[^>]*>(.*?)</a>', page).group(1)
+                self.assertIn('viewBox="0 0 24 24"', icon)
+                self.assertNotEqual(icon, server.rail_icon("bots"))
+        # The Bots pages keep their own six type tabs, with no Dry Runs tab among them.
+        bots_shell = parse_shell(server.type_page("btc-spot-directional", [], ""))
+        self.assertEqual(
+            [(tab["href"], tab["label"], tab["current"]) for tab in bots_shell.tabs],
+            expected_tabs("btc-spot-directional"),
+        )
+
+    def test_both_dry_run_links_answer_over_http(self):
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(stop)
+
+        def get(path):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET", path, headers={"Host": "127.0.0.1:%d" % port})
+                res = conn.getresponse()
+                return res.status, res.getheader("Content-Type"), res.read()
+            finally:
+                conn.close()
+
+        server.PAGE_STATE["dashboard"].update(rows=[], problem="", built_at=time.monotonic())
+        with mock.patch.object(server, "schedule_page_refresh"):
+            # First visit: the snapshot is still building, so the shell and tabs answer at once.
+            status, ctype, body = get("/dry-runs/squeeze-breakout")
+            self.assertEqual((status, ctype), (200, "text/html; charset=utf-8"))
+            self.assertIn("Loading the dry run", visible_text(body))
+            self.assertEqual(parse_shell(body).heading, "Squeeze Breakout")
+
+            server.PAGE_STATE["dryruns"].update(runs=self.snapshot(), problem="", built_at=time.monotonic())
+            # Clicking the rail icon opens Session Breakout.
+            _, _, dashboard = get("/")
+            href = next(item["href"] for item in parse_shell(dashboard).nav if item["label"] == "Dry Runs")
+            self.assertEqual(href, "/dry-runs/session-breakout")
+            for path, name in (
+                (href, "Session Breakout"),
+                ("/dry-runs/squeeze-breakout", "Squeeze Breakout"),
+            ):
+                status, ctype, body = get(path)
+                self.assertEqual((status, ctype), (200, "text/html; charset=utf-8"), path)
+                self.assertEqual(parse_shell(body).heading, name)
+                self.assertIn(f'<article class="card btc-card dry-card"', body.decode())
+
+    def test_session_breakout_card_shows_the_paper_file(self):
+        page = server.dry_run_page("session-breakout", self.snapshot())
+        text = visible_text(page)
+        self.assertIn(
+            "Read only. This page cannot trade, start, or stop a bot. It refreshes every 10 minutes.", text
+        )
+        self.assertIn("Container running since Dec 24, 5:35 PM Bot running Paper", text)
+        self.assertNotIn("real orders", text.lower())
+        self.assertIn("Binance perps SOL-USDT", text)
+        # Price now is the newest daily close, 60.62, against that candle's 59.19 open: +2.42%.
+        self.assertIn("SOL price now $60.62 ▲ 2.42% since the 8:00 AM Manila daily open", text)
+        self.assertEqual(
+            section_text(page, "Start capital"), "Start capital $100.00 Paper money the run started with"
+        )
+        # One open paper buy and no exit: 0.33134526 SOL x (60.62 - 60.36) = +$0.09 unrealized.
+        self.assertEqual(
+            section_text(page, "P&amp;L"),
+            "P&L No closed trade yet Unrealized +$0.09 Entry 60.36 · price used 60.62 "
+            "· before fees and funding",
+        )
+        self.assertEqual(
+            section_text(page, "Position"),
+            "Position · paper Side Buy (long) Size 0.3313 SOL · $20.00 "
+            "Entry 60.36 · bid 60.35 ask 60.36 Opened Dec 24, 5:47 PM Funding $0.00 · 0 payments",
+        )
+        # The deadline 1798709708 is Dec 31, 09:35 UTC.
+        self.assertEqual(
+            section_text(page, "Paper run"),
+            "Paper balance $100.00 Start capital plus closed paper trades "
+            "Ends Dec 31, 5:35 PM Deadline in the dry-run file, Manila time "
+            "Events 1 start · 1 entry Last: entry, Dec 24, 5:47 PM",
+        )
+        self.assertIn("Script run_dry.py config_session-breakout_v1.yml Container hb-session-breakout", text)
+        markup = page.decode()
+        self.assertIn('class="entry-l up"', markup)
+        self.assertIn("Paper buy 60.36", markup)
+        self.assertIn('class="mark mark-buy"', markup)
+        for level in ('class="sell-band"', 'class="buyback', 'class="whole"', "Buy back", "Sell orders"):
+            self.assertNotIn(level, markup)
+
+    def test_session_breakout_without_its_file_says_so_and_keeps_the_page(self):
+        unknown_schema = DRY_RUN_STATE.replace(b'"state_schema": 1, "virtual', b'"state_schema": 2, "virtual')
+        for name, box in (
+            ("unreadable", FakePracticeBox(fail_pulls=True)),
+            ("missing", FakePracticeBox(files={})),
+            ("schema 2", FakePracticeBox(files={"state.json": unknown_schema})),
+        ):
+            with self.subTest(case=name):
+                server.reset_dry_run_candles_cache()
+                page = server.dry_run_page("session-breakout", self.snapshot(box=box))
+                text = visible_text(page)
+                self.assertIn("The dry-run file was not read", text)
+                self.assertEqual(section_text(page, "Start capital"), "Start capital — Dry-run file not read")
+                self.assertEqual(section_text(page, "P&amp;L"), "P&L — Dry-run file not read")
+                self.assertNotIn("Paper buy", page.decode())
+                self.assertIn('class="btc-chart btc-chart-wide"', page.decode())
+                self.assertIn("SOL price now $60.62", text)
+                self.assertIn("Container hb-session-breakout", text)
+
+    def test_candles_failing_says_chart_unavailable_and_keeps_the_card(self):
+        page = server.dry_run_page("session-breakout", self.snapshot(klines=FakeKlines(fail=True)))
+        text = visible_text(page)
+        self.assertIn("SOL-USDT · Daily Chart unavailable right now", text)
+        self.assertIn("SOL price now — Price unavailable right now", text)
+        self.assertEqual(
+            section_text(page, "Start capital"), "Start capital $100.00 Paper money the run started with"
+        )
+        # Without a public price there is no unrealized figure.
+        self.assertEqual(section_text(page, "P&amp;L"), "P&L No closed trade yet")
+        self.assertIn("Opened Dec 24, 5:47 PM", section_text(page, "Position"))
+        self.assertIn("Container hb-session-breakout", text)
+
+    def test_squeeze_breakout_says_its_dry_run_has_not_started(self):
+        box = FakePracticeBox()
+        page = server.dry_run_page("squeeze-breakout", self.snapshot(box=box))
+        text = visible_text(page)
+        # The card opens on the note, above its name, before any tile repeats it.
+        self.assertIn("Dry run has not started Squeeze Breakout Container exited", text)
+        self.assertIn("Container exited Bot not running Paper", text)
+        self.assertNotIn("real orders", text.lower())
+        self.assertEqual(section_text(page, "Start capital"), "Start capital — Dry run has not started")
+        self.assertEqual(section_text(page, "P&amp;L"), "P&L — Dry run has not started")
+        self.assertEqual(
+            section_text(page, "Position"), "Position · paper No position Dry run has not started"
+        )
+        self.assertIn(
+            "The reviewed build config names SOL-USDT on binance_perpetual. A config is not a position.", text
+        )
+        self.assertIn(
+            "Script perp_dir_squeeze_breakout.py conf_perp_dir_squeeze_breakout_sol.yml "
+            "Container hb-squeeze-breakout",
+            text,
+        )
+        markup = page.decode()
+        self.assertIn('class="btc-chart btc-chart-wide"', markup)
+        self.assertNotIn('class="entry-l', markup)
+        self.assertNotIn('class="mark ', markup)
+        pulled = [call[call.index("pull") + 1] for call in box.calls if "pull" in call]
+        self.assertFalse([path for path in pulled if "squeeze" in path])
+
+    def test_reads_only_pull_files_and_ask_docker_and_candles_come_from_public_klines(self):
+        box = FakePracticeBox()
+        klines = FakeKlines()
+        self.snapshot(box=box, klines=klines)
+        self.snapshot(box=box, klines=klines)
+        self.assertTrue(box.calls)
+        for argv in box.calls:
+            with self.subTest(argv=argv):
+                incus = argv.index(server.INCUS)
+                verb = argv[incus + 1:incus + 3]
+                if verb == ["file", "pull"]:
+                    # Pulled to standard output; nothing is written in the practice box or on the host.
+                    self.assertEqual(argv[-1], "-")
+                    self.assertTrue(argv[incus + 3].startswith("openrig-sandbox/home/team/hummingbot/"))
+                else:
+                    self.assertEqual(verb, ["exec", "openrig-sandbox"])
+                    docker = argv[argv.index("--") + 1:]
+                    self.assertEqual(docker[0], "docker")
+                    self.assertIn(docker[1], {"inspect", "top"})
+        # Both builds inside ten minutes made one public, keyless candle request.
+        self.assertEqual(len(klines.requests), 1)
+        request = klines.requests[0]
+        self.assertEqual(request.get_method(), "GET")
+        self.assertTrue(request.full_url.startswith("https://fapi.binance.com/fapi/v1/klines?symbol=SOLUSDT"))
+        self.assertEqual({name.lower() for name in request.headers}, {"accept"})
+
+    def test_a_closed_paper_trade_shows_its_pnl(self):
+        closed = json.loads(DRY_RUN_STATE)
+        closed["open_position"] = None
+        closed["virtual_balance_usdt"] = "99.5"
+        closed["executors_info"].update(is_active=False, is_done=True, is_trading=False)
+        closed["executors_info"]["custom_info"]["close_price"] = "59.80"
+        trade = {"side": "BUY", "entry_price": "60.3600", "exit_price": "59.8000", "net_pnl_usdt": "-0.5"}
+        box = FakePracticeBox(files={
+            "state.json": json.dumps(closed).encode(),
+            "events.jsonl": DRY_RUN_EVENTS,
+            "trades.jsonl": (json.dumps(trade) + "\n").encode(),
+        })
+        page = server.dry_run_page("session-breakout", self.snapshot(box=box))
+        self.assertEqual(
+            section_text(page, "P&amp;L"), "P&L −$0.50 1 closed trade · Paper balance minus Start capital"
+        )
+        self.assertEqual(
+            section_text(page, "Position"),
+            "Position · paper No open position Last paper trade closed at 59.80",
+        )
+        self.assertNotIn('class="entry-l', page.decode())
+
+    def test_chart_opens_on_30d_with_90d_and_1y_kept_in_the_browser(self):
+        markup = server.dry_run_page("session-breakout", self.snapshot()).decode()
+        self.assertEqual(
+            re.findall(r'<button type="button" data-range="(\w+)" aria-pressed="(\w+)">(\w+)</button>', markup),
+            [("30d", "true", "30D"), ("90d", "false", "90D"), ("1y", "false", "1Y")],
+        )
+        self.assertEqual(
+            re.findall(r'<div class="btc-range-panel" data-range="(\w+)"( hidden)?>', markup),
+            [("30d", ""), ("90d", " hidden"), ("1y", " hidden")],
+        )
+        # The range script is wired to these cards and its own browser key, apart from the BTC card's.
+        self.assertIn('localStorage.setItem(key, range)', markup)
+        self.assertIn('"dryRunChartRange"', markup)
+        self.assertIn('document.querySelectorAll(".dry-card")', markup)
+
+    def test_pages_serve_the_last_snapshot_and_refresh_in_the_background(self):
+        seen = []
+        handler = direct_handler("/dry-runs/session-breakout", lambda payload: seen.append(payload.decode()))
+        snapshot = self.snapshot()
+        with mock.patch.object(server, "build_dry_runs", return_value=snapshot):
+            server._run_page_refresh("dryruns")
+        self.assertIs(server.PAGE_STATE["dryruns"]["runs"], snapshot)
+        with mock.patch.object(server, "schedule_page_refresh") as schedule, \
+                mock.patch.object(server, "build_dry_runs", side_effect=AssertionError("sync")):
+            handler.do_GET()
+        self.assertEqual([call.args[0] for call in schedule.call_args_list], ["dryruns"])
+        self.assertIn("Updated just now", visible_text(seen[-1]))
+        self.assertIn("No closed trade yet", visible_text(seen[-1]))
 
 
 if __name__ == "__main__":
