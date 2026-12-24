@@ -5227,6 +5227,38 @@ class SpotXemmRunsTest(unittest.TestCase):
         self.assertIn("<title>Runs \u00b7 Hummingbot</title>", page)
         self.assertIn("1 run", page)
 
+    def test_runs_page_shows_the_same_four_tiles_as_the_leftovers_page_above_the_table(self):
+        self.write_summary("spot-xemm-okx-gate_io-nes-21", self.spot_summary("spot-xemm-okx-gate_io-nes-21", 21))
+        inventory = server.parse_inventory(tracker_file())
+        inventory["history"] = []
+        tiles = server.leftover_tiles(inventory)
+        sent = []
+
+        with mock.patch.object(server, "load_inventory", return_value=inventory):
+            direct_handler("/spot-xemm/runs", sent.append).do_GET()
+            direct_handler("/spot-xemm/leftovers", sent.append).do_GET()
+
+        runs, leftovers = (page.decode() for page in sent)
+        self.assertEqual(tiles.count('<section class="dash-tile"'), 4)
+        self.assertEqual(runs.count(tiles), 1)
+        self.assertEqual(leftovers.count(tiles), 1)
+        self.assertLess(runs.index("</header>"), runs.index(tiles))
+        self.assertLess(runs.index(tiles), runs.index('<section class="runs-card">'))
+
+    def test_runs_page_says_when_the_tracker_last_ran(self):
+        inventory = server.parse_inventory(tracker_file())
+        fresh = server.runs_body([], inventory, TRACKER_NOW)
+        old = server.runs_body([], inventory, TRACKER_NOW + timedelta(days=1))
+        self.assertIn("Leftover tracker updated 10 min ago", fresh)
+        self.assertIn("Old numbers: the leftover tracker last ran", old)
+
+    def test_runs_table_still_shows_without_the_tracker_file(self):
+        self.write_summary("spot-xemm-okx-gate_io-nes-21", self.spot_summary("spot-xemm-okx-gate_io-nes-21", 21))
+        page = server.runs_page(server.load_spot_xemm_runs(), None).decode()
+        self.assertIn("Leftover coin numbers are not available right now.", page)
+        self.assertNotIn('<section class="dash-tile"', page)
+        self.assertEqual(len(parse_runs_table(page).rows), 1)
+
     def test_runs_link_sits_below_leftovers_strip_on_spot_xemm_only(self):
         state = {
             "dashboard": {
