@@ -79,24 +79,30 @@ DRY_RUN_KLINES_URL = (
 DRY_RUN_CANDLES_CACHE: dict = {}
 DRY_RUN_CANDLES_LOCK = threading.Lock()
 DRY_RUN_KIND_RE = re.compile(r"^[a-z0-9_]{1,40}$")
-DRY_RUNS = (
-    {
-        "slug": "session-breakout",
-        "name": "Session Breakout",
-        "container": "hb-session-breakout",
-        "folder": "/home/team/hummingbot/session-breakout/data/dry_run/session-breakout/v1",
+
+
+def paper_run(slug: str, name: str) -> dict:
+    """One paper run, laid out the way every runner in the practice box lays out its own.
+
+    A run has not started until its state.json exists, so a folder that is not there yet is
+    pulled like any other and the card picks the run up once the runner writes the file.
+    """
+    return {
+        "slug": slug,
+        "name": name,
+        "container": f"hb-{slug}",
+        "folder": f"/home/team/hummingbot/{slug}/data/dry_run/{slug}/v1",
         "script": "run_dry.py",
-        "settings": "config_session-breakout_v1.yml",
-    },
-    {
-        # No paper run yet: no dry_run folder, so nothing is pulled for it.
-        "slug": "squeeze-breakout",
-        "name": "Squeeze Breakout",
-        "container": "hb-squeeze-breakout",
-        "folder": None,
-        "script": "perp_dir_squeeze_breakout.py",
-        "settings": "conf_perp_dir_squeeze_breakout_sol.yml",
-    },
+        "settings": f"config_{slug}_v1.yml",
+    }
+
+
+DRY_RUNS = (
+    paper_run("session-breakout", "Session Breakout"),
+    paper_run("squeeze-breakout", "Squeeze Breakout"),
+    paper_run("amd-po3", "AMD Po3"),
+    paper_run("adaptive-volatility-trend", "Adaptive Volatility Trend"),
+    paper_run("kalman-supertrend", "Kalman SuperTrend Sentinel"),
 )
 DRY_RUN_BY_SLUG = {run["slug"]: run for run in DRY_RUNS}
 DRY_RUN_PATHS = {f"/dry-runs/{run['slug']}": run["slug"] for run in DRY_RUNS}
@@ -2959,6 +2965,9 @@ def parse_dry_run_state(raw: bytes) -> dict | None:
         }
     executor = None
     info = body.get("executors_info")
+    if not isinstance(info, dict):
+        # Runners built on dry_run_sim.Paper, such as Squeeze Breakout's, save it as "executor".
+        info = body.get("executor")
     if isinstance(info, dict):
         custom = info.get("custom_info") if isinstance(info.get("custom_info"), dict) else {}
         executor = {
@@ -3007,36 +3016,59 @@ def parse_dry_run_events(raw: bytes) -> list[dict]:
     return events
 
 
-def count_jsonl_rows(raw: bytes) -> int:
-    count = 0
+def parse_dry_run_trades(raw: bytes) -> dict:
+    """The closed paper trades in trades.jsonl: how many, their summed net P&L, the newest exit.
+
+    The sum is None when any row has no readable net_pnl_usdt, so it is never a partial total.
+    """
+    count, net, last_exit = 0, Decimal(0), None
     for line in raw.decode("utf-8", errors="replace").splitlines():
         try:
-            if isinstance(json.loads(line), dict):
-                count += 1
+            row = json.loads(line)
         except ValueError:
             continue
-    return count
+        if not isinstance(row, dict):
+            continue
+        count += 1
+        pnl = dry_run_decimal(row.get("net_pnl_usdt"))
+        net = net + pnl if net is not None and pnl is not None else None
+        last_exit = dry_run_decimal(row.get("exit_price"))
+    return {"count": count, "net": net, "last_exit": last_exit}
+
+
+NO_DRY_RUN_TRADES = {"count": 0, "net": Decimal(0), "last_exit": None}
 
 
 def read_dry_run_files(folder: str) -> dict:
     """state.json, events.jsonl and trades.jsonl from one paper run's folder, read only.
 
-    trades.jsonl appears only once a paper trade closes, so a missing one means none closed.
+    The runner writes state.json on its first tick, so until it exists the run has not started;
+    a missing folder reads the same. trades.jsonl appears only once a paper trade closes, so a
+    missing one means none closed.
     """
     status, raw = dry_run_pull(f"{folder}/state.json")
+    if status == "missing":
+        return {"read": False, "started": False}
     state = parse_dry_run_state(raw) if status == "ok" else None
     if state is None:
-        return {"read": False}
+        return {"read": False, "started": True}
     status, raw = dry_run_pull(f"{folder}/events.jsonl")
     events = parse_dry_run_events(raw) if status == "ok" else None
     status, raw = dry_run_pull(f"{folder}/trades.jsonl")
     if status == "ok":
-        closed = count_jsonl_rows(raw)
+        trades = parse_dry_run_trades(raw)
     elif status == "missing":
-        closed = 0
+        trades = NO_DRY_RUN_TRADES
     else:
-        closed = None
-    return {"read": True, "state": state, "events": events, "closed": closed}
+        trades = None
+    return {
+        "read": True,
+        "started": True,
+        "state": state,
+        "events": events,
+        "closed": trades["count"] if trades else None,
+        "trades": trades,
+    }
 
 
 def dry_run_docker(container: str) -> dict:
@@ -3051,6 +3083,9 @@ def dry_run_docker(container: str) -> dict:
             capture_output=True,
             timeout=DRY_RUN_TIMEOUT,
         )
+        if inspected.returncode != 0 and "no such container" in (inspected.stderr or "").lower():
+            # A strategy listed before its container is built: not a failed read.
+            return {"container_state": {"status": "missing", "since_ms": None}, "bot": "not-running"}
         container_state_now = parse_container_state(inspected.returncode, inspected.stdout)
     except (OSError, subprocess.SubprocessError):
         container_state_now = {"status": "unknown", "since_ms": None}
@@ -3113,7 +3148,7 @@ def reset_dry_run_candles_cache() -> None:
 
 
 def build_dry_runs() -> dict:
-    """One snapshot for both Dry Runs pages: each run's files and Docker state, and the candles."""
+    """One snapshot for every Dry Runs page: each run's files and Docker state, and the candles."""
     runs = {}
     for run in DRY_RUNS:
         entry = {"slug": run["slug"]}
@@ -3122,12 +3157,11 @@ def build_dry_runs() -> dict:
         except Exception as exc:
             logger.warning("dry-run container state failed: %s", type(exc).__name__)
             entry.update({"container_state": {"status": "unknown", "since_ms": None}, "bot": "unknown"})
-        if run["folder"]:
-            try:
-                entry["paper"] = read_dry_run_files(run["folder"])
-            except Exception as exc:
-                logger.warning("dry-run file read failed: %s", type(exc).__name__)
-                entry["paper"] = {"read": False}
+        try:
+            entry["paper"] = read_dry_run_files(run["folder"])
+        except Exception as exc:
+            logger.warning("dry-run file read failed: %s", type(exc).__name__)
+            entry["paper"] = {"read": False}
         runs[run["slug"]] = entry
     return {"runs": runs, "market": load_dry_run_candles()}
 
@@ -4937,7 +4971,7 @@ def type_tabs(current_slug: str) -> str:
 
 
 def dry_run_tabs(current_slug: str) -> str:
-    """Named tabs for the paper runs, shown above both Dry Runs pages."""
+    """Named tabs for the paper runs, shown above every Dry Runs page."""
     links = []
     for run in DRY_RUNS:
         current_attr = ' aria-current="page"' if run["slug"] == current_slug else ""
@@ -5958,13 +5992,18 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
         price = None
 
     pill_class, pill_text = DRY_RUN_BOT_PILLS.get(entry.get("bot"), ("other", BOT_STATE_UNKNOWN))
-    badge = container_badge({"container_state": entry.get("container_state") or {"status": "unknown"}})
-    started = bool(run["folder"])
+    container_state_now = entry.get("container_state") or {"status": "unknown"}
+    if isinstance(container_state_now, dict) and container_state_now.get("status") == "missing":
+        badge = '<span class="ctr-state wait">No container yet</span>'
+    else:
+        badge = container_badge({"container_state": container_state_now})
     paper = entry.get("paper") if isinstance(entry.get("paper"), dict) else {"read": False}
+    started = paper.get("started") is not False
     read = started and paper.get("read") is True
     state = paper.get("state") if read else None
     position = state.get("position") if state else None
     executor = state.get("executor") if state else None
+    trades = paper.get("trades") if read and isinstance(paper.get("trades"), dict) else None
     if position and (position["entry_price"] is None or position["side"] == ""):
         position = None
 
@@ -6035,8 +6074,19 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
         missing = ""
 
     start = state.get("start") if state else None
+    balance_now = state.get("balance") if state else None
     if start is not None:
         start_value, start_note = btc_usd(start), "Paper money the run started with"
+    elif balance_now is not None and trades and trades["net"] is not None:
+        # Runners that save no balance_start_usdt only move the paper balance when a trade
+        # closes, by that trade's net P&L, so the balance less those P&Ls is where it began.
+        start = balance_now - trades["net"]
+        start_value = btc_usd(start)
+        start_note = (
+            "Paper balance less the closed trades' net P&L"
+            if trades["count"]
+            else "Paper balance; no trade has closed yet"
+        )
     else:
         start_value, start_note = "&mdash;", missing or "Start capital not in the dry-run file"
 
@@ -6055,8 +6105,9 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
             count = f"{closed} closed {'trade' if closed == 1 else 'trades'} · " if closed else ""
             pnl_html.append(f'<p class="t-sub">{count}Paper balance minus Start capital</p>')
         elif has_closed:
+            absent = "Paper balance" if balance is None else "Start capital"
             pnl_html.append('<p class="t-mid zero">&mdash;</p>')
-            pnl_html.append('<p class="t-sub">Paper balance not in the dry-run file</p>')
+            pnl_html.append(f'<p class="t-sub">{absent} not in the dry-run file</p>')
         else:
             pnl_html.append('<p class="t-mid zero">No closed trade yet</p>')
         if position and position["qty"] is not None and price is not None:
@@ -6098,10 +6149,12 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
         )
     else:
         pos_html.append('<p class="t-mid zero">No open position</p>')
-        if executor and executor["is_done"] and executor["close_price"] is not None:
-            pos_html.append(
-                f'<p class="t-sub">Last paper trade closed at {sol_price(executor["close_price"])}</p>'
-            )
+        last_close = executor["close_price"] if executor and executor["is_done"] else None
+        if last_close is None and trades and trades["count"]:
+            # Paper-based runners drop the executor once it is booked; the trade row keeps the exit.
+            last_close = trades["last_exit"]
+        if last_close is not None:
+            pos_html.append(f'<p class="t-sub">Last paper trade closed at {sol_price(last_close)}</p>')
 
     parts.append('<div class="btc-main">')
     parts.append(chart_panel)
@@ -6120,8 +6173,7 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
 
     if not started:
         parts.append(
-            '<p class="dry-config">The reviewed build config names '
-            f'{html.escape(DRY_RUN_PAIR)} on binance_perpetual. A config is not a position.</p>'
+            '<p class="dry-config">This card picks up the paper run by itself once its state.json appears.</p>'
         )
     elif read:
         balance = state.get("balance")
