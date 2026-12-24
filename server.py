@@ -4672,7 +4672,7 @@ def leftover_tiles(inventory: dict) -> str:
     tiles.append(
         '<section class="dash-tile" aria-label="Coins held now"><p class="tb-label">Coins held now</p>'
         f'<p class="tb-value">{html.escape(cents(held))}</p>'
-        f'<p class="tb-split">{html.escape(note)}, withdrawn coins not counted</p>'
+        f'<p class="tb-split">{html.escape(note)}, sold coins not counted</p>'
         f'<div class="meter{" over" if over else ""}"><i style="width:{share:.0f}%"></i></div></section>'
     )
     return f'<div class="dash-cards lo-tiles">{"".join(tiles)}</div>'
@@ -4880,16 +4880,14 @@ def holdings_table(holdings: list[dict], now: datetime) -> str:
         return None if None in values else sum(values, Decimal(0))
 
     lines = []
-    for withdrawn, name in ((False, "On our venues"), (True, "Withdrawn")):
+    for withdrawn, name in ((False, "On our venues"), (True, "Sold")):
         lots = [lot for lot in holdings if lot["withdrawn"] is withdrawn]
         if not lots:
             continue
         for lot in sorted(lots, key=lambda lot: lot["value"], reverse=True):
             venue = LEFTOVER_VENUE_NAMES.get(lot["venue"], venue_name(lot["venue"]))
             paid, frozen = lot["paid"], lot["frozen"]
-            status = "Withdrawn" if withdrawn else "Held"
-            if frozen is not None:
-                status += f"<small>Frozen {html.escape(manila_time(int(frozen * 1000)))}</small>"
+            status = "Sold" if withdrawn else "Held"
             lines.append(
                 f'<tr><th scope="row">{html.escape(lot["coin"])}<small>{html.escape(venue)}</small></th>'
                 f'<td>{lot["qty"]:,.{0 if abs(lot["qty"]) >= 1000 else 2}f}</td>'
@@ -4945,10 +4943,7 @@ def money_steps(inventory: dict) -> str:
         steps.append(("Leftover coins", sums["leftover"]))  # no buy price, so no honest split
     else:
         held = sum((lot["open"] for lot in holdings if not lot["withdrawn"]), Decimal(0))
-        gone = sum((lot["open"] for lot in holdings if lot["withdrawn"]), Decimal(0))
-        steps += [("Already sold", sums["leftover"] - held - gone), ("Still held", held)]
-        if any(lot["withdrawn"] for lot in holdings):
-            steps.append(("Withdrawn", gone))
+        steps += [("Already sold", sums["leftover"] - held), ("Still held", held)]
     rows, running = [], Decimal(0)
     for label, change in steps:
         rows.append((label, [(running, running + change, "c-pos" if change >= 0 else "c-neg")], change))
@@ -5034,11 +5029,10 @@ def leftovers_body(inventory: dict | None, now: datetime | None = None) -> str:
     gone = [lot for lot in inventory["holdings"] if lot["withdrawn"]]
     if gone and all(lot["frozen"] is not None for lot in gone):
         note += (
-            " Withdrawn coins are frozen at the price when they were marked withdrawn, so they no longer move."
-            " Their real sale prices are not on file."
+            " Sold coins show the last price on file, so they no longer move; their real sale prices are not on file."
         )
     elif gone:
-        note += " Withdrawn coins are valued at today's price; their real outcome is unknown."
+        note += " Sold coins are valued at today's price; their real sale prices are not on file."
     table = (
         holdings_table(inventory["holdings"], now) if inventory["holdings"]
         else '<p class="empty-type">No coins held.</p>'

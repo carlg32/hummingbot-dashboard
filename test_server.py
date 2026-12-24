@@ -4951,21 +4951,22 @@ class LeftoversTest(unittest.TestCase):
             body,
         )
         self.assertIn("BBB<small>KuCoin</small>", body)
-        self.assertIn("<td>Withdrawn</td>", body)
-        self.assertIn("their real outcome is unknown", body)
+        self.assertIn("<td>Sold</td>", body)
+        self.assertIn("Sold coins are valued at today's price", body)
 
-    def test_withdrawn_coins_show_when_they_froze_and_stop_counting(self):
+    def test_coins_on_an_unused_exchange_read_sold_and_stop_moving(self):
         rows = tracker_file()["rows"]
         rows[0]["holdings"][0]["frozen_at"] = None
         rows[1]["holdings"][0]["frozen_at"] = TRACKER_NOW.timestamp() - 2 * 3600
         inventory = self.inventory(rows=rows)
         for later in (TRACKER_NOW, TRACKER_NOW + timedelta(days=30)):
             body = server.leftovers_body(inventory, later)
-            self.assertIn("<td>3 h</td><td>Withdrawn<small>Frozen Jan 2, 6:00 PM</small></td>", body)
-            self.assertIn("frozen at the price when they were marked withdrawn", body)
+            self.assertIn("<td>3 h</td><td>Sold</td></tr>", body)
+            self.assertIn('<tr class="lo-sum"><th scope="row">Sold</th>', body)
+            self.assertIn("their real sale prices are not on file", body)
+            self.assertNotRegex(body, "(?i)withdrawn|frozen")
             self.assertNotIn("today's price", body)
         self.assertIn("<td>30 d</td><td>Held</td>", body)
-        self.assertEqual(body.count("Frozen "), 1)
 
     def test_a_damaged_freeze_time_rejects_the_file(self):
         rows = tracker_file()["rows"]
@@ -4976,8 +4977,8 @@ class LeftoversTest(unittest.TestCase):
         steps = server.money_steps(self.inventory())
         shown = re.findall(r'<div class="lo-bar"><span>([^<]+)</span>.*?<span class="lo-val [a-z]*">([^<]+)</span>', steps)
         self.assertEqual(shown, [
-            ("Trading profit", "+$5.00"), ("Already sold", "+$1.00"), ("Still held", "\u2212$2.00"),
-            ("Withdrawn", "\u2212$2.00"), ("Real total", "+$2.00"),
+            ("Trading profit", "+$5.00"), ("Already sold", "\u2212$1.00"), ("Still held", "\u2212$2.00"),
+            ("Real total", "+$2.00"),
         ])
 
     def test_unknown_buy_price_reads_not_known_and_is_never_split(self):
