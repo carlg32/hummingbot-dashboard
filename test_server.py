@@ -137,8 +137,15 @@ Intents:
   capital, P&L (No closed trade yet, plus a labelled unrealized figure with entry and price
   used) and position tiles, the deadline in Manila time, the entry marked with no sell bands
   or buy-back lines, and Script and Container. Session Breakout reads its schema 1 state.json
-  and events.jsonl and says the dry-run file was not read when it cannot; Squeeze Breakout says
-  its dry run has not started. The pages only pull files and ask Docker for state.
+  and events.jsonl and says the dry-run file was not read when it cannot. The pages only pull
+  files and ask Docker for state.
+- Dry Runs second captain's ask: three more paper tabs shown the same way, AMD Po3 at
+  /dry-runs/amd-po3, Adaptive Volatility Trend at /dry-runs/adaptive-volatility-trend and
+  Kalman SuperTrend Sentinel at /dry-runs/kalman-supertrend, each reading state.json and
+  events.jsonl under home/team/hummingbot/<name>/data/dry_run/<name>/v1/ in the practice box.
+  A run says Dry run has not started until its state.json exists and then picks it up by
+  itself, and a missing folder or field does not break the page. Squeeze Breakout, whose
+  paper run in hb-squeeze-breakout started at 12:37 AM Manila on Dec 25, shows its real state.
 """
 
 import http.client
@@ -5876,6 +5883,9 @@ class NotesTasksTest(unittest.TestCase):
             "bots": (server.type_page("spot-xemm", [], ""), "Bots"),
             "session breakout": (server.dry_run_page("session-breakout", {}), "Dry Runs"),
             "squeeze breakout": (server.dry_run_page("squeeze-breakout", {}), "Dry Runs"),
+            "amd po3": (server.dry_run_page("amd-po3", {}), "Dry Runs"),
+            "adaptive volatility trend": (server.dry_run_page("adaptive-volatility-trend", {}), "Dry Runs"),
+            "kalman supertrend": (server.dry_run_page("kalman-supertrend", {}), "Dry Runs"),
             "accounts": (server.accounts_page([], ""), "Accounts"),
             "notes": (server.notes_page(), "Notes"),
             "tasks": (server.tasks_page(), "Tasks"),
@@ -6324,8 +6334,8 @@ class NotesTasksTest(unittest.TestCase):
 
 # Dry Runs captain's ask: real readings taken from the practice box on the day the section was
 # built. The Session Breakout paper run's state.json and events.jsonl as `incus file pull` gave
-# them, its container's `docker inspect` and `docker top`, the stopped Squeeze Breakout
-# container's `docker inspect`, and Binance's public SOLUSDT perps daily klines for that week.
+# them, its container's `docker inspect` and `docker top`, and Binance's public SOLUSDT perps
+# daily klines for that week.
 DRY_RUN_STATE = (
     b'{"balance_start_usdt": "100", "controller": {"ambiguous_losses": [], "bucket_high": {"__dec__": "60.6550"}, '
     b'"bucket_low": {"__dec__": "60.4150"}, "bucket_start": 1798123500.0, "completed_processed_until": null, '
@@ -6352,11 +6362,6 @@ DRY_RUN_EVENTS = (
     b'{"bar_ts": 1798105632.833188, "day": "2026-12-24", "kind": "entry", "price": "60.3600", "side": "BUY"}\n'
 )
 SESSION_INSPECT = '{"Status":"running","Running":true,"StartedAt":"2026-12-24T09:35:08.872475608Z"}'
-SQUEEZE_INSPECT = (
-    '{"Status":"exited","Running":false,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,'
-    '"Pid":0,"ExitCode":143,"Error":"","StartedAt":"2026-12-24T10:38:49.553980458Z",'
-    '"FinishedAt":"2026-12-24T10:39:15.70052083Z"}'
-)
 SESSION_TOP = (
     "PID                 CMD\n"
     "48027               /sbin/docker-init -- /usr/local/bin/docker-entrypoint.sh /bin/bash -lc exec sleep infinity\n"
@@ -6373,16 +6378,79 @@ SOL_KLINES = json.dumps([
     [1798070400000, "59.1900", "60.8800", "58.7800", "60.6200", "8982009.68", 1798156799999,
      "538521474.320600", 769805, "4427323.31", "265468374.242900", "0"],
 ]).encode()
+# Dry Runs second captain's ask: real readings from the practice box at 2:00 AM Manila on Dec 25.
+# Squeeze Breakout's paper run, started at 12:37 AM, as `incus file pull` and its container's
+# `docker inspect` and `docker top` gave them; its runner (dry_run_sim.Paper) saves no
+# balance_start_usdt and keeps the simulated executor under "executor". The new runs' containers
+# as `docker inspect` answered before they were built and, minutes later, once built and exited.
+SQUEEZE_STATE = (
+    b'{"controller": {"_last_bar_ts": 1798131600.0, "_started_at": 1798130341.8045084, '
+    b'"executor_failed": false, "loss_bound_crossed_at": null, "pending": null, "realized_quote": "0", '
+    b'"trade": null}, "deadline": 1798735065.0, "executor": null, "first_started_at": 1798130341.804133, '
+    b'"hashes": {"conf_perp_dir_squeeze_breakout_sol.yml": '
+    b'"ab59969b3146df3538dfd128ad654e99c2adf45d47099b044e3e4e46f56aecb5", '
+    b'"config_squeeze-breakout_v1.yml": "9ebe95b0ffbba1a2e7d737164cf48dbe0ae2f166037ffe1f5313257cfa1d8e0e", '
+    b'"dry_run_engine.py": "702a4919c765257d657be470a7148d531c6ebb1b51fb2f4af7db97f61ae4c290", '
+    b'"dry_run_sim.py": "14c02c8162507ac5e07dfe732840d07c27077c0e33987fa7660d3a7f5166dbbc", '
+    b'"perp_dir_squeeze_breakout.py": "36b333b5a616437d51cab732b737643038c3a41b9fc5a87f1a9e3f7126b332bd", '
+    b'"run_dry.py": "a361a3db598b17ac5234d3992e586dbf610e00c43885bdcf8c7c73dac9b74e6b"}, '
+    b'"last_tick_ts": 1798135295.9103968, "open_position": null, "state_schema": 1, '
+    b'"virtual_balance_usdt": "100"}'
+)
+SQUEEZE_EVENTS = b'{"bar_ts": 1798130341.804133, "deadline": 1798735065.0, "kind": "start"}\n'
+SQUEEZE_INSPECT = (
+    '{"Status":"running","Running":true,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,'
+    '"Pid":212538,"ExitCode":0,"Error":"","StartedAt":"2026-12-24T16:37:45.757748302Z",'
+    '"FinishedAt":"2026-12-24T16:08:46.816380495Z"}'
+)
+SQUEEZE_TOP = (
+    "PID                 CMD\n"
+    "212538              /sbin/docker-init -- /usr/local/bin/docker-entrypoint.sh /bin/bash -lc exec sleep infinity\n"
+    "212588              sleep infinity\n"
+    "213400              /opt/conda/envs/hummingbot/bin/python "
+    "/home/hummingbot/data/dry_run/squeeze-breakout/v1/code/run_dry.py --strategy squeeze-breakout "
+    "--version v1 --deadline 1798735065\n"
+)
+NEW_RUN_INSPECT = (
+    '{"Status":"exited","Running":false,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,'
+    '"Pid":0,"ExitCode":143,"Error":"","StartedAt":"2026-12-24T18:05:54.086303984Z",'
+    '"FinishedAt":"2026-12-24T18:05:57.174918857Z"}'
+)
+NEW_RUNS = (
+    ("amd-po3", "AMD Po3"),
+    ("adaptive-volatility-trend", "Adaptive Volatility Trend"),
+    ("kalman-supertrend", "Kalman SuperTrend Sentinel"),
+)
+DRY_RUN_TABS = (
+    ("session-breakout", "Session Breakout"),
+    ("squeeze-breakout", "Squeeze Breakout"),
+) + NEW_RUNS
+# The one folder each paper run is read from, as the captain named it.
+DRY_RUN_PULL_RE = re.compile(r"openrig-sandbox/home/team/hummingbot/([a-z0-9-]+)/data/dry_run/\1/v1/([a-z.]+)")
 
 
 class FakePracticeBox:
-    """Stands in for incus: answers file pulls and the practice box's docker inspect and top."""
+    """Stands in for incus: answers file pulls from each paper run's folder, by run, and the
+    practice box's docker inspect and top, by container, the way the box answers them."""
 
-    def __init__(self, files=None, fail_pulls=False, session_top=SESSION_TOP):
-        self.files = {"state.json": DRY_RUN_STATE, "events.jsonl": DRY_RUN_EVENTS} if files is None else files
+    def __init__(self, files=None, fail_pulls=False, containers=None):
+        if files is None:
+            files = {
+                "session-breakout": {"state.json": DRY_RUN_STATE, "events.jsonl": DRY_RUN_EVENTS},
+                "squeeze-breakout": {"state.json": SQUEEZE_STATE, "events.jsonl": SQUEEZE_EVENTS},
+            }
+        if containers is None:
+            containers = {
+                "hb-session-breakout": (SESSION_INSPECT, SESSION_TOP),
+                "hb-squeeze-breakout": (SQUEEZE_INSPECT, SQUEEZE_TOP),
+            }
+        self.files = files
+        self.containers = containers
         self.fail_pulls = fail_pulls
-        self.session_top = session_top
         self.calls = []
+
+    def pulled(self):
+        return [call[call.index("pull") + 1] for call in self.calls if "pull" in call]
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
@@ -6394,18 +6462,24 @@ class FakePracticeBox:
             return subprocess.CompletedProcess(argv, code, out, err)
 
         if "pull" in argv:
-            name = argv[argv.index("pull") + 1].rsplit("/", 1)[1]
+            path = argv[argv.index("pull") + 1]
+            match = DRY_RUN_PULL_RE.fullmatch(path)
+            if not match:
+                raise AssertionError(f"pull outside a paper run's folder: {path}")
             if self.fail_pulls:
                 return answer(1, err=b"Error: permission denied")
-            if name in self.files:
-                return answer(0, self.files[name])
+            folder = self.files.get(match.group(1), {})
+            if match.group(2) in folder:
+                return answer(0, folder[match.group(2)])
+            # Incus gives the same answer for a missing file and a missing folder.
             return answer(1, err=b"Error: Not Found")
         if "inspect" in argv:
             container = argv[argv.index("container") + 1]
-            state = SESSION_INSPECT if container == "hb-session-breakout" else SQUEEZE_INSPECT
-            return answer(0, state.encode())
+            if container not in self.containers:
+                return answer(1, err=f"Error response from daemon: No such container: {container}\n".encode())
+            return answer(0, self.containers[container][0].encode())
         if "top" in argv:
-            return answer(0, self.session_top.encode())
+            return answer(0, self.containers[argv[argv.index("top") + 1]][1].encode())
         raise AssertionError(f"unexpected command {argv}")
 
 
@@ -6469,8 +6543,9 @@ def section_text(markup, label):
 
 
 class DryRunsTest(unittest.TestCase):
-    """Dry Runs captain's ask: a read-only Dry Runs rail icon after Bots, with Session Breakout and
-    Squeeze Breakout tabs and full-width paper-run cards."""
+    """Dry Runs captain's asks: a read-only Dry Runs rail icon after Bots, with Session Breakout,
+    Squeeze Breakout, AMD Po3, Adaptive Volatility Trend and Kalman SuperTrend Sentinel tabs and
+    full-width paper-run cards."""
 
     def setUp(self):
         server.reset_page_cache()
@@ -6485,8 +6560,8 @@ class DryRunsTest(unittest.TestCase):
                 mock.patch.object(server.urllib.request, "urlopen", side_effect=klines):
             return server.build_dry_runs()
 
-    def test_dry_runs_icon_stays_current_on_both_pages_with_two_named_tabs(self):
-        for slug in ("session-breakout", "squeeze-breakout"):
+    def test_dry_runs_icon_stays_current_on_every_page_with_five_named_tabs(self):
+        for slug, _name in DRY_RUN_TABS:
             with self.subTest(slug=slug):
                 page = server.dry_run_page(slug, {}).decode()
                 shell = parse_shell(page)
@@ -6496,6 +6571,13 @@ class DryRunsTest(unittest.TestCase):
                     [
                         ("/dry-runs/session-breakout", "Session Breakout", slug == "session-breakout"),
                         ("/dry-runs/squeeze-breakout", "Squeeze Breakout", slug == "squeeze-breakout"),
+                        ("/dry-runs/amd-po3", "AMD Po3", slug == "amd-po3"),
+                        (
+                            "/dry-runs/adaptive-volatility-trend",
+                            "Adaptive Volatility Trend",
+                            slug == "adaptive-volatility-trend",
+                        ),
+                        ("/dry-runs/kalman-supertrend", "Kalman SuperTrend Sentinel", slug == "kalman-supertrend"),
                     ],
                 )
                 self.assertNotIn("perp-trial", page.lower())
@@ -6510,7 +6592,7 @@ class DryRunsTest(unittest.TestCase):
             expected_tabs("btc-spot-directional"),
         )
 
-    def test_both_dry_run_links_answer_over_http(self):
+    def test_every_dry_run_link_answers_over_http(self):
         httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         port = httpd.server_address[1]
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -6545,14 +6627,12 @@ class DryRunsTest(unittest.TestCase):
             _, _, dashboard = get("/")
             href = next(item["href"] for item in parse_shell(dashboard).nav if item["label"] == "Dry Runs")
             self.assertEqual(href, "/dry-runs/session-breakout")
-            for path, name in (
-                (href, "Session Breakout"),
-                ("/dry-runs/squeeze-breakout", "Squeeze Breakout"),
-            ):
+            for slug, name in DRY_RUN_TABS:
+                path = f"/dry-runs/{slug}"
                 status, ctype, body = get(path)
                 self.assertEqual((status, ctype), (200, "text/html; charset=utf-8"), path)
                 self.assertEqual(parse_shell(body).heading, name)
-                self.assertIn(f'<article class="card btc-card dry-card"', body.decode())
+                self.assertIn(f'<article class="card btc-card dry-card" data-style="dry" data-run="{slug}">', body.decode())
 
     def test_session_breakout_card_shows_the_paper_file(self):
         page = server.dry_run_page("session-breakout", self.snapshot())
@@ -6594,12 +6674,11 @@ class DryRunsTest(unittest.TestCase):
         for level in ('class="sell-band"', 'class="buyback', 'class="whole"', "Buy back", "Sell orders"):
             self.assertNotIn(level, markup)
 
-    def test_session_breakout_without_its_file_says_so_and_keeps_the_page(self):
+    def test_session_breakout_with_an_unreadable_file_says_so_and_keeps_the_page(self):
         unknown_schema = DRY_RUN_STATE.replace(b'"state_schema": 1, "virtual', b'"state_schema": 2, "virtual')
         for name, box in (
             ("unreadable", FakePracticeBox(fail_pulls=True)),
-            ("missing", FakePracticeBox(files={})),
-            ("schema 2", FakePracticeBox(files={"state.json": unknown_schema})),
+            ("schema 2", FakePracticeBox(files={"session-breakout": {"state.json": unknown_schema}})),
         ):
             with self.subTest(case=name):
                 server.reset_dry_run_candles_cache()
@@ -6626,33 +6705,208 @@ class DryRunsTest(unittest.TestCase):
         self.assertIn("Opened Dec 24, 5:47 PM", section_text(page, "Position"))
         self.assertIn("Container hb-session-breakout", text)
 
-    def test_squeeze_breakout_says_its_dry_run_has_not_started(self):
+    def test_squeeze_breakout_shows_its_running_paper_run(self):
         box = FakePracticeBox()
         page = server.dry_run_page("squeeze-breakout", self.snapshot(box=box))
         text = visible_text(page)
-        # The card opens on the note, above its name, before any tile repeats it.
-        self.assertIn("Dry run has not started Squeeze Breakout Container exited", text)
-        self.assertIn("Container exited Bot not running Paper", text)
+        self.assertNotIn("Dry run has not started", text)
+        self.assertNotIn("The dry-run file was not read", text)
+        # Docker's StartedAt 16:37:45 UTC on Dec 24 is 12:37 AM in Manila on Dec 25.
+        self.assertIn("Squeeze Breakout Container running since Dec 25, 12:37 AM Bot running Paper", text)
         self.assertNotIn("real orders", text.lower())
-        self.assertEqual(section_text(page, "Start capital"), "Start capital — Dry run has not started")
-        self.assertEqual(section_text(page, "P&amp;L"), "P&L — Dry run has not started")
+        self.assertIn("Binance perps SOL-USDT", text)
+        self.assertIn("SOL price now $60.62 ▲ 2.42% since the 8:00 AM Manila daily open", text)
+        # Its runner saves no balance_start_usdt; with no trade closed the $100 balance is the start.
         self.assertEqual(
-            section_text(page, "Position"), "Position · paper No position Dry run has not started"
+            section_text(page, "Start capital"), "Start capital $100.00 Paper balance; no trade has closed yet"
         )
-        self.assertIn(
-            "The reviewed build config names SOL-USDT on binance_perpetual. A config is not a position.", text
+        self.assertEqual(section_text(page, "P&amp;L"), "P&L No closed trade yet")
+        self.assertEqual(section_text(page, "Position"), "Position · paper No open position")
+        # Deadline 1798735065 is Dec 31, 16:37:45 UTC; the start event 1798130341 is Dec 24, 16:39 UTC.
+        self.assertEqual(
+            section_text(page, "Paper run"),
+            "Paper balance $100.00 Start capital plus closed paper trades "
+            "Ends Jan 1, 12:37 AM Deadline in the dry-run file, Manila time "
+            "Events 1 start Last: start, Dec 25, 12:39 AM",
         )
-        self.assertIn(
-            "Script perp_dir_squeeze_breakout.py conf_perp_dir_squeeze_breakout_sol.yml "
-            "Container hb-squeeze-breakout",
-            text,
+        self.assertIn("Script run_dry.py config_squeeze-breakout_v1.yml Container hb-squeeze-breakout", text)
+        self.assertNotIn('class="entry-l', page.decode())
+        folder = "openrig-sandbox/home/team/hummingbot/squeeze-breakout/data/dry_run/squeeze-breakout/v1"
+        self.assertEqual(
+            [path for path in box.pulled() if "/squeeze-breakout/" in path],
+            [f"{folder}/state.json", f"{folder}/events.jsonl", f"{folder}/trades.jsonl"],
         )
-        markup = page.decode()
-        self.assertIn('class="btc-chart btc-chart-wide"', markup)
-        self.assertNotIn('class="entry-l', markup)
-        self.assertNotIn('class="mark ', markup)
-        pulled = [call[call.index("pull") + 1] for call in box.calls if "pull" in call]
-        self.assertFalse([path for path in pulled if "squeeze" in path])
+
+    def test_a_run_says_not_started_until_its_state_file_appears_then_picks_it_up(self):
+        for slug, name in NEW_RUNS:
+            with self.subTest(slug=slug):
+                # Before its folder and container exist.
+                box = FakePracticeBox()
+                server.reset_dry_run_candles_cache()
+                page = server.dry_run_page(slug, self.snapshot(box=box))
+                text = visible_text(page)
+                self.assertIn(f"Dry run has not started {name} No container yet Bot not running Paper", text)
+                self.assertNotIn("The dry-run file was not read", text)
+                self.assertEqual(section_text(page, "Start capital"), "Start capital — Dry run has not started")
+                self.assertEqual(section_text(page, "P&amp;L"), "P&L — Dry run has not started")
+                self.assertEqual(
+                    section_text(page, "Position"), "Position · paper No position Dry run has not started"
+                )
+                self.assertIn("This card picks up the paper run by itself once its state.json appears.", text)
+                self.assertIn(f"Script run_dry.py config_{slug}_v1.yml Container hb-{slug}", text)
+                self.assertIn("SOL price now $60.62", text)
+                self.assertIn('class="btc-chart btc-chart-wide"', page.decode())
+                self.assertNotIn('aria-label="Paper run"', page.decode())
+                folder = f"openrig-sandbox/home/team/hummingbot/{slug}/data/dry_run/{slug}/v1"
+                self.assertEqual([path for path in box.pulled() if f"/{slug}/" in path], [f"{folder}/state.json"])
+
+                # Its container is built and has exited; the folder is still empty.
+                containers = dict(FakePracticeBox().containers)
+                containers[f"hb-{slug}"] = (NEW_RUN_INSPECT, "")
+                page = server.dry_run_page(slug, self.snapshot(box=FakePracticeBox(containers=containers)))
+                text = visible_text(page)
+                self.assertIn(f"Dry run has not started {name} Container exited Bot not running Paper", text)
+
+                # The runner writes its first state.json: the next snapshot shows the run.
+                files = dict(FakePracticeBox().files)
+                files[slug] = {"state.json": SQUEEZE_STATE, "events.jsonl": SQUEEZE_EVENTS}
+                containers[f"hb-{slug}"] = (SQUEEZE_INSPECT, SQUEEZE_TOP.replace("squeeze-breakout", slug))
+                page = server.dry_run_page(
+                    slug, self.snapshot(box=FakePracticeBox(files=files, containers=containers))
+                )
+                text = visible_text(page)
+                self.assertNotIn("Dry run has not started", text)
+                self.assertIn(f"{name} Container running since Dec 25, 12:37 AM Bot running Paper", text)
+                self.assertEqual(
+                    section_text(page, "Start capital"),
+                    "Start capital $100.00 Paper balance; no trade has closed yet",
+                )
+                self.assertIn("Events 1 start", section_text(page, "Paper run"))
+        # The same rule holds for the first run: no state.json yet means not started.
+        page = server.dry_run_page("session-breakout", self.snapshot(box=FakePracticeBox(files={})))
+        self.assertIn("Dry run has not started Session Breakout", visible_text(page))
+
+    def test_missing_fields_keep_the_card(self):
+        cases = {
+            "only the schema": (
+                {"state.json": b'{"state_schema": 1}'},
+                {
+                    "Start capital": "Start capital — Start capital not in the dry-run file",
+                    "P&amp;L": "P&L No closed trade yet",
+                    "Position": "Position · paper No open position",
+                    "Paper run": "Paper balance — Start capital plus closed paper trades "
+                    "Ends — Deadline not in the dry-run file Events — Events file not read",
+                },
+            ),
+            "a position with only side and entry": (
+                {
+                    "state.json": b'{"state_schema": 1, "virtual_balance_usdt": "100", '
+                    b'"open_position": {"side": "SELL", "entry_price": "61.20"}}',
+                    "events.jsonl": SQUEEZE_EVENTS,
+                },
+                {
+                    "Start capital": "Start capital $100.00 Paper balance; no trade has closed yet",
+                    # No size, so no unrealized figure.
+                    "P&amp;L": "P&L No closed trade yet",
+                    "Position": "Position · paper Side Sell (short) Size — Entry 61.20 Funding — · 0 payments",
+                },
+            ),
+            "a closed trade with no net P&L": (
+                {
+                    "state.json": b'{"state_schema": 1, "virtual_balance_usdt": "99.5"}',
+                    "trades.jsonl": b'{"side": "BUY", "exit_price": "60.12"}\n',
+                },
+                {
+                    "Start capital": "Start capital — Start capital not in the dry-run file",
+                    "P&amp;L": "P&L — Start capital not in the dry-run file",
+                    "Position": "Position · paper No open position Last paper trade closed at 60.12",
+                },
+            ),
+        }
+        for case, (run_files, tiles) in cases.items():
+            with self.subTest(case=case):
+                server.reset_dry_run_candles_cache()
+                files = dict(FakePracticeBox().files)
+                files["amd-po3"] = run_files
+                page = server.dry_run_page("amd-po3", self.snapshot(box=FakePracticeBox(files=files)))
+                text = visible_text(page)
+                self.assertNotIn("Dry run has not started", text)
+                self.assertNotIn("The dry-run file was not read", text)
+                for label, expected in tiles.items():
+                    self.assertEqual(section_text(page, label), expected, label)
+                self.assertIn("Script run_dry.py config_amd-po3_v1.yml Container hb-amd-po3", text)
+        # The other pages read their own folders and are untouched by it.
+        self.assertIn("Opened Dec 24, 5:47 PM", section_text(
+            server.dry_run_page("session-breakout", self.snapshot(box=FakePracticeBox(files=files))), "Position"
+        ))
+
+    def test_a_paper_runner_position_and_closed_trade_show_from_its_own_files(self):
+        # dry_run_sim.Paper, Squeeze Breakout's runner, saves an opened position and its executor
+        # this way (Paper._open and Paper.save), and appends this trades.jsonl row on close
+        # (Paper._close, priced with dry_run_engine.trade_result at bid 60.12, ask 60.13).
+        opened = json.loads(SQUEEZE_STATE)
+        opened["open_position"] = {
+            "executor_id": "4dEbWAjkN6L5c1vVXHr8sR9gYPpCqf2TzKiu7oJmAt3x", "side": "BUY", "qty": "0.3289",
+            "entry_price": "60.80", "entry_ts": 1798137000.0, "entry_bid": "60.79", "entry_ask": "60.80",
+            "stop_loss": "0.02", "funding": [], "open_funding_usdt": "0",
+            "levels": {"entry": 60.8, "stop": 59.6, "tp1": 62.0, "tp3": 64.4, "width": 1.2},
+            "funding_rate_bps": "1.000000",
+        }
+        opened["executor"] = {
+            "id": "4dEbWAjkN6L5c1vVXHr8sR9gYPpCqf2TzKiu7oJmAt3x", "timestamp": 1798137000.0, "side": "BUY",
+            "is_active": True, "is_done": False, "filled_amount_quote": "19.997120", "net_pnl_quote": "0",
+            "close_type": None,
+        }
+        files = dict(FakePracticeBox().files)
+        files["squeeze-breakout"] = {"state.json": json.dumps(opened).encode(), "events.jsonl": SQUEEZE_EVENTS}
+        page = server.dry_run_page("squeeze-breakout", self.snapshot(box=FakePracticeBox(files=files)))
+        # Entry 1798137000 is Dec 24, 18:30 UTC; the size is "executor"'s filled amount.
+        self.assertEqual(
+            section_text(page, "Position"),
+            "Position · paper Side Buy (long) Size 0.3289 SOL · $20.00 "
+            "Entry 60.80 · bid 60.79 ask 60.80 Opened Dec 25, 2:30 AM Funding $0.00 · 0 payments",
+        )
+        # 0.3289 SOL x (60.62 - 60.80) = -$0.06 unrealized.
+        self.assertEqual(
+            section_text(page, "P&amp;L"),
+            "P&L No closed trade yet Unrealized −$0.06 Entry 60.80 · price used 60.62 "
+            "· before fees and funding",
+        )
+        self.assertIn('class="mark mark-buy"', page.decode())
+
+        trade = {
+            "entry_price": "60.80", "exit_price": "60.12", "quantity": "0.3289", "notional_usdt": "19.997120",
+            "gross_pnl_usdt": "-0.223652", "fees_usdt": "0.01988529400",
+            "slippage_usdt": "0.00009150148714741388316517850211", "funding_usdt": "0",
+            "net_pnl_usdt": "-0.2436287954871474138831651785", "net_pnl_bps": "-121.8319415431559213942633632",
+            "strategy": "squeeze-breakout", "version": "v1", "coin": "SOL", "pair": "SOL-USDT",
+            "venue": "binance_perpetual_public", "side": "BUY", "leverage": 1,
+            "entry_ts_utc": "2026-12-24T18:30:00+00:00", "exit_ts_utc": "2026-12-24T21:10:00+00:00",
+            "ts_utc": "2026-12-24T21:10:00+00:00", "close_reason": "stop", "gap_close": False,
+            "levels": opened["open_position"]["levels"], "stop_distance_pct": 1.9736842105263157,
+            "funding_settlements": [], "funding_missing": False, "funding_rate_bps": "1.000000",
+            "virtual_balance_after_usdt": "99.75637120451285258611683482",
+        }
+        closed = json.loads(SQUEEZE_STATE)
+        closed["virtual_balance_usdt"] = "99.75637120451285258611683482"
+        files["squeeze-breakout"] = {
+            "state.json": json.dumps(closed).encode(),
+            "events.jsonl": SQUEEZE_EVENTS,
+            "trades.jsonl": (json.dumps(trade) + "\n").encode(),
+        }
+        page = server.dry_run_page("squeeze-breakout", self.snapshot(box=FakePracticeBox(files=files)))
+        # The balance moved only by the trade's net P&L, so the start is $100.00 again.
+        self.assertEqual(
+            section_text(page, "Start capital"),
+            "Start capital $100.00 Paper balance less the closed trades' net P&L",
+        )
+        self.assertEqual(
+            section_text(page, "P&amp;L"), "P&L −$0.24 1 closed trade · Paper balance minus Start capital"
+        )
+        # The booked executor is gone from state.json; the exit comes from the trade row.
+        self.assertEqual(
+            section_text(page, "Position"), "Position · paper No open position Last paper trade closed at 60.12"
+        )
 
     def test_reads_only_pull_files_and_ask_docker_and_candles_come_from_public_klines(self):
         box = FakePracticeBox()
@@ -6687,11 +6941,11 @@ class DryRunsTest(unittest.TestCase):
         closed["executors_info"].update(is_active=False, is_done=True, is_trading=False)
         closed["executors_info"]["custom_info"]["close_price"] = "59.80"
         trade = {"side": "BUY", "entry_price": "60.3600", "exit_price": "59.8000", "net_pnl_usdt": "-0.5"}
-        box = FakePracticeBox(files={
+        box = FakePracticeBox(files={"session-breakout": {
             "state.json": json.dumps(closed).encode(),
             "events.jsonl": DRY_RUN_EVENTS,
             "trades.jsonl": (json.dumps(trade) + "\n").encode(),
-        })
+        }})
         page = server.dry_run_page("session-breakout", self.snapshot(box=box))
         self.assertEqual(
             section_text(page, "P&amp;L"), "P&L −$0.50 1 closed trade · Paper balance minus Start capital"
