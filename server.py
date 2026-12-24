@@ -320,6 +320,9 @@ def load_labels() -> dict[str, dict[str, str]]:
     return labels
 
 
+SPOT_XEMM_SLUG = "spot-xemm"
+
+
 def label_for(name: str, labels: dict[str, dict[str, str]]) -> tuple[str, str]:
     item = labels.get(name) or {}
     phase = item.get("phase") if item.get("phase") in PHASES else "Unlabeled"
@@ -2004,6 +2007,22 @@ def cached_bridge_balances(container: str) -> dict:
         return balances
 
 
+def idle_spot_balances(container: str) -> dict:
+    """USDT and USDC on every spot account an idle Spot XEMM container can trade from.
+
+    It has no strategy to name its venues, so its own connector key files do.
+    """
+    try:
+        connectors = [
+            name for name in bridge_connectors(container)
+            if account_market(name) == "spot" and name.split("_", 1)[0] not in HIDDEN_ACCOUNT_VENUES
+        ]
+    except Exception as exc:  # one strip, not the page
+        logger.warning("connector key files unavailable for %s: %s", container, type(exc).__name__)
+        return {"state": "unavailable"}
+    return balances_for(container, connectors, ["USDC-USDT"])
+
+
 def balances_for(container: str, connectors: list[str], pairs: list[str] | None = None) -> dict:
     """The strip's state for one bot. A failure costs this strip, never the page, and
     neither the password nor the bridge's own message reaches the page or the log."""
@@ -2192,9 +2211,25 @@ def all_runs(runs: list[dict]) -> str:
     )
 
 
-def trading_strip(trading: dict | None) -> str:
+def idle_trading_strip() -> str:
+    """The strip of a Spot XEMM container that has not run a bot of that type yet."""
+    return (
+        '<section class="trading" aria-label="Trading numbers"><h3>Trading</h3>'
+        '<p class="run-label run-unset">No run yet</p>'
+        '<dl class="trade-nums">'
+        + "".join(
+            f'<div><dt>{name}</dt><dd class="none">&mdash;</dd></div>'
+            for name in ("P&amp;L", "Volume", "Fills", "Duration")
+        )
+        + '</dl><p class="trade-asof">No Spot XEMM run found on this container</p></section>'
+    )
+
+
+def trading_strip(trading: dict | None, list_runs: bool = True) -> str:
+    """The run on the card and, with list_runs, the All Runs table under it."""
     trading = trading or {}
     state = trading.get("state") or "empty"
+    previous = all_runs(trading.get("previous") or []) if list_runs else ""
     opening = (
         '<section class="trading" aria-label="Trading numbers"><h3>Trading</h3>'
         + run_label(trading)
@@ -2227,7 +2262,7 @@ def trading_strip(trading: dict | None) -> str:
                 trading.get("duration") or NOT_READ,
             )
             + f'<p class="trade-asof">{note}</p>'
-            + all_runs(trading.get("previous") or [])
+            + previous
             + "</section>"
         )
     if state not in {"ok", "live"}:
@@ -2247,7 +2282,7 @@ def trading_strip(trading: dict | None) -> str:
         opening
         + trade_tiles(trading["pnl"], trading["volume"], trading["fills"], trading.get("duration"))
         + f'<p class="trade-asof">{as_of}{excluded_note}</p>'
-        + all_runs(trading.get("previous") or [])
+        + previous
         + "</section>"
     )
 
@@ -2761,6 +2796,9 @@ def build_rows() -> tuple[list[dict], str]:
     def attach_balances(row: dict) -> dict:
         if not row["wallet"]:
             row["wallet"] = wallet
+        if on_standby(row) and bot_type(row.get("style")) == SPOT_XEMM_SLUG:
+            row["balances"] = idle_spot_balances(row["bot"])
+            return row
         legs = row["legs"]
         row["balances"] = (
             {"state": "on-standby"}
@@ -4209,8 +4247,17 @@ def bot_card(row: dict) -> str:
     if step == 0:
         parts.append('<p class="unl">Phase not labeled</p>')
     parts.append("</section>")
-    parts.append(trading_strip(row.get("trading")))
+    # Every Spot XEMM run is on the Runs page, so its cards show only the current or last one.
+    is_spot = bot_type(style) == SPOT_XEMM_SLUG
+    idle = is_spot and on_standby(row)
+    parts.append(idle_trading_strip() if idle else trading_strip(row.get("trading"), list_runs=not is_spot))
     legs = row.get("legs") or []
+    if idle:
+        parts.append(
+            '<section class="markets"><table>'
+            '<thead><tr><th scope="col">Venues</th><th scope="col">Pairs</th></tr></thead>'
+            "<tbody><tr><td>Not set yet</td><td>&mdash;</td></tr></tbody></table></section>"
+        )
     if legs:
         parts.append(
             '<section class="markets"><table>'
@@ -5066,8 +5113,9 @@ def type_body(
 ) -> str:
     name = BOT_TYPE_NAMES.get(slug, UNLABELED_NAME)
     type_rows = rows_for_type(rows, slug)
-    cards = [row for row in type_rows if not on_standby(row)]
-    standby = [row for row in type_rows if on_standby(row)]
+    # Every Spot XEMM container gets a card, also before its first run of that type.
+    standby = [] if slug == SPOT_XEMM_SLUG else [row for row in type_rows if on_standby(row)]
+    cards = [row for row in type_rows if row not in standby]
     total, skipped = pnl_sum(type_rows)
     wallet = next((row.get("wallet") or "" for row in rows if row.get("wallet")), "")
     if type_rows:
