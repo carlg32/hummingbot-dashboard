@@ -108,6 +108,7 @@ Each page has one card in the BTC Spot Directional card's layout:
 - the SOL price now and its change since the 8:00 AM Manila daily open
 - a daily SOL-USDT candle chart with 30D, 90D and 1Y ranges (30D default, the chosen range remembered in the browser). When a paper position is open, its entry price is a dashed line and its entry day is marked. There are no sell bands or buy-back lines, because these strategies have none.
 - tiles for Start capital, P&L and the paper position
+- a Transactions table marked Paper, in the BTC card's Transactions look: one row per simulated entry and exit, with its Manila time, side, price, SOL amount, USDT (SOL times price), fee and Total value, newest first, the latest 50, under a "N buys · N sells · newest first, Manila time" line. A long's entry is a BUY and its exit a SELL; a short's entry is a SELL and its exit a BUY. With no trade yet it says No paper trades yet. See Paper transactions below.
 - Script and Container at the bottom
 
 Every run lives the same way. A run named `<name>` (`session-breakout`, `squeeze-breakout`, `amd-po3`, `adaptive-volatility-trend` or `kalman-supertrend`) has the container `hb-<name>`, its card names the script `run_dry.py` and the settings `config_<name>_v1.yml`, and the page reads three files from its paper run's folder in the practice machine, `/home/team/hummingbot/<name>/data/dry_run/<name>/v1/`, with `incus file pull` to standard output:
@@ -125,6 +126,12 @@ A run has not started until its `state.json` exists: until then, and when its fo
 The container's state comes from `docker inspect` inside the practice machine; a container that does not exist yet reads No container yet. Bot running means the container's process list (`docker top`) includes the paper runner, `run_dry.py`. The page service runs as root and calls `incus` directly; anyone else calls it through `sudo -n`. No connector login file is opened.
 
 The candles are daily SOL-USDT perps candles from Binance's public `fapi/v1/klines` endpoint, with no key. They are cached in memory for ten minutes, and the last good candles stay in use if a later fetch fails. When no candles were read, the chart says Chart unavailable right now and the rest of the card stays. All five pages share one snapshot, built in the background like the other pages, so a page request never waits on the practice machine.
+
+### Paper transactions
+
+The table is built from the same three files. A runner writes an `entry` event to `events.jsonl` when it opens a paper position, keeps the position in `state.json` while it is open, and appends one `trades.jsonl` row when it closes it; an entry found in more than one of them is one row, matched by side and time. Each closed trade gives an exit row at `exit_ts_utc` and `exit_price`, and its entry row at `entry_ts_utc` and `entry_price` when no event already gave it; an open position gives its entry row. The SOL amount is the event's `qty`, the trade's `quantity` or the position's `qty`.
+
+Total value is the paper balance after the row, explained in a note under the table. Every runner moves the paper balance only when a trade closes, by that trade's net P&L, and saves the result as `virtual_balance_after_usdt`, which is the exit row's Total value. An entry leaves the balance where the last close, or Start capital, left it, so its row shows that balance. Fee is the trade's `fees_usdt`, its entry and exit fees together, on the exit row; the runners record no separate entry fee, so entry rows show a dash. Any other value the files do not hold, such as a missing quantity, also shows a dash, and nothing is estimated. Like the BTC table, the Fee column is hidden on phones. A run that has not started says No paper trades yet; an unreadable `state.json` or `trades.jsonl` says Paper trades unavailable right now.
 
 ## Account balances
 
