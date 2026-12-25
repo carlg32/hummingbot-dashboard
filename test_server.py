@@ -5204,6 +5204,37 @@ class LeftoversTest(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    def spot_tile(self, markup):
+        return next(tile for tile in parse_dashboard(markup).tiles if tile["type"] == "spot-xemm")
+
+    def test_dashboard_spot_tile_shows_the_tracker_total_not_the_latest_runs(self):
+        self.files(json.dumps(tracker_file()))
+        server.reset_page_cache()
+        self.addCleanup(server.reset_page_cache)
+        server.PAGE_STATE["dashboard"].update(
+            rows=[make_row("hb2", style="Spot XEMM", script="a.py", trading=summary_trading(Decimal("0.1210")))],
+            built_at=time.monotonic(),
+        )
+        with mock.patch.object(server, "schedule_page_refresh"):
+            tile = self.spot_tile(server.serve_dashboard())
+        self.assertEqual(clean(tile["value"]), "+$2.00")
+        self.assertIn("All runs: trading +$5.00 \u00b7 leftover \u2212$3.00", clean(tile["note"]))
+        self.assertIn("Old numbers", clean(tile["note"]))
+        self.assertIn("+$2.00</p>", server.leftover_summary(server.load_inventory()))
+
+    def test_dashboard_spot_tile_has_no_old_note_while_the_tracker_is_current(self):
+        markup = server.page([], [], inventory=self.inventory(), now=TRACKER_NOW)
+        tile = self.spot_tile(markup)
+        self.assertEqual(clean(tile["value"]), "+$2.00")
+        self.assertEqual(clean(tile["meta"]), "No bots yet")
+        self.assertNotIn("Old numbers", clean(tile["note"]))
+
+    def test_dashboard_spot_tile_without_a_tracker_shows_a_dash_not_the_latest_runs(self):
+        rows = [make_row("hb2", style="Spot XEMM", script="a.py", trading=summary_trading(Decimal("0.1210")))]
+        tile = self.spot_tile(server.page(rows, []))
+        self.assertEqual(clean(tile["value"]), "\u2014")
+        self.assertEqual(clean(tile["note"]), "Leftover tracker numbers not available")
+
     def test_tiles_show_profit_leftovers_total_and_the_limit(self):
         tiles = server.leftover_tiles(self.inventory())
         self.assertIn('<p class="tb-value pos">+$5.00</p>', tiles)
@@ -6625,7 +6656,9 @@ class DashboardAndTypePagesTest(unittest.TestCase):
 
     def test_dashboard_shows_account_splits_and_a_pnl_tile_per_type(self):
         accounts = dashboard_accounts()
-        dash = parse_dashboard(server.page(DASHBOARD_ROWS, accounts, built_at=time.monotonic()))
+        inventory = server.parse_inventory(tracker_file())
+        dash = parse_dashboard(server.page(
+            DASHBOARD_ROWS, accounts, built_at=time.monotonic(), inventory=inventory, now=TRACKER_NOW))
 
         self.assertEqual(dash.cards, 0)
         self.assertFalse(dash.standby)
@@ -6653,7 +6686,7 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         )
         self.assertEqual(
             [clean(tile["value"]) for tile in dash.tiles],
-            ["$0.0000", "+$0.4846", "\u2014", "\u2014", "\u2014", "\u2014"],
+            ["$0.0000", "+$2.00", "\u2014", "\u2014", "\u2014", "\u2014"],
         )
         self.assertEqual(
             [clean(tile["meta"]) for tile in dash.tiles],
@@ -6790,9 +6823,8 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         self.assertEqual(clean(tiles["perps-xemm"]["value"]), "+$0.2500")
         self.assertEqual(clean(tiles["perps-xemm"]["meta"]), "4 bots")
         self.assertEqual(clean(tiles["perps-xemm"]["note"]), "2 runs not read, left out")
-        self.assertEqual(clean(tiles["spot-xemm"]["value"]), "+$0.4846")
         self.assertEqual(clean(tiles["spot-xemm"]["meta"]), "4 bots")
-        self.assertEqual(clean(tiles["spot-xemm"]["note"]), "1 run not read, left out")
+        self.assertEqual(server.pnl_sum(server.rows_for_type(rows, "spot-xemm")), (Decimal("0.4846"), 1))
 
         arbitrage_shell = parse_shell(server.type_page("arbitrage", rows, ""))
         self.assertEqual(clean(arbitrage_shell.summary), "2 bots \u00b7 P&L +$0.1000")
@@ -9974,10 +10006,11 @@ class DashboardRowsTest(unittest.TestCase):
     def test_paper_money_changes_no_other_figure_and_both_rows_sit_below_pnl_by_bot_type(self):
         accounts = dashboard_accounts()
         self.take_readings()
+        spot = {"inventory": server.parse_inventory(tracker_file()), "now": TRACKER_NOW}
         with mock.patch.object(server.time, "time", return_value=SERVER_READ_AT):
-            without = server.page(DASHBOARD_ROWS, accounts, built_at=time.monotonic()).decode()
+            without = server.page(DASHBOARD_ROWS, accounts, built_at=time.monotonic(), **spot).decode()
             with_rows = server.page(
-                DASHBOARD_ROWS, accounts, built_at=time.monotonic(),
+                DASHBOARD_ROWS, accounts, built_at=time.monotonic(), **spot,
                 dry_runs=self.dry_snapshot(), dry_built_at=time.monotonic(),
                 server_stats=server.server_stats_snapshot(),
             ).decode()
@@ -9988,7 +10021,7 @@ class DashboardRowsTest(unittest.TestCase):
         )
         self.assertEqual(
             [clean(tile["value"]) for tile in both.tiles],
-            ["$0.0000", "+$0.4846", "—", "—", "—", "—"],
+            ["$0.0000", "+$2.00", "—", "—", "—", "—"],
         )
         self.assertEqual(
             (both.dash_tiles, both.tiles, both.strip),
