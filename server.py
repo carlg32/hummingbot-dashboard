@@ -79,6 +79,7 @@ DRY_RUN_KLINES_URL = (
 DRY_RUN_CANDLES_CACHE: dict = {}
 DRY_RUN_CANDLES_LOCK = threading.Lock()
 DRY_RUN_KIND_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+DRY_RUN_TRANSACTIONS_SHOWN = 50  # rows in a Dry Runs card's Transactions table
 
 
 def paper_run(slug: str, name: str) -> dict:
@@ -3011,17 +3012,20 @@ def parse_dry_run_events(raw: bytes) -> list[dict]:
                 "ms": btc_timestamp_ms(item.get("bar_ts")),
                 "side": dry_run_side(item.get("side")),
                 "price": dry_run_decimal(item.get("price")),
+                "qty": dry_run_decimal(item.get("qty")),
             }
         )
     return events
 
 
 def parse_dry_run_trades(raw: bytes) -> dict:
-    """The closed paper trades in trades.jsonl: how many, their summed net P&L, the newest exit.
+    """The closed paper trades in trades.jsonl: how many, their summed net P&L, the newest exit,
+    and each trade's own row.
 
     The sum is None when any row has no readable net_pnl_usdt, so it is never a partial total.
+    fees_usdt is the whole trade's fees, entry and exit together: the runners record no split.
     """
-    count, net, last_exit = 0, Decimal(0), None
+    count, net, last_exit, rows = 0, Decimal(0), None, []
     for line in raw.decode("utf-8", errors="replace").splitlines():
         try:
             row = json.loads(line)
@@ -3033,10 +3037,22 @@ def parse_dry_run_trades(raw: bytes) -> dict:
         pnl = dry_run_decimal(row.get("net_pnl_usdt"))
         net = net + pnl if net is not None and pnl is not None else None
         last_exit = dry_run_decimal(row.get("exit_price"))
-    return {"count": count, "net": net, "last_exit": last_exit}
+        rows.append(
+            {
+                "side": dry_run_side(row.get("side")),
+                "entry_ms": btc_timestamp_ms(row.get("entry_ts_utc")),
+                "exit_ms": btc_timestamp_ms(row.get("exit_ts_utc")),
+                "entry_price": dry_run_decimal(row.get("entry_price")),
+                "exit_price": last_exit,
+                "qty": dry_run_decimal(row.get("quantity")),
+                "fees": dry_run_decimal(row.get("fees_usdt")),
+                "balance_after": dry_run_decimal(row.get("virtual_balance_after_usdt")),
+            }
+        )
+    return {"count": count, "net": net, "last_exit": last_exit, "rows": rows}
 
 
-NO_DRY_RUN_TRADES = {"count": 0, "net": Decimal(0), "last_exit": None}
+NO_DRY_RUN_TRADES = {"count": 0, "net": Decimal(0), "last_exit": None, "rows": ()}
 
 
 def read_dry_run_files(folder: str) -> dict:
@@ -3069,6 +3085,98 @@ def read_dry_run_files(folder: str) -> dict:
         "closed": trades["count"] if trades else None,
         "trades": trades,
     }
+
+
+def dry_run_transactions(paper: dict) -> dict:
+    """Every simulated entry and exit of one paper run, newest first, from its own files.
+
+    A runner writes an entry event when it opens a position, keeps the position in state.json
+    while it is open, and appends one trades.jsonl row when it closes it, so one entry can be
+    in all three files; those are one row, matched by side and time. A long's exit is a SELL
+    and a short's exit a BUY.
+
+    "value" is the paper balance after the row. Every runner moves that balance only when a
+    trade closes, by its net P&L, and saves the result as virtual_balance_after_usdt, so an
+    entry keeps the balance the last close, or the start, left. A value no file holds is None.
+    """
+    if paper.get("started") is False:
+        return {"state": "ok", "rows": []}
+    state = paper.get("state") if paper.get("read") is True else None
+    trades = paper.get("trades")
+    if not isinstance(state, dict) or not isinstance(trades, dict):
+        return {"state": "unavailable", "rows": []}
+
+    entries: list[dict] = []
+
+    def add_entry(side: str, ms: int | None, price: Decimal | None, qty: Decimal | None, is_open: bool) -> None:
+        if side not in {"BUY", "SELL"}:
+            return
+        for known in entries:
+            if known["side"] != side:
+                continue
+            if ms is not None and known["time"] is not None:
+                # Ticks are 15 seconds apart and one position is open at a time; the slack only
+                # absorbs a float time and its ISO text rounding to different milliseconds.
+                same = abs(known["time"] - ms) <= 1000
+            else:
+                same = price is not None and price == known["price"]
+            if same:
+                known["time"] = known["time"] if known["time"] is not None else ms
+                known["price"] = known["price"] if known["price"] is not None else price
+                known["sol"] = known["sol"] if known["sol"] is not None else qty
+                known["open"] = known["open"] or is_open
+                return
+        entries.append({"side": side, "time": ms, "price": price, "sol": qty, "open": is_open})
+
+    for event in paper.get("events") or ():
+        if event["kind"] == "entry" and event["ms"] is not None:
+            add_entry(event["side"], event["ms"], event["price"], event["qty"], False)
+    exits = []
+    for trade in trades.get("rows") or ():
+        if trade["side"] not in {"BUY", "SELL"}:
+            continue
+        if trade["entry_ms"] is not None:
+            add_entry(trade["side"], trade["entry_ms"], trade["entry_price"], trade["qty"], False)
+        exits.append(
+            {
+                "side": "SELL" if trade["side"] == "BUY" else "BUY",
+                "time": trade["exit_ms"],
+                "price": trade["exit_price"],
+                "sol": trade["qty"],
+                "fee": trade["fees"],
+                "value": trade["balance_after"],
+            }
+        )
+    position = state.get("position")
+    if position:
+        add_entry(position["side"], position["entry_ms"], position["entry_price"], position["qty"], True)
+
+    start = state.get("start")
+    if start is None and state.get("balance") is not None and trades.get("net") is not None:
+        start = state["balance"] - trades["net"]
+    closes = sorted((row for row in exits if row["time"] is not None), key=lambda row: row["time"])
+    rows = []
+    for entry in entries:
+        if entry["time"] is None and not entry["open"]:
+            value = None
+        else:
+            # The open position came after every close, even when its time is not on file.
+            moment = math.inf if entry["time"] is None else entry["time"]
+            before = [row for row in closes if row["time"] <= moment]
+            value = before[-1]["value"] if before else start
+        rows.append({**entry, "fee": None, "value": value})
+    rows.extend(exits)
+    for row in rows:
+        row["usdt"] = row["sol"] * row["price"] if row["sol"] is not None and row["price"] is not None else None
+
+    def newest(row: dict) -> tuple:
+        if row["time"] is None:
+            return (math.inf if row.get("open") else -math.inf, 0)
+        # A close and the next entry in one tick share a time; the entry came second.
+        return (row["time"], 0 if "open" not in row else 1)
+
+    rows.sort(key=newest, reverse=True)
+    return {"state": "ok", "rows": rows}
 
 
 def dry_run_docker(container: str) -> dict:
@@ -5982,6 +6090,58 @@ def dry_run_event_summary(events: list[dict]) -> tuple[str, str]:
     return words, sub
 
 
+def dry_run_transactions_table(transactions: dict) -> str:
+    """The card's paper Transactions table, in the BTC card's Transactions look, newest first."""
+    rows = transactions.get("rows") or []
+    note = ""
+    if transactions.get("state") != "ok":
+        body = '<p class="tx-empty">Paper trades unavailable right now</p>'
+    elif not rows:
+        body = '<p class="tx-empty">No paper trades yet</p>'
+    else:
+        sells = sum(1 for row in rows if row["side"] == "SELL")
+        buys = len(rows) - sells
+        note = (
+            f'{buys} {"buy" if buys == 1 else "buys"} · {sells} {"sell" if sells == 1 else "sells"}'
+            " · newest first, Manila time"
+        )
+        if len(rows) > DRY_RUN_TRANSACTIONS_SHOWN:
+            note += f" · latest {DRY_RUN_TRANSACTIONS_SHOWN} shown"
+        dash = "&mdash;"
+
+        def usd(value: Decimal | None) -> str:
+            return dash if value is None else btc_usd(value)
+
+        lines = "".join(
+            f'<tr><td class="tx-time">{dash if row["time"] is None else tx_time(row["time"])}</td>'
+            f'<td><span class="tx-side {row["side"].lower()}">{row["side"]}</span></td>'
+            f'<td class="num">{dash if row["price"] is None else "$" + sol_price(row["price"])}</td>'
+            f'<td class="num">{dash if row["sol"] is None else format(row["sol"].quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP), "f")}</td>'
+            f'<td class="num">{usd(row["usdt"])}</td>'
+            f'<td class="num tx-fee">{usd(row["fee"])}</td>'
+            f'<td class="num tx-value">{usd(row["value"])}</td></tr>'
+            for row in rows[:DRY_RUN_TRANSACTIONS_SHOWN]
+        )
+        body = (
+            '<table><thead><tr><th scope="col">Time</th><th scope="col">Side</th>'
+            '<th scope="col" class="num">Price</th><th scope="col" class="num">SOL</th>'
+            '<th scope="col" class="num">USDT</th><th scope="col" class="num tx-fee">Fee</th>'
+            '<th scope="col" class="num">Total value</th></tr></thead>'
+            f"<tbody>{lines}</tbody></table>"
+            '<p class="tx-note tx-help">Paper trades, simulated by the dry run; no order reached an exchange. '
+            "Total value is the paper balance after the trade, in USDT: the run moves it only when a trade "
+            "closes, by that trade&#x27;s net P&amp;L, so an entry shows the balance it opened with. "
+            "An exit&#x27;s Fee is the whole trade&#x27;s fees as the run records them; entries show a dash "
+            "because the run records no separate entry fee.</p>"
+        )
+    note_html = f'<p class="tx-note">{note}</p>' if note else ""
+    return (
+        '<section class="btc-tx dry-tx" aria-label="Paper transactions">'
+        '<div class="tx-top"><div class="tx-title"><h3>Transactions</h3>'
+        f'<span class="chip chip-paper">Paper</span></div>{note_html}</div>{body}</section>'
+    )
+
+
 def dry_run_card(run: dict, entry: dict, market: dict) -> str:
     """Full-width card for one paper run, in the BTC Spot Directional card's layout."""
     candles = market.get("candles") if market.get("state") == "ok" else []
@@ -6199,6 +6359,7 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
             f'<p class="st-v">{events_cell}</p><p class="st-s">{html.escape(events_sub)}</p></div>'
             "</section>"
         )
+    parts.append(dry_run_transactions_table(dry_run_transactions(paper)))
 
     parts.append('<footer class="foot btc-foot">')
     parts.append(
@@ -6236,6 +6397,7 @@ DRY_RUN_CSS = """
 .dry-pos dd { margin: 0; font: 600 13px/1.35 ui-monospace, "Cascadia Mono", Consolas, monospace; font-variant-numeric: tabular-nums; color: var(--ink); overflow-wrap: anywhere; }
 .dry-status { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .dry-config { font-size: 13px; color: var(--muted); }
+.tx-title { display: flex; align-items: center; gap: 8px; }
 @media (max-width: 900px) {
   .btc-side .tile-pos { grid-column: 1 / -1; }
   .dry-status { grid-template-columns: 1fr; }

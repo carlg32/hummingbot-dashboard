@@ -6416,6 +6416,53 @@ NEW_RUN_INSPECT = (
     '"Pid":0,"ExitCode":143,"Error":"","StartedAt":"2026-12-24T18:05:54.086303984Z",'
     '"FinishedAt":"2026-12-24T18:05:57.174918857Z"}'
 )
+# Dry Runs third captain's ask: real readings from the practice box at 9:33 AM Manila on Dec 25,
+# after Session Breakout's paper buy hit its stop: its state.json, events.jsonl and the one
+# trades.jsonl row its runner (dry_run_sim._Sim._close_position) wrote, as `incus file pull` gave them.
+SESSION_CLOSED_STATE = (
+    b'{"balance_start_usdt": "100", "controller": {"ambiguous_losses": [], '
+    b'"bucket_high": {"__dec__": "61.2350"}, "bucket_low": {"__dec__": "61.1850"}, '
+    b'"bucket_start": 1798162200.0, "completed_processed_until": null, '
+    b'"config_sha256": "095add83d501f4da1c1e7d4aa530448956f1646254bd3973e3a0e575e118abb3", '
+    b'"controller_sha256": "639d4789e9b26b86a777c3e522288dcf715ceec95c2b41c202ade5ff21898f41", '
+    b'"day": "2026-12-25", "day_outcome": null, "day_start": 1798156800.0, "guard_consumed": false, '
+    b'"position": null, "range_candles": 0, "range_high": null, "range_low": null, '
+    b'"range_warned_day": null, "started_at": 1798105632.8326335, "state_schema": 1, '
+    b'"stops": [{"day": "2026-12-24", "entry_price": "60.3600", '
+    b'"note": "price-level stop enforced by controller; close is a market order", "side": "long", '
+    b'"stop_level": "59.756400", "timestamp": 1798140692.300918, "trigger_price": "59.7350", '
+    b'"trigger_source": "tick_price"}], "version_b_skips": []}, "deadline": 1798709708.0, '
+    b'"executors_info": {"custom_info": {"close_price": "59.7300", '
+    b'"current_position_average_price": "60.3600", "open_order_last_update": "1798105632.833188", '
+    b'"side": "BUY"}, "filled_amount_quote": "20", "id": "AbQAUUUpoQqz7mHDYAZaMUjBa9KyW5b4GQXSBKMQX6RP", '
+    b'"is_active": false, "is_done": true, "is_trading": false, "side": "BUY", '
+    b'"timestamp": 1798105632.833188}, "last_processed_ts": 1798162409.6970422, "open_position": null, '
+    b'"state_schema": 1, "virtual_balance_usdt": "99.76925491905261130752196782"}'
+)
+SESSION_CLOSED_EVENTS = DRY_RUN_EVENTS + (
+    b'{"bar_ts": 1798128000.0, "day": null, "funding_time_ms": 1798128000000, "kind": "funding_settlement", '
+    b'"pnl_usdt": "-0.002033134526176275679257786614", "slot": 1798128000.0}\n'
+)
+SESSION_TRADES = (
+    b'{"close_reason": "stop", "coin": "SOL", "entry_price": "60.3600", '
+    b'"entry_ts_utc": "2026-12-24T09:47:12.833188+00:00", "exit_price": "59.7300", '
+    b'"exit_ts_utc": "2026-12-24T19:31:32.300918+00:00", "fees_usdt": "0.01989562624254473161033797216", '
+    b'"funding_missing": false, "funding_rate_bps": "1.0000", "funding_rate_missing": false, '
+    b'"funding_settlements": [{"funding_time_ms": 1798128000000, '
+    b'"pnl_usdt": "-0.002033134526176275679257786614", "rate": "0.00010000", "slot": 1798128000.0}], '
+    b'"funding_usdt": "-0.002033134526176275679257786614", "gap_close": false, "gap_close_bar_ts": null, '
+    b'"gross_pnl_usdt": "-0.2087475149105367793240556660", "holiday_flag": false, "leverage": 2, '
+    b'"net_pnl_bps": "-115.3725404736943462390160902", "net_pnl_usdt": "-0.2307450809473886924780321805", '
+    b'"notional_usdt": "20.00000000000000000000000000", "pair": "SOL-USDT", '
+    b'"quantity": "0.3313452617627567925778661365", "range_regime": {"break_direction": "long", '
+    b'"range_candles": 28, "range_high": "59.82", "range_low": "58.78", "range_width_bps": "176.9309"}, '
+    b'"side": "BUY", "slippage_usdt": "0.00006880526813090586438075567490", '
+    b'"strategy": "session-breakout", "time_of_day_utc": {"entry_hour_utc": 9}, '
+    b'"trend_regime": {"ema20_slope_atr": "0.2183", "trend_label": "flat"}, '
+    b'"ts_utc": "2026-12-24T19:31:32.300918+00:00", "venue": "binance_perpetual_public", "version": "v1", '
+    b'"virtual_balance_after_usdt": "99.76925491905261130752196782", "volatility": {"atr14_bps": "42.15", '
+    b'"realized_vol_20_bps": "17.48"}, "weekend_flag": false}\n'
+)
 NEW_RUNS = (
     ("amd-po3", "AMD Po3"),
     ("adaptive-volatility-trend", "Adaptive Volatility Trend"),
@@ -6545,7 +6592,9 @@ def section_text(markup, label):
 class DryRunsTest(unittest.TestCase):
     """Dry Runs captain's asks: a read-only Dry Runs rail icon after Bots, with Session Breakout,
     Squeeze Breakout, AMD Po3, Adaptive Volatility Trend and Kalman SuperTrend Sentinel tabs and
-    full-width paper-run cards."""
+    full-width paper-run cards; and, third, a paper Transactions table on every tab in the BTC
+    card's look, one row per simulated entry and exit from the run's own files, a dash for any
+    value the run does not record, and No paper trades yet before the first."""
 
     def setUp(self):
         server.reset_page_cache()
@@ -6984,6 +7033,139 @@ class DryRunsTest(unittest.TestCase):
         self.assertEqual([call.args[0] for call in schedule.call_args_list], ["dryruns"])
         self.assertIn("Updated just now", visible_text(seen[-1]))
         self.assertIn("No closed trade yet", visible_text(seen[-1]))
+
+    def transactions(self, page):
+        """The paper Transactions table's column names, rows, count line and footnote."""
+        parser = parse_btc(page)
+        rows = [
+            [clean(cell["text"]) for cell in btc_find(parser, "td", anc_cls="dry-tx") if line in cell["ancestors"]]
+            for line in btc_find(parser, "tr", anc_cls="dry-tx")
+        ][1:]
+        notes = btc_text(parser, "p", cls="tx-note", anc_cls="dry-tx")
+        return btc_text(parser, "th", anc_cls="dry-tx"), rows, notes
+
+    def test_session_breakouts_closed_paper_trade_is_an_entry_row_and_an_exit_row(self):
+        box = FakePracticeBox(files={"session-breakout": {
+            "state.json": SESSION_CLOSED_STATE, "events.jsonl": SESSION_CLOSED_EVENTS, "trades.jsonl": SESSION_TRADES,
+        }})
+        page = server.dry_run_page("session-breakout", self.snapshot(box=box))
+        header, rows, notes = self.transactions(page)
+        self.assertEqual(header, ["Time", "Side", "Price", "SOL", "USDT", "Fee", "Total value"])
+        # Exit 19:31 UTC on Dec 24 is 3:31 AM Manila: the long sells 0.33134526 SOL at 59.73 ($19.79),
+        # the trade's $0.0199 fees, and the paper balance after it, 99.769. The entry at 9:47 UTC
+        # bought 0.33134526 SOL at 60.36 ($20.00), with no entry fee on file and the $100 start.
+        self.assertEqual(
+            rows,
+            [
+                ["Dec 25, 3:31 AM", "SELL", "$59.73", "0.3313", "$19.79", "$0.02", "$99.77"],
+                ["Dec 24, 5:47 PM", "BUY", "$60.36", "0.3313", "$20.00", "—", "$100.00"],
+            ],
+        )
+        self.assertEqual(notes[0], "1 buy · 1 sell · newest first, Manila time")
+        self.assertIn("Total value is the paper balance after the trade, in USDT", notes[1])
+        self.assertIn("the run records no separate entry fee", notes[1])
+        self.assertEqual(
+            btc_text(parse_btc(page), "span", cls="chip-paper", anc_cls="dry-tx"), ["Paper"]
+        )
+        markup = page.decode()
+        self.assertLess(markup.index('aria-label="Paper run"'), markup.index('aria-label="Paper transactions"'))
+        self.assertLess(markup.index('aria-label="Paper transactions"'), markup.index('class="foot btc-foot"'))
+
+    def test_an_open_paper_trade_shows_its_entry_row(self):
+        # Session Breakout earlier the same night, with its paper buy still open.
+        _, rows, notes = self.transactions(server.dry_run_page("session-breakout", self.snapshot()))
+        self.assertEqual(rows, [["Dec 24, 5:47 PM", "BUY", "$60.36", "0.3313", "$20.00", "—", "$100.00"]])
+        self.assertEqual(notes[0], "1 buy · 0 sells · newest first, Manila time")
+
+    def test_a_short_entry_is_a_sell_and_its_exit_a_buy(self):
+        # dry_run_sim.Paper (Squeeze Breakout's runner) opening a 0.3290 SOL short at bid 60.79,
+        # closing it at ask 60.13 (Paper._close, priced by dry_run_engine.trade_result), then
+        # opening a 0.3279 SOL long at ask 61.00 that is still open.
+        short = {
+            "entry_price": "60.79", "exit_price": "60.13", "quantity": "0.3290", "notional_usdt": "19.999910",
+            "gross_pnl_usdt": "0.217140", "fees_usdt": "0.01989134000",
+            "slippage_usdt": "0.00009152629239434731662710937336", "funding_usdt": "0",
+            "net_pnl_usdt": "0.1971571337076056526833728906", "net_pnl_bps": "98.57901045934989341620681823",
+            "strategy": "squeeze-breakout", "version": "v1", "coin": "SOL", "pair": "SOL-USDT",
+            "venue": "binance_perpetual_public", "side": "SELL", "leverage": 1,
+            "entry_ts_utc": "2026-12-24T18:30:00+00:00", "exit_ts_utc": "2026-12-24T21:10:00+00:00",
+            "ts_utc": "2026-12-24T21:10:00+00:00", "close_reason": "tp3", "gap_close": False,
+            "funding_settlements": [], "funding_missing": False, "funding_rate_bps": "1.000000",
+            "virtual_balance_after_usdt": "100.1971571337076056526833729",
+        }
+        state = json.loads(SQUEEZE_STATE)
+        state["virtual_balance_usdt"] = "100.1971571337076056526833729"
+        state["open_position"] = {
+            "executor_id": "9pQwJ2xVr6bL1sKdT8mNcE4yHfZaU3oGiR5tWj7Ae2Xk", "side": "BUY", "qty": "0.3279",
+            "entry_price": "61.00", "entry_ts": 1798150000.0, "entry_bid": "60.99", "entry_ask": "61.00",
+            "stop_loss": "0.02", "funding": [], "open_funding_usdt": "0", "funding_rate_bps": "1.000000",
+        }
+        events = SQUEEZE_EVENTS + (
+            b'{"kind": "entry", "bar_ts": 1798137000.0, "side": "SELL", "price": "60.79", "qty": "0.3290"}\n'
+            b'{"kind": "entry", "bar_ts": 1798150000.0, "side": "BUY", "price": "61.00", "qty": "0.3279"}\n'
+        )
+        files = dict(FakePracticeBox().files)
+        files["squeeze-breakout"] = {
+            "state.json": json.dumps(state).encode(),
+            "events.jsonl": events,
+            "trades.jsonl": (json.dumps(short) + "\n").encode(),
+        }
+        page = server.dry_run_page("squeeze-breakout", self.snapshot(box=FakePracticeBox(files=files)))
+        _, rows, notes = self.transactions(page)
+        # 18:30, 21:10 and 22:06 UTC are 2:30, 5:10 and 6:06 AM Manila. The long opened after the
+        # short closed, so it keeps the balance that close left: 100 + 0.197 = $100.20.
+        self.assertEqual(
+            rows,
+            [
+                ["Dec 25, 6:06 AM", "BUY", "$61.00", "0.3279", "$20.00", "—", "$100.20"],
+                ["Dec 25, 5:10 AM", "BUY", "$60.13", "0.3290", "$19.78", "$0.02", "$100.20"],
+                ["Dec 25, 2:30 AM", "SELL", "$60.79", "0.3290", "$20.00", "—", "$100.00"],
+            ],
+        )
+        self.assertEqual(notes[0], "2 buys · 1 sell · newest first, Manila time")
+
+    def test_values_the_run_does_not_record_show_a_dash(self):
+        # Session Breakout's runner writes no qty on its entry event; this trade row also lacks
+        # the quantity, the fees and the balance after it.
+        files = dict(FakePracticeBox().files)
+        files["amd-po3"] = {
+            "state.json": b'{"state_schema": 1, "virtual_balance_usdt": "99.75"}',
+            "events.jsonl": SQUEEZE_EVENTS
+            + b'{"kind": "entry", "bar_ts": 1798137000.0, "side": "BUY", "price": "60.80"}\n',
+            "trades.jsonl": b'{"side": "BUY", "entry_ts_utc": "2026-12-24T18:30:00+00:00", '
+            b'"exit_ts_utc": "2026-12-24T21:10:00+00:00", "entry_price": "60.80", "exit_price": "60.12", '
+            b'"net_pnl_usdt": "-0.25"}\n',
+        }
+        page = server.dry_run_page("amd-po3", self.snapshot(box=FakePracticeBox(files=files)))
+        _, rows, _ = self.transactions(page)
+        # The entry keeps the start balance, 99.75 less the trade's -0.25 net P&L.
+        self.assertEqual(
+            rows,
+            [
+                ["Dec 25, 5:10 AM", "SELL", "$60.12", "—", "—", "—", "—"],
+                ["Dec 25, 2:30 AM", "BUY", "$60.80", "—", "—", "—", "$100.00"],
+            ],
+        )
+
+    def test_every_tab_has_a_paper_transactions_table_and_says_when_it_has_no_rows(self):
+        snapshot = self.snapshot()
+        expected = {
+            "session-breakout": None,
+            "squeeze-breakout": "No paper trades yet",
+            "amd-po3": "No paper trades yet",
+            "adaptive-volatility-trend": "No paper trades yet",
+            "kalman-supertrend": "No paper trades yet",
+        }
+        for slug, empty in expected.items():
+            with self.subTest(slug=slug):
+                parser = parse_btc(server.dry_run_page(slug, snapshot))
+                self.assertEqual(btc_text(parser, "h3", anc_cls="dry-tx"), ["Transactions"])
+                self.assertEqual(btc_text(parser, "span", cls="chip-paper", anc_cls="dry-tx"), ["Paper"])
+                self.assertEqual(btc_text(parser, "p", cls="tx-empty", anc_cls="dry-tx"), [empty] if empty else [])
+        page = server.dry_run_page("session-breakout", self.snapshot(box=FakePracticeBox(fail_pulls=True)))
+        self.assertEqual(
+            btc_text(parse_btc(page), "p", cls="tx-empty", anc_cls="dry-tx"), ["Paper trades unavailable right now"]
+        )
 
 
 if __name__ == "__main__":
