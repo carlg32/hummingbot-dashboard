@@ -391,6 +391,12 @@ PERP_SCANNER_REFRESH_S = 120
 # Profit and positions reads the perp runs' summaries and the bots' own trade files, read only.
 PERP_POSITIONS_PATH = "/perps-xemm/positions"
 PERP_POSITIONS_NAME = "Profit and positions"
+LEFTOVERS_NAME = "Leftovers"
+SPOT_XEMM_CHIPS = (("Scanner", SPOT_SCANNER_PATH), (LEFTOVERS_NAME, LEFTOVERS_PATH), ("Runs", RUNS_PATH))
+PERP_XEMM_CHIPS = (("Scanner", PERP_SCANNER_PATH), (PERP_POSITIONS_NAME, PERP_POSITIONS_PATH))
+# Each of these type pages leads with chips to its own pages, and its header keeps no bot count,
+# P&L or wallet line; the owner asked for both on Spot XEMM and Perps XEMM alone.
+CHIP_PAGES = {"spot-xemm": SPOT_XEMM_CHIPS, "perps-xemm": PERP_XEMM_CHIPS}
 # A leftover is often closed by a separate close script, which keeps its own trade file named
 # conf_perp_close_<...>.sqlite in the same container's data folder.
 PERP_CLOSE_FILE_RE = re.compile(r"^conf_perp_close_[A-Za-z0-9_.-]*\.sqlite$")
@@ -4695,11 +4701,18 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
   margin-top: 18px; padding: 12px 16px; border: 1px dashed var(--line);
   border-radius: 12px; color: var(--soft); text-decoration: none; font-size: 13.5px;
 }
-.leftover-link { flex-wrap: wrap; margin: 0; }
-.sx-link { flex-wrap: wrap; margin: 0 0 22px; }
-.runs-link { flex-wrap: wrap; margin: 10px 0 24px; }
-.px-link { flex-wrap: wrap; margin: 0 0 10px; }
-.pp-link { flex-wrap: wrap; margin: 0 0 24px; }
+/* Filled squared buttons with an arrow, so they never read as the outlined pill tabs above them. */
+.page-chips { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 16px; }
+.page-chip {
+  display: inline-flex; align-items: center; gap: 8px; padding: 9px 14px 9px 16px;
+  border: 1px solid color-mix(in srgb, var(--xemm) 55%, var(--line)); border-radius: 10px;
+  background: color-mix(in srgb, var(--xemm) 14%, var(--card)); box-shadow: var(--shadow);
+  color: var(--ink); text-decoration: none; font-size: 14px; font-weight: 650;
+}
+.page-chip span { color: var(--xemm); }
+.page-chip:hover { background: color-mix(in srgb, var(--xemm) 26%, var(--card)); border-color: var(--xemm); }
+.page-chip:focus-visible { outline: 2px solid var(--xemm); outline-offset: 2px; }
+.page-chips + .dash-cards { margin-top: 0; }
 .unlabeled-strip:hover { color: var(--ink); border-color: var(--muted); }
 .unlabeled-strip .open { white-space: nowrap; color: var(--muted); }
 .type-summary { margin-top: 4px; font-size: 14px; color: var(--soft); }
@@ -6680,13 +6693,19 @@ def held_time(since: Decimal | None, now: datetime, frozen: Decimal | None = Non
     return f"{hours} h" if hours < 72 else f"{hours // 24} d"
 
 
+def inventory_warning(inventory: dict, now: datetime) -> str:
+    """A warning once the tracker has missed three cycles, else nothing."""
+    seconds = (now - inventory["updated"]).total_seconds()
+    if seconds <= INVENTORY_STALE_SECONDS:
+        return ""
+    age = html.escape(format_age(seconds))
+    return f'<p class="problem">Old numbers: the leftover tracker last ran {age}. Prices may have moved since.</p>'
+
+
 def inventory_age(inventory: dict, now: datetime) -> str:
     """When the tracker last ran, as a warning once it has missed three cycles."""
-    seconds = (now - inventory["updated"]).total_seconds()
-    age = html.escape(format_age(seconds))
-    if seconds > INVENTORY_STALE_SECONDS:
-        return f'<p class="problem">Old numbers: the leftover tracker last ran {age}. Prices may have moved since.</p>'
-    return f'<p class="acct">Leftover tracker updated {age}</p>'
+    age = html.escape(format_age((now - inventory["updated"]).total_seconds()))
+    return inventory_warning(inventory, now) or f'<p class="acct">Leftover tracker updated {age}</p>'
 
 
 def leftover_split(inventory: dict) -> tuple[Decimal, Decimal] | None:
@@ -6750,15 +6769,6 @@ def run_venue_name(venue: str) -> str:
     if key in {"gate_io", "gate"}:
         return "Gate"
     return venue_name(key)
-
-
-def runs_link() -> str:
-    """The strip under the leftovers strip on Spot XEMM that opens the Runs page."""
-    return (
-        f'<a class="unlabeled-strip runs-link" href="{RUNS_PATH}">'
-        "<span>Every reviewed Spot XEMM run in one table, with net P&amp;L, pair, venues and volume.</span>"
-        '<span class="open">Runs &rsaquo;</span></a>'
-    )
 
 
 def load_spot_xemm_runs() -> list[dict]:
@@ -6848,18 +6858,24 @@ def runs_page(runs: list[dict], inventory: dict | None = None, now: datetime | N
     )
 
 
-def leftover_summary(inventory: dict | None, now: datetime | None = None) -> str:
-    """The block above the Spot XEMM cards: four tiles and the way to the full page."""
-    link = '<span class="open">Open profit and leftovers &rsaquo;</span></a>'
-    strip = f'<a class="unlabeled-strip leftover-link" href="{LEFTOVERS_PATH}">'
-    if inventory is None:
-        return f"{strip}<span>Leftover coin numbers are not available right now.</span>{link}"
-    return (
-        '<section aria-label="Profit and leftovers"><h2 class="pnl-heading">Profit and leftovers</h2>'
-        f"{inventory_age(inventory, now or datetime.now(timezone.utc))}{leftover_tiles(inventory)}"
-        f"{strip}<span>All Spot XEMM runs on file, leftover coins included. "
-        f"The P&amp;L at the top covers only each bot's latest run.</span>{link}</section>"
+def page_chips(slug: str) -> str:
+    """The row of links to a bot type's own pages, set directly above its top cards."""
+    links = "".join(
+        f'<a class="page-chip" href="{path}">{html.escape(name)}<span aria-hidden="true">&rarr;</span></a>'
+        for name, path in CHIP_PAGES[slug]
     )
+    label = html.escape(f"{BOT_TYPE_NAMES[slug]} pages")
+    return f'<nav class="page-chips" aria-label="{label}">{links}</nav>'
+
+
+def leftover_summary(inventory: dict | None, now: datetime | None = None) -> str:
+    """The block above the Spot XEMM cards: a warning when the tracker's numbers are old or
+    missing, then the page chips, then the four tiles."""
+    chips = page_chips(SPOT_XEMM_SLUG)
+    if inventory is None:
+        return f'<p class="problem">Leftover coin numbers are not available right now.</p>{chips}'
+    warning = inventory_warning(inventory, now or datetime.now(timezone.utc))
+    return f"{warning}{chips}{leftover_tiles(inventory)}"
 
 
 RUNS_CSS = """
@@ -7134,7 +7150,7 @@ def axis_dollars(value: Decimal) -> str:
 def leftovers_body(inventory: dict | None, now: datetime | None = None) -> str:
     now = now or datetime.now(timezone.utc)
     head = (
-        '<header class="head"><div><h1>Profit and leftovers</h1>'
+        f'<header class="head"><div><h1>{LEFTOVERS_NAME}</h1>'
         "<p>Read only. All Spot XEMM runs on file. It refreshes every 10 minutes.</p>"
         '<p class="acct"><a href="/spot-xemm">&lsaquo; Back to Spot XEMM</a></p>'
     )
@@ -7170,7 +7186,7 @@ def leftovers_body(inventory: dict | None, now: datetime | None = None) -> str:
 def leftovers_page(inventory: dict | None, now: datetime | None = None) -> bytes:
     """Spot XEMM's trading profit next to what its leftover coins earned or lost."""
     return document(
-        "Profit and leftovers · Hummingbot",
+        f"{LEFTOVERS_NAME} · Hummingbot",
         "bots",
         leftovers_body(inventory, now),
         tabs=type_tabs("spot-xemm"),
@@ -7441,25 +7457,6 @@ def scanner_limit(value: str, unit: str) -> str:
     number = float(value)
     amount = f"{number:,.0f}" if number == int(number) else value
     return f"${amount}" if unit == "usd" else f"{amount} bp"
-
-
-def spot_scanner_link(scan: dict, now: datetime | None = None) -> str:
-    """The strip above Profit and leftovers on Spot XEMM: the scanner's state and its page."""
-    opening = f'<a class="unlabeled-strip sx-link" href="{SPOT_SCANNER_PATH}">'
-    link = '<span class="open">Scanner &rsaquo;</span></a>'
-    if scan.get("state") != "ok":
-        return f"{opening}<span>Spot XEMM scanner &middot; not available</span>{link}"
-    summary = spot_scanner_summary(scan, now or spot_scanner_clock())
-    count = summary["clearing"]
-    routes = "1 route" if count == 1 else f"{count} routes"
-    required = f"{scan['required']:g} bp"
-    if summary["old"]:
-        state, clears = "Data too old", f"{routes} cleared the {required} required edge then"
-    else:
-        verb = "clears" if count == 1 else "clear"
-        state, clears = "Running", f"{routes} {verb} the {required} required edge now"
-    text = f"Spot XEMM scanner · {state} · last check {summary['when']}, {summary['age']} · {clears} (price gap only)"
-    return f"{opening}<span>{html.escape(text)}</span>{link}"
 
 
 def spot_scanner_status(scan: dict, summary: dict) -> str:
@@ -7809,25 +7806,6 @@ def perp_scanner_summary(scan: dict, now: datetime) -> dict:
         "leads": leads,
         "clearing": sum(1 for route in leads if route["clears"]),
     }
-
-
-def perp_scanner_link(scan: dict, now: datetime | None = None) -> str:
-    """The first strip on Perps XEMM: the scanner's state and the way to its page."""
-    opening = f'<a class="unlabeled-strip px-link" href="{PERP_SCANNER_PATH}">'
-    link = '<span class="open">Scanner &rsaquo;</span></a>'
-    if scan.get("state") != "ok":
-        return f"{opening}<span>Perps XEMM scanner &middot; not available</span>{link}"
-    summary = perp_scanner_summary(scan, now or spot_scanner_clock())
-    passing, clearing = len(summary["leads"]), summary["clearing"]
-    routes = "1 route" if passing == 1 else f"{passing} routes"
-    if summary["late"]:
-        state, tail = PERP_SCANNER_LATE, f"{routes} passed every rule then"
-    else:
-        verb, clears = ("passes" if passing == 1 else "pass"), ("clears" if clearing == 1 else "clear")
-        state = "Running"
-        tail = f"{routes} {verb} every rule, {clearing} {clears} the {scan['required']:g} bp required edge"
-    text = f"Perps XEMM scanner · {state} · last scan {summary['when']}, {summary['age']} · {tail}"
-    return f"{opening}<span>{html.escape(text)}</span>{link}"
 
 
 def perp_scanner_status(scan: dict, summary: dict) -> str:
@@ -8792,27 +8770,6 @@ def perp_positions_page(book: dict, now: datetime | None = None) -> bytes:
     )
 
 
-def perp_positions_link(book: dict) -> str:
-    """The strip under the scanner strip on Perps XEMM: the real total and what is open."""
-    opening = f'<a class="unlabeled-strip pp-link" href="{PERP_POSITIONS_PATH}">'
-    link = '<span class="open">Profit and positions &rsaquo;</span></a>'
-    if book.get("state") != "ok":
-        return f"{opening}<span>Profit and positions &middot; not available</span>{link}"
-    closed = [trade for trade in book["trades"] if trade["total"] is not None]
-    total = sum((trade["total"] for trade in closed), Decimal(0))
-    noun = "trade" if len(closed) == 1 else "trades"
-    if book["open"]:
-        unhedged = sum((perp_unhedged(group["legs"]) for group in book["open"]), Decimal(0))
-        count = len(book["open"])
-        held = f"{count} {'coin' if count == 1 else 'coins'} open in the trade records, {money(unhedged)} unhedged"
-    else:
-        held = "nothing open in the trade records"
-    text = (
-        f"Profit and positions · real total {money(total, signed=True)} over {len(closed)} closed {noun} · {held}"
-    )
-    return f"{opening}<span>{html.escape(text)}</span>{link}"
-
-
 PERP_POSITIONS_CSS = """
 .pp-tiles { grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); margin-bottom: 8px; }
 /* The subgrid keeps the values of one row level when a label wraps to two lines. */
@@ -8866,15 +8823,17 @@ def type_body(
         summary = f"{bot_count_text(len(type_rows))} &middot; P&amp;L {html.escape(money(total, signed=True))}"
     else:
         summary = "0 bots &middot; P&amp;L &mdash;"
+    chips_page = slug in CHIP_PAGES
     body = [f'<header class="head"><div><h1>{html.escape(name)}</h1>']
     body.append("<p>Read only. This page cannot trade, start, or stop a bot. It refreshes every 10 minutes.</p>")
-    body.append(f'<p class="type-summary">{summary}</p>')
+    if not chips_page:
+        body.append(f'<p class="type-summary">{summary}</p>')
     if skipped:
         body.append(f'<p class="type-skip">{html.escape(skipped_note(skipped))}</p>')
     age = data_age_caption(built_at)
     if age:
         body.append(f'<p class="acct">{html.escape(age)}</p>')
-    if rows and wallet:
+    if rows and wallet and not chips_page:
         body.append(f'<p class="acct">{html.escape(wallet)}</p>')
     body.append("</div></header>")
     if problem:
@@ -12807,10 +12766,10 @@ def serve_type(slug: str) -> bytes:
             tabs=type_tabs(slug),
         )
     top = ""
-    if slug == "spot-xemm":
-        top = spot_scanner_link(load_spot_scanner()) + leftover_summary(load_inventory()) + runs_link()
-    elif slug == "perps-xemm":
-        top = perp_scanner_link(load_perp_scanner()) + perp_positions_link(load_perp_book())
+    if slug == SPOT_XEMM_SLUG:
+        top = leftover_summary(load_inventory())
+    elif slug in CHIP_PAGES:
+        top = page_chips(slug)
     return type_page(slug, rows or [], problem, built_at=built_at, top=top)
 
 

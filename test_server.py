@@ -5363,8 +5363,28 @@ class LeftoversTest(unittest.TestCase):
         sent = []
         direct_handler("/spot-xemm/leftovers", sent.append).do_GET()
         page = sent[0].decode()
-        self.assertIn("<h1>Profit and leftovers</h1>", page)
+        self.assertIn("<title>Leftovers · Hummingbot</title>", page)
+        self.assertIn("<h1>Leftovers</h1>", page)
         self.assertIn('<a href="/spot-xemm" aria-label="Spot XEMM" aria-current="page">', page)
+
+    def test_spot_xemm_warns_above_the_chips_only_when_tracker_numbers_are_old_or_missing(self):
+        """The owner's ask: drop the Profit and leftovers heading and the tracker's age line from
+        Spot XEMM, but keep the warning when its numbers are old or failed to load."""
+        inventory = server.parse_inventory(tracker_file())
+        fresh = server.leftover_summary(inventory, TRACKER_NOW)
+        self.assertTrue(fresh.startswith('<nav class="page-chips"'))
+        self.assertNotIn("Leftover tracker", fresh)
+        old = server.leftover_summary(inventory, TRACKER_NOW + timedelta(hours=3))
+        self.assertTrue(
+            old.startswith(
+                '<p class="problem">Old numbers: the leftover tracker last ran 3h ago. Prices may have moved since.</p>'
+                '<nav class="page-chips"'
+            )
+        )
+        self.assertEqual(
+            server.leftover_summary(None),
+            '<p class="problem">Leftover coin numbers are not available right now.</p>' + chip_row(fresh),
+        )
 
     def test_tiles_and_link_appear_on_spot_xemm_only(self):
         self.files(json.dumps(tracker_file()))
@@ -5564,7 +5584,8 @@ class SpotXemmRunsTest(unittest.TestCase):
         self.assertNotIn('<section class="dash-tile"', page)
         self.assertEqual(len(parse_runs_table(page).rows), 1)
 
-    def test_runs_link_sits_below_leftovers_strip_on_spot_xemm_only(self):
+    def test_each_spot_xemm_chip_opens_its_page_and_the_runs_chip_is_on_spot_xemm_only(self):
+        """The owner's ask: the Scanner, Leftovers and Runs chips lead to their pages."""
         state = {
             "dashboard": {
                 "rows": [make_row("hb1", style="Spot XEMM", script="run.yml")],
@@ -5572,26 +5593,29 @@ class SpotXemmRunsTest(unittest.TestCase):
             }
         }
         inventory = server.parse_inventory(tracker_file())
-        for available, marker in ((None, "not available right now"), (inventory, "Real total")):
-            with self.subTest(available=available is not None):
-                with mock.patch.object(server, "PAGE_STATE", state), mock.patch.object(
-                    server, "schedule_page_refresh"
-                ), mock.patch.object(server, "load_inventory", return_value=available):
-                    spot = server.serve_type("spot-xemm").decode()
-                    perps = server.serve_type("perps-xemm").decode()
-                self.assertIn(marker, spot)
-                self.assertIn('href="/spot-xemm/leftovers"', spot)
-                self.assertIn('href="/spot-xemm/runs"', spot)
-                self.assertLess(spot.index("leftover-link"), spot.index("runs-link"))
-                self.assertLess(spot.index("runs-link"), spot.index('<div class="grid">'))
-                self.assertIn(
-                    "Every reviewed Spot XEMM run in one table, with net P&amp;L, pair, venues and volume.",
-                    spot,
-                )
-                self.assertIn("Runs &rsaquo;", spot)
-                self.assertIn(".runs-link { flex-wrap: wrap; margin: 10px 0 24px; }", spot)
-                self.assertNotIn("/spot-xemm/runs", perps)
-                self.assertNotIn('class="unlabeled-strip runs-link"', perps)
+        inventory["history"] = server.parse_inventory_history(HISTORY_TEXT)
+        missing = self.runs.parent / "corridors.json"
+        with mock.patch.object(server, "PAGE_STATE", state), mock.patch.object(
+            server, "schedule_page_refresh"
+        ), mock.patch.object(server, "load_inventory", return_value=inventory), mock.patch.object(
+            server, "SPOT_SCANNER_FILE", missing
+        ):
+            spot = server.serve_type("spot-xemm").decode()
+            perps = server.serve_type("perps-xemm").decode()
+            opened = {}
+            for _words, href in chip_links(chip_row(spot)):
+                sent = []
+                direct_handler(href, sent.append).do_GET()
+                opened[href] = re.search(r"<h1>([^<]+)</h1>", sent[0].decode()).group(1)
+        self.assertEqual(
+            opened,
+            {
+                server.SPOT_SCANNER_PATH: server.SPOT_SCANNER_NAME,
+                server.LEFTOVERS_PATH: server.LEFTOVERS_NAME,
+                server.RUNS_PATH: "Runs",
+            },
+        )
+        self.assertNotIn("/spot-xemm/runs", perps)
 
 
 # Nine corridors copied unchanged from the scanner's corridors.json of Dec 25, 12:32 PM Manila, with
@@ -5674,9 +5698,9 @@ def spot_scanner_table(page, table_class):
 
 
 class SpotXemmScannerTest(unittest.TestCase):
-    """The owner's ask: a Scanner strip above Profit and leftovers on Spot XEMM, with the scanner's
-    state, last check and routes clearing the required edge, and a read-only /spot-xemm/scanner
-    page built from the Spot XEMM scanner's corridors.json alone."""
+    """The owner's asks: a read-only /spot-xemm/scanner page built from the Spot XEMM scanner's
+    corridors.json alone; and, later, Scanner, Leftovers and Runs as chips in one row directly
+    above the top cards on Spot XEMM, with no description or status text beside them."""
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -5713,58 +5737,43 @@ class SpotXemmScannerTest(unittest.TestCase):
         ), mock.patch.object(server, "load_inventory", return_value=inventory):
             return server.serve_type("spot-xemm").decode(), server.serve_type("perps-xemm").decode()
 
-    def strip_text(self, page):
-        start = page.index('<a class="unlabeled-strip sx-link"')
-        return visible_text(page[start:page.index("</a>", start)])
-
-    def test_strip_sits_directly_above_profit_and_leftovers_with_the_live_summary(self):
+    def test_chips_sit_in_one_row_directly_above_the_tiles(self):
         self.write()
-        inventory = server.parse_inventory(tracker_file())
-        inventory["history"] = []
-        for available, after in (
-            (inventory, '<section aria-label="Profit and leftovers">'),
-            (None, '<a class="unlabeled-strip leftover-link"'),
-        ):
-            with self.subTest(leftovers=available is not None):
-                spot, perps = self.spot_xemm(available)
-                self.assertEqual(
-                    self.strip_text(spot),
-                    "Spot XEMM scanner · Running · last check Dec 25, 12:32 PM, 2 min ago · "
-                    "2 routes clear the 120 bp required edge now (price gap only) Scanner ›",
-                )
-                self.assertIn('href="/spot-xemm/scanner"', spot)
-                strip_end = spot.index("</a>", spot.index('<a class="unlabeled-strip sx-link"'))
-                self.assertEqual(spot.index(after), strip_end + len("</a>"))
-                self.assertNotIn("/spot-xemm/scanner", perps)
+        ran = datetime.now(timezone.utc) - timedelta(minutes=10)
+        inventory = server.parse_inventory(tracker_file(updated_utc=f"{ran:%Y-%m-%dT%H:%M:%SZ}"))
+        spot, perps = self.spot_xemm(inventory)
+        row = chip_row(spot)
+        self.assertEqual(
+            chip_links(row),
+            [("Scanner →", "/spot-xemm/scanner"), ("Leftovers →", "/spot-xemm/leftovers"), ("Runs →", "/spot-xemm/runs")],
+        )
+        self.assertIn(f"</header>{row}" + '<div class="dash-cards lo-tiles">', spot)
+        self.assertEqual(spot.count('class="page-chip"'), 3)
+        self.assertNotIn('href="/spot-xemm/', perps)
 
-    def test_strip_still_shows_the_link_with_not_available_when_the_file_cannot_be_read(self):
+    def test_chips_carry_no_scanner_state_whatever_its_file_holds(self):
         cases = {
+            "running": self.write,
+            "too old": lambda: (self.write(), self.at(SPOT_SCANNER_ASOF + timedelta(minutes=11))),
             "missing": lambda: None,
             "half-written": lambda: self.write(SPOT_SCANNER_JSON.encode()[: len(SPOT_SCANNER_JSON) // 2]),
-            "without required edge": lambda: self.write_changed(lambda body: body["settings"].pop("required_edge_bps")),
         }
+        rows = []
         for name, make in cases.items():
             with self.subTest(name):
                 self.path.unlink(missing_ok=True)
                 make()
                 spot, _perps = self.spot_xemm()
-                self.assertEqual(self.strip_text(spot), "Spot XEMM scanner · not available Scanner ›")
-                self.assertIn('<a class="unlabeled-strip sx-link" href="/spot-xemm/scanner">', spot)
+                rows.append(chip_row(spot))
+                self.assertNotIn("Spot XEMM scanner", visible_text(spot))
+        self.assertEqual(rows, [rows[0]] * len(cases))
 
     def test_a_check_older_than_10_minutes_reads_data_too_old(self):
         self.write()
         self.at(SPOT_SCANNER_ASOF + timedelta(minutes=10))
-        spot, _perps = self.spot_xemm()
-        self.assertIn("Running · last check Dec 25, 12:32 PM, 10 min ago", self.strip_text(spot))
         self.assertIn('<dd class="ok">Running</dd>', self.page())
 
         self.at(SPOT_SCANNER_ASOF + timedelta(minutes=10, seconds=1))
-        spot, _perps = self.spot_xemm()
-        self.assertEqual(
-            self.strip_text(spot),
-            "Spot XEMM scanner · Data too old · last check Dec 25, 12:32 PM, 10 min ago · "
-            "2 routes cleared the 120 bp required edge then (price gap only) Scanner ›",
-        )
         page = self.page()
         self.assertIn('<dd class="bad">Data too old</dd>', page)
         self.assertIn(
@@ -5808,8 +5817,6 @@ class SpotXemmScannerTest(unittest.TestCase):
              "Does not clear 57.0 bp below"],
         )
         self.assertIn("The required edge, 140 bp (1.4%), comes from the scanner's own settings.", visible_text(page))
-        spot, _perps = self.spot_xemm()
-        self.assertIn("2 routes clear the 140 bp required edge now", self.strip_text(spot))
 
     def test_measured_routes_that_did_not_pass_sit_in_a_closed_section_with_plain_reasons(self):
         self.write()
@@ -5988,9 +5995,10 @@ def perp_table(page, table_class):
 
 
 class PerpsXemmScannerTest(unittest.TestCase):
-    """Captain's ask: /perps-xemm gets a Scanner strip and, right under it, a Profit and positions
-    strip in the Spot XEMM style, and /perps-xemm/scanner is a read-only page built from the perp
-    scanner's corridors.json alone, which says Scanner stopped or late after 10 minutes."""
+    """Captain's asks: /perps-xemm/scanner is a read-only page built from the perp scanner's
+    corridors.json alone, which says Scanner stopped or late after 10 minutes; and, later,
+    /perps-xemm leads with Scanner and Profit and positions chips where Spot XEMM has its chips,
+    with no description or status text beside them."""
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -6029,51 +6037,43 @@ class PerpsXemmScannerTest(unittest.TestCase):
         ), mock.patch.object(server, "load_inventory", return_value=None):
             return server.serve_type("perps-xemm").decode(), server.serve_type("spot-xemm").decode()
 
-    def strip_text(self, page):
-        start = page.index('<a class="unlabeled-strip px-link"')
-        return visible_text(page[start:page.index("</a>", start)])
-
-    def test_scanner_strip_comes_first_and_profit_and_positions_sits_right_under_it(self):
+    def test_scanner_and_profit_and_positions_chips_lead_the_page_above_the_bot_cards(self):
         self.write()
         perps, spot = self.perps_xemm()
+        row = chip_row(perps)
         self.assertEqual(
-            self.strip_text(perps),
-            "Perps XEMM scanner · Running · last scan Dec 25, 1:01 PM, 2 min ago · "
-            "7 routes pass every rule, 5 clear the 19 bp required edge Scanner ›",
+            chip_links(row),
+            [("Scanner →", "/perps-xemm/scanner"), ("Profit and positions →", "/perps-xemm/positions")],
         )
-        start = perps.index('<a class="unlabeled-strip px-link" href="/perps-xemm/scanner">')
-        self.assertEqual(perps.index('<a class="unlabeled-strip'), start)
-        strip_end = perps.index("</a>", start) + len("</a>")
-        self.assertEqual(perps.index('<a class="unlabeled-strip pp-link" href="/perps-xemm/positions">'), strip_end)
+        self.assertIn(f"</header>{row}" + '<div class="grid">', perps)
         self.assertNotIn("/perps-xemm/scanner", spot)
         self.assertNotIn("/perps-xemm/positions", spot)
 
-    def test_strip_still_shows_the_link_with_not_available_when_the_file_cannot_be_read(self):
-        for name, make in {
+    def test_chips_carry_no_scanner_or_positions_state_whatever_the_scanner_file_holds(self):
+        cases = {
+            "running": self.write,
+            "late": lambda: (self.write(), self.at(PERP_SCANNER_ASOF + timedelta(minutes=11))),
             "missing": lambda: None,
             "half-written": lambda: self.write(PERP_SCANNER_JSON.encode()[: len(PERP_SCANNER_JSON) // 2]),
-            "without required edge": lambda: self.write_changed(lambda body: body["settings"].pop("required_edge_bps")),
-        }.items():
+        }
+        rows = []
+        for name, make in cases.items():
             with self.subTest(name):
                 self.path.unlink(missing_ok=True)
                 make()
                 perps, _spot = self.perps_xemm()
-                self.assertEqual(self.strip_text(perps), "Perps XEMM scanner · not available Scanner ›")
+                rows.append(chip_row(perps))
+                text = visible_text(perps)
+                self.assertNotIn("Perps XEMM scanner", text)
+                self.assertNotIn("real total", text)
+        self.assertEqual(rows, [rows[0]] * len(cases))
 
     def test_a_scan_older_than_10_minutes_reads_scanner_stopped_or_late_with_its_time(self):
         self.write()
         self.at(PERP_SCANNER_ASOF + timedelta(minutes=10))
-        perps, _spot = self.perps_xemm()
-        self.assertIn("Running · last scan Dec 25, 1:01 PM, 10 min ago", self.strip_text(perps))
         self.assertIn('<dd class="ok">Running</dd>', self.page())
 
         self.at(PERP_SCANNER_ASOF + timedelta(minutes=10, seconds=1))
-        perps, _spot = self.perps_xemm()
-        self.assertEqual(
-            self.strip_text(perps),
-            "Perps XEMM scanner · Scanner stopped or late · last scan Dec 25, 1:01 PM, 10 min ago · "
-            "7 routes passed every rule then Scanner ›",
-        )
         page = self.page()
         self.assertIn('<dd class="bad">Scanner stopped or late</dd>', page)
         self.assertIn(
@@ -6114,8 +6114,6 @@ class PerpsXemmScannerTest(unittest.TestCase):
              "Does not clear 71.7 bp below", "Does not clear 83.5 bp below", "Does not clear 93.5 bp below"],
         )
         self.assertIn("The required edge, 100 bp (1%), comes from the scanner's own settings.", visible_text(page))
-        perps, _spot = self.perps_xemm()
-        self.assertIn("7 routes pass every rule, 3 clear the 100 bp required edge", self.strip_text(perps))
 
     def test_funding_is_shown_as_paid_or_received_and_not_subtracted_from_the_edge(self):
         self.write()
@@ -6416,13 +6414,6 @@ class PerpPositionsTest(unittest.TestCase):
     def trade(self, book, coin, run):
         return next(trade for trade in book["trades"] if trade["coin"] == coin and trade["runs"][0]["run"] == run)
 
-    def strip_text(self):
-        state = {"dashboard": {"rows": [], "problem": "", "built_at": None}}
-        with mock.patch.object(server, "PAGE_STATE", state), mock.patch.object(server, "schedule_page_refresh"):
-            page = server.serve_type("perps-xemm").decode()
-        start = page.index('<a class="unlabeled-strip pp-link" href="/perps-xemm/positions">')
-        return visible_text(page[start:page.index("</a>", start)])
-
     def test_jellyjelly_short_left_on_binance_is_closed_later_at_its_recomputed_real_total(self):
         # OKX bought 700 at 0.02440 and sold them at 0.02438 (100), 0.02437 (500) and 0.02435 (100):
         #   100 x -0.00002 + 500 x -0.00003 + 100 x -0.00005 = -0.022.
@@ -6561,11 +6552,6 @@ class PerpPositionsTest(unittest.TestCase):
                 "Dec 23, 12:51 AM · STRN Run 3 · hb4 · −$0.1626, total −$0.6563",
             ],
         )
-        self.assertEqual(
-            self.strip_text(),
-            "Profit and positions · real total −$0.6563 over 4 closed trades · nothing open in the trade records "
-            "Profit and positions ›",
-        )
 
     def test_without_its_close_file_the_jellyjelly_short_shows_open_from_trade_records_only(self):
         (self.roots["hb4"] / "data" / "conf_perp_close_binance_jellyjelly_once.sqlite").unlink()
@@ -6602,11 +6588,6 @@ class PerpPositionsTest(unittest.TestCase):
             "Unhedged now $ $17.63 From trade records, not confirmed on the exchange",
         )
         self.assertIn("The tiles count 3 closed trades from 7 recorded runs. 1 still open is left out until it closes.", text)
-        self.assertEqual(
-            self.strip_text(),
-            "Profit and positions · real total −$0.2232 over 3 closed trades · 1 coin open in the trade records, "
-            "$17.63 unhedged Profit and positions ›",
-        )
 
     def test_a_bot_whose_trade_file_cannot_be_read_is_named_and_left_out(self):
         (self.roots["hb1"] / "data" / "conf_perp_xemm_bnb_grvt_lighter.sqlite").write_bytes(b"not a database")
@@ -6704,12 +6685,10 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         self.assertEqual([card["container"] for card in perps.cards], ["hb1"])
         self.assertEqual(perps.standby_names, [])
         self.assertEqual(clean(perps_shell.heading), "Perps XEMM")
-        self.assertEqual(clean(perps_shell.summary), "1 bot \u00b7 P&L $0.0000")
         self.assertEqual(
             [(item["href"], item["label"], item["current"], item["has_svg"]) for item in perps_shell.nav],
             expected_nav("Bots"),
         )
-        self.assertIn(WALLET, perps_html.decode())
 
         spot = parse_type("spot-xemm", rows)
         spot_shell = parse_shell(server.type_page("spot-xemm", rows, ""))
@@ -6718,7 +6697,6 @@ class DashboardAndTypePagesTest(unittest.TestCase):
             ["hb2", "hb3", "hummingbot"],
         )
         self.assertEqual(clean(spot_shell.heading), "Spot XEMM")
-        self.assertEqual(clean(spot_shell.summary), "3 bots \u00b7 P&L +$0.4846")
         self.assertEqual(
             [(item["href"], item["label"], item["current"]) for item in spot_shell.tabs],
             expected_tabs("spot-xemm"),
@@ -6732,11 +6710,13 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         ):
             with self.subTest(slug=slug):
                 parser = parse_type(slug, rows)
-                shell = parse_shell(server.type_page(slug, rows, ""))
+                markup = server.type_page(slug, rows, "")
+                shell = parse_shell(markup)
                 self.assertEqual(parser.cards, [])
                 self.assertEqual(parser.standby_names, [])
                 self.assertEqual(clean(shell.heading), name)
                 self.assertEqual(clean(shell.summary), "0 bots \u00b7 P&L \u2014")
+                self.assertIn(WALLET, markup.decode())
                 self.assertIn("No bot carries this type", clean(shell.empty_type))
                 self.assertIn(server.LABELS_PATH.as_posix(), shell.empty_type)
                 self.assertTrue(any(tab["current"] and tab["href"] == f"/{slug}" for tab in shell.tabs))
@@ -6748,6 +6728,22 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         self.assertEqual(clean(unlabeled_shell.heading), "Unlabeled")
         self.assertTrue(unlabeled_shell.nav[1]["current"])
         self.assertFalse(any(tab["current"] for tab in unlabeled_shell.tabs))
+
+    def test_spot_and_perps_xemm_headers_keep_no_bot_count_pnl_or_wallet_line(self):
+        """The owner's ask: remove the bot count with P&L and the wallet line from Spot XEMM and
+        Perps XEMM, keeping the page's age and any load warning."""
+        problem = "Bot data could not be refreshed."
+        for slug, name in (("spot-xemm", "Spot XEMM"), ("perps-xemm", "Perps XEMM")):
+            with self.subTest(slug=slug):
+                page = server.type_page(slug, DASHBOARD_ROWS, problem, built_at=time.monotonic() - 90).decode()
+                header = page[page.index('<header class="head">'):page.index("</header>")]
+                self.assertEqual(
+                    visible_text(header),
+                    f"{name} Read only. This page cannot trade, start, or stop a bot. It refreshes every 10 minutes. "
+                    "Updated 1 min ago",
+                )
+                self.assertIn(f"</header><p class='problem'>{problem}</p>", page)
+                self.assertNotIn(WALLET, page)
 
     def test_each_type_lists_only_its_own_standby_bots(self):
         rows = [
@@ -6783,6 +6779,11 @@ class DashboardAndTypePagesTest(unittest.TestCase):
                 "hb9", style="Spot XEMM", script="h.py",
                 trading={"state": "summary", "run": 3, "pnl": None},
             ),
+            make_row("hb10", style="Arbitrage", script="i.py", trading=summary_trading(Decimal("0.1000"))),
+            make_row(
+                "hb11", style="Arbitrage", script="j.py",
+                trading={"state": "summary", "run": 4, "pnl": None},
+            ),
         ]
         dash = parse_dashboard(server.page(rows, []))
         tiles = {tile["type"]: tile for tile in dash.tiles}
@@ -6793,11 +6794,13 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         self.assertEqual(clean(tiles["spot-xemm"]["meta"]), "4 bots")
         self.assertEqual(clean(tiles["spot-xemm"]["note"]), "1 run not read, left out")
 
+        arbitrage_shell = parse_shell(server.type_page("arbitrage", rows, ""))
+        self.assertEqual(clean(arbitrage_shell.summary), "2 bots \u00b7 P&L +$0.1000")
+        self.assertEqual(clean(arbitrage_shell.type_skip), "1 run not read, left out")
+        # Spot and Perps XEMM drop the P&L line but keep the warning that runs were not read.
         perps_shell = parse_shell(server.type_page("perps-xemm", rows, ""))
-        self.assertEqual(clean(perps_shell.summary), "4 bots \u00b7 P&L +$0.2500")
         self.assertEqual(clean(perps_shell.type_skip), "2 runs not read, left out")
         spot_shell = parse_shell(server.type_page("spot-xemm", rows, ""))
-        self.assertEqual(clean(spot_shell.summary), "4 bots \u00b7 P&L +$0.4846")
         self.assertEqual(clean(spot_shell.type_skip), "1 run not read, left out")
 
     def test_style_matching_ignores_case_and_directional_reads_perps_directional(self):
@@ -8183,6 +8186,20 @@ def section_text(markup, label):
     start = markup.index(f'aria-label="{label}"')
     end = markup.index("</section>", start)
     return visible_text(markup[markup.rindex("<", 0, start):end])
+
+
+def chip_row(page):
+    """A type page's row of page chips, from its <nav> to its </nav>."""
+    start = page.index('<nav class="page-chips"')
+    return page[start:page.index("</nav>", start) + len("</nav>")]
+
+
+def chip_links(row):
+    """Each chip's visible words and where it leads, in order."""
+    return [
+        (visible_text(words), href)
+        for href, words in re.findall(r'<a class="page-chip" href="([^"]+)">(.*?)</a>', row)
+    ]
 
 
 class DryRunsTest(unittest.TestCase):
