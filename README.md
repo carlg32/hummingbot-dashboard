@@ -9,7 +9,7 @@ A left rail of large icons (a top bar on a phone) switches between six sections,
 - **Profit and leftovers** at `/spot-xemm/leftovers`, under the Spot XEMM tab: what the bots earned from trading, what the coins left over from those runs earned or lost, and the two added together. `/spot-xemm` shows the same four headline numbers above its bot cards and links here. See Leftover coins below.
 - **Spot XEMM Scanner** at `/spot-xemm/scanner`, under the Spot XEMM tab: the Spot XEMM scanner's latest check of price gaps for the same coin on two exchanges, read only. `/spot-xemm` shows a Scanner strip with its state directly above Profit and leftovers. It is a different scanner from the one under Dry Runs. See Spot XEMM Scanner below.
 - **Perps XEMM Scanner** at `/perps-xemm/scanner` and **Profit and positions** at `/perps-xemm/positions`, under the Perps XEMM tab: the perp scanner's latest scan, and each Perps XEMM trade judged by its real total with whatever it left open, both read only. `/perps-xemm` shows a Scanner strip and, right under it, a Profit and positions strip. See Perps XEMM Scanner and Profit and positions below.
-- **Dry Runs**: one flask icon, after Bots, marked current on every Dry Runs page, with six named tabs: Scanner at `/dry-runs/scanner` (the icon opens it), then Session Breakout at `/dry-runs/session-breakout`, Squeeze Breakout at `/dry-runs/squeeze-breakout`, AMD Po3 at `/dry-runs/amd-po3`, Adaptive Volatility Trend at `/dry-runs/adaptive-volatility-trend` and Kalman SuperTrend Sentinel at `/dry-runs/kalman-supertrend`. Scanner shows the planned scanner's status, coin grid, progress and signals, and says Scanner not started yet until its files exist; each other page shows one paper run's full-width card, read only. See Dry Runs below.
+- **Dry Runs**: one flask icon, after Bots, marked current on every Dry Runs page, with six named tabs: Scanner at `/dry-runs/scanner` (the icon opens it), then Session Breakout at `/dry-runs/session-breakout`, Squeeze Breakout at `/dry-runs/squeeze-breakout`, AMD Po3 at `/dry-runs/amd-po3`, Adaptive Volatility Trend at `/dry-runs/adaptive-volatility-trend` and Kalman SuperTrend Sentinel at `/dry-runs/kalman-supertrend`. Scanner shows the scanner's status, open trades, coin grid, progress and signals, and says Scanner not started yet until its files exist; each other page shows one paper run's full-width card and, below it, a separate Scanner section with the scanner's own trades and signals for that strategy, read only. See Dry Runs below.
 - **Accounts** at `/accounts`: every connector Hummingbot has keys for except KuCoin, such as Binance, Hyperliquid, Evedex, GRVT, Lighter, dYdX and Derive, with the balances each exchange reports as a USDT total and a pie chart, split into Spot, Perps and Vault sections (bot keys by market from the connector; `_perpetual` is perps); a Vault wallet with a public address shows the chain balances last saved for it
 - **Notes** at `/notes`: one searchable grid of notes (words and `#tag`, focused with `/`), tag chips with counts, and Manage tags to add, rename, merge or delete tags. New note (or the `n` key) opens an editor with title, body, tags and pin; Ctrl+Enter saves, and Escape asks before dropping edits. Pinned notes sit above Others, and a 2 or 4 column switch is remembered by the browser.
 - **Tasks** at `/tasks`: two fixed cards, Hummingbot first and Duma second, side by side on a wide screen and stacked on a phone. Each has its open count, an add row that clears after saving, open tasks with dated ones earliest first then undated newest first, Overdue/Today/date chips by Manila date, a WIP toggle chip, Edit (title, due date, list), Delete with a confirm, and a Done section with Clear done and a confirm. Ticking a task moves it to Done.
@@ -146,7 +146,7 @@ It starts from the schema 1 run summaries whose settings name says perp XEMM (se
 
 The five strategy pages under Dry Runs show paper runs of perps strategies that trade with paper money inside a separate practice machine (the Incus instance `openrig-sandbox`, which runs its own Docker). They are read only: they cannot trade, start, or stop a bot, and they write nothing to the run's files. Each page says so and refreshes every 10 minutes.
 
-Each page has one card in the BTC Spot Directional card's layout:
+Each page has the run's own card, in the BTC Spot Directional card's layout, and below it a Scanner section for that strategy (see Scanner on each strategy tab below). The run's card has:
 
 - a header with the strategy name, the container's state, the bot's state, and a Paper chip; the venue line Binance perps with the pair SOL-USDT
 - the SOL price now and its change since the 8:00 AM Manila daily open
@@ -169,7 +169,7 @@ A run has not started until its `state.json` exists: until then, and when its fo
 
 The container's state comes from `docker inspect` inside the practice machine; a container that does not exist yet reads No container yet. Bot running means the container's process list (`docker top`) includes the paper runner, `run_dry.py`. The page service runs as root and calls `incus` directly; anyone else calls it through `sudo -n`. No connector login file is opened.
 
-The candles are daily SOL-USDT perps candles from Binance's public `fapi/v1/klines` endpoint, with no key. They are cached in memory for ten minutes, and the last good candles stay in use if a later fetch fails. When no candles were read, the chart says Chart unavailable right now and the rest of the card stays. All six Dry Runs pages share one snapshot, built in the background like the other pages, so a page request never waits on the practice machine; the snapshot also reads the Scanner's two files (see Scanner below).
+The candles are daily SOL-USDT perps candles from Binance's public `fapi/v1/klines` endpoint, with no key. They are cached in memory for ten minutes, and the last good candles stay in use if a later fetch fails. When no candles were read, the chart says Chart unavailable right now and the rest of the card stays. All six Dry Runs pages share one snapshot, built in the background like the other pages, so a page request never waits on the practice machine; the snapshot also reads the scanner's records (see Scanner below).
 
 ### Paper transactions
 
@@ -179,18 +179,19 @@ Total value is the paper balance after the row, explained in a note under the ta
 
 ### Scanner
 
-`/dry-runs/scanner`, the first Dry Runs tab and the page the flask icon opens, shows the scanner: one planned paper-only program that watches Binance perps coins and checks the rules of all five strategies. The page only displays; it has no button that starts, stops or trades, and it does not run the scanner. One full-width card shows, top to bottom:
+`/dry-runs/scanner`, the first Dry Runs tab and the page the flask icon opens, shows the scanner: one paper-only program that watches Binance perps coins and checks the rules of the strategies it has switched on. The page only displays; it has no button that starts, stops or trades, and it does not run, change or restart the scanner. One full-width card per scanner version, newest first, shows, top to bottom:
 
 - **Status**: Running, Stopped or Data too old; the Manila time of the last check; coins watched; open trades; and how many are long and short. Open trades, long and short are counted from the grid's Long open and Short open cells.
+- **Open trades**: every open paper trade, newest first, with its strategy, coin, side (Long or Short), size in USDT (quantity times entry price), entry price, price now, unrealised result in USDT and percent, stop-loss and the Manila time it opened. Each row links to its strategy's tab, at that version's Scanner section. Price now is the scanner's last quote on the side a close would fill, the bid for a long and the ask for a short, and the note under the table says the unrealised result is before fees and funding and gives the time of that quote. The stop-loss is the strategy's current stop, marked at entry once the strategy has moved it to the entry price. Prices show five significant figures and at least two decimal places. On a phone each trade is a block of labelled values.
 - **Coins and strategies**: one row per coin and one column per strategy, in the order Squeeze Breakout, Kalman SuperTrend, AMD Po3, Session Breakout, Adaptive Volatility Trend. Each cell is one state in words and colour: Off, Quiet, Forming, Long open, Short open or Skipped, with a key under the grid. On a phone the columns take short names (Squeeze, Kalman, AMD Po3, Session, Adaptive Vol) and the cell words wrap.
 - **Progress to 30 closed trades**: one bar per strategy that is switched on.
 - **Latest signals**: newest first, the latest 50, each with its Manila time, coin, strategy, side, Opened or Skipped, and the reason. On a phone each signal is a block with the reason on its own line.
 
 Profit per strategy, profit per coin and a candle chart are left out until there are closed trades.
 
-Until `status.json` exists, and while the folder does not exist, the card says Scanner not started yet. It still shows the four parts, each with one line on what it will show, the grid's column names and the state key, but no coin, signal or number. A later snapshot picks the scanner up by itself.
+Until a version holds `status.json` or `state.json`, and while the scanner's folder does not exist, the card says Scanner not started yet. It still shows the five parts, each with one line on what it will show, the grid's column names and the state key, but no coin, signal or number. A later snapshot picks the scanner up by itself.
 
-The page reads two files from `/home/team/hummingbot/scanner/data/dry_run/scanner/v1/` in the practice machine with `incus file pull`, in the same snapshot as the strategy pages. The folder, the file names and every field name and value sit together near the top of `server.py` (`SCANNER_FOLDER`, `SCANNER_FIELDS` and the value tables after it), so a change to the format is made there.
+The scanner keeps one folder per version, `v1`, `v2` and so on, in `/home/team/hummingbot/scanner/data/dry_run/scanner/` in the practice machine. In the same snapshot as the strategy pages, the page lists that folder's names with `incus query` (a GET of the instance's files path, which reads only), then reads each version's files with `incus file pull` to standard output. A version has started once its `status.json` or `state.json` exists; a folder holding only its `code/` folder, as an install leaves it before the start, is skipped. Every started version gets its own card here and its own section on each strategy tab, newest first, so a new version appears by itself, and which strategies each version uses comes from its `status.json`; neither is fixed in the code. From each started version the page reads `status.json`, `state.json`, `signals.jsonl`, `trades.jsonl` and the start balance line of `code/config_scanner_<version>.yml`, and writes nothing. The folder, the file names and every field name and value sit together near the top of `server.py` (`SCANNER_ROOT`, `SCANNER_FIELDS` and the value tables after it), so a change to the format is made there.
 
 `status.json` is one object, rewritten after each check:
 
@@ -207,7 +208,20 @@ The page reads two files from `/home/team/hummingbot/scanner/data/dry_run/scanne
 | `strategies.<id>.enabled` | true or false | switched on; only these get a progress bar |
 | `strategies.<id>.closed_trades` | whole number | closed paper trades so far |
 
-The strategy ids are `squeeze-breakout`, `kalman-supertrend`, `amd-po3`, `session-breakout` and `adaptive-volatility-trend`.
+The page names the strategy ids `squeeze-breakout`, `kalman-supertrend`, `amd-po3`, `session-breakout` and `adaptive-volatility-trend`; another id in `strategies` gets a grid column and a progress bar under its id.
+
+`state.json` (`state_schema` 1) is the scanner's working state, rewritten as it runs. The page reads only:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `pairs` | object | one object per `<strategy id>:<coin>`, such as `kalman-supertrend:ETH` |
+| `pairs.*.open_position` | object or null | the open paper trade: `side` (`BUY` long, `SELL` short), `entry_price`, `qty`, `entry_ts` (Unix seconds) and `levels.stop`, the stop set at entry |
+| `pairs.*.controller.trade` | object | `stop`, the stop now, and `breakeven`, true once the stop has moved to the entry price |
+| `pairs.*.last_quote` | list | the last `[bid, ask]` the scanner read |
+| `pairs.*.last_tick_ts` | number | Unix seconds of that quote |
+| `results` | object | per strategy id once a trade has closed: `closed_trades`, `net_pnl_usdt` after fees and funding, and `virtual_balance_usdt` |
+
+`trades.jsonl` holds one object per closed paper trade, appended when it closes; until the first close the file does not exist, which reads as no closed trades. The page reads `strategy`, `coin`, `side`, `entry_price`, `exit_price`, `quantity`, `notional_usdt`, `net_pnl_usdt`, `entry_ts_utc`, `exit_ts_utc` and `close_reason` (`stop`, `breakeven`, `tp3`, `reversal`, `backstop` or `7day_autostop`, shown as Stop-loss, Stop at entry, Final target, Opposite signal, Safety stop and 7-day end).
 
 `signals.jsonl` holds one object per line, appended for every signal, skipped ones included:
 
@@ -225,7 +239,21 @@ Missing, partial or old files never break the page:
 - **Data too old**: the last check is more than 30 minutes behind the moment the page read the file, or more than three `check_interval_s` when that is longer. The grid, progress and signals still show, under a line saying the states may have changed. A `stopped` scanner reads Stopped however old its last check.
 - **Not read**: a `status.json` that is not valid JSON, or not schema 1, makes the card say The scanner's status file was not read, and the status, grid and progress parts say Status file not read; the signals still show.
 - **Missing fields**: each part says what it lacks, such as a dash in the status line, Coins not in the status file, Strategies not in the status file, or a dash for a missing closed-trade count. A cell that is missing or holds a state the page does not know shows a dash.
-- **Signals**: a missing `signals.jsonl` after the scanner started says No signals yet. An unreadable line is left out and counted under the table. A file over 1 MiB is read from its newest whole lines.
+- **Signals**: a missing `signals.jsonl` after the scanner started says No signals yet. An unreadable line is left out and counted under the table. A file over 1 MiB is read from its newest whole lines, as is `trades.jsonl`.
+- **Open trades**: a missing `state.json` says The scanner's state file is not there yet; one that is not valid JSON or not `state_schema` 1 says The scanner's state file was not read. A value the file lacks shows a dash.
+- **Folder list**: when the practice machine does not answer the folder listing, the card says The scanner's status file was not read and every part says what it could not read.
+
+### Scanner on each strategy tab
+
+Each strategy tab shows, below the run's own card, one section per started scanner version, newest first, headed Scanner · the tab's name, with the scanner's state (Running, Stopped or Data too old), a Paper chip and the version. Its first line says these are the scanner's own paper trades for that strategy, separate from the run above, and that the scanner's balance, results and closed-trade count are its own and never added to the run's. Nothing in it changes the run's card or its Dashboard tile, and the run's figures are not added to it.
+
+- **Scanner figures**: Paper balance (the strategy's `virtual_balance_usdt` in `results`, or the config's start balance before any trade closes); Closed trades out of 30 (`closed_trades` in `status.json`); Result, the closed trades' net after fees and funding, or No closed trade yet; and Open trades, with their unrealised total before fees and funding.
+- **Open trades**: that strategy's open paper trades, in the Scanner tab's columns without Strategy.
+- **Closed trades**: newest close first, the latest 50, with the Manila time it closed, coin, side, size, entry and exit price, result after fees and funding, and why it closed; No closed trades yet before the first.
+- **Recent signals**: that strategy's signals, newest first, the latest 20, skipped ones included, each with its Manila time, coin, side, Opened or Skipped, and the reason, under a line counting them and the skipped ones.
+- a footer with the version's folder and a link to the Scanner tab.
+
+A strategy the version's `status.json` switches off, or does not list, shows Not used by the scanner and says it is switched off in that version, with no figures. Before any version has started the section says Scanner not started yet, and when the records could not be read it says so. On a phone the figures take two columns and each trade or signal is a block of labelled values.
 
 ### On the Dashboard
 

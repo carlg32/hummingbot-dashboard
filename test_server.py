@@ -7625,14 +7625,279 @@ SCANNER_SIGNALS = b"".join(
          "action": "skipped", "reason": "Already 3 open trades, the most allowed at once"},
     )
 )
-SCANNER_FOLDER_PULLED = "openrig-sandbox/home/team/hummingbot/scanner/data/dry_run/scanner/v1"
 # The page read the files 95 seconds after that 11:05 AM check.
 SCANNER_READ_AT = datetime(2026, 12, 25, 3, 6, 35, tzinfo=timezone.utc).timestamp()
+# The scanner's records: one folder per version under this root, listed through incus.
+SCANNER_ROOT_PULLED = "openrig-sandbox/home/team/hummingbot/scanner/data/dry_run/scanner"
+SCANNER_LIST_PATH = "/1.0/instances/openrig-sandbox/files?path=/home/team/hummingbot/scanner/data/dry_run/scanner"
+SCANNER_PULL_RE = re.compile(
+    r"openrig-sandbox/home/team/hummingbot/scanner/data/dry_run/scanner/(v[0-9]+)/(code/config_scanner_\1\.yml|[a-z.]+)"
+)
+
+# The scanner v1's records as they stood after its 8:23 PM Manila check on Dec 25: status.json
+# and signals.jsonl whole; state.json with its seven open trades and two pairs holding none (its
+# other 31 pairs, code hashes and coin list are left out); and its config file.
+SCANNER_LIVE_STATUS = (
+    b'{"check_interval_s": 300, "checked_at": "2026-12-25T12:23:22Z", "coins": [{"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "quiet", '
+    b'"session-breakout": "off", "squeeze-breakout": "quiet"}, "coin": "BTC"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "long_open", '
+    b'"session-breakout": "off", "squeeze-breakout": "quiet"}, "coin": "ETH"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "quiet", '
+    b'"session-breakout": "off", "squeeze-breakout": "quiet"}, "coin": "ZEC"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "quiet", '
+    b'"session-breakout": "off", "squeeze-breakout": "quiet"}, "coin": "SOL"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "quiet", '
+    b'"session-breakout": "off", "squeeze-breakout": "quiet"}, "coin": "XRP"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "quiet", '
+    b'"session-breakout": "off", "squeeze-breakout": "short_open"}, "coin": "SKYAI"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "quiet", '
+    b'"session-breakout": "off", "squeeze-breakout": "quiet"}, "coin": "HYPE"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "quiet", '
+    b'"session-breakout": "off", "squeeze-breakout": "quiet"}, "coin": "STRK"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "quiet", '
+    b'"session-breakout": "off", "squeeze-breakout": "forming"}, "coin": "BTW"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "quiet", '
+    b'"session-breakout": "off", "squeeze-breakout": "quiet"}, "coin": "DOGE"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "quiet", '
+    b'"session-breakout": "off", "squeeze-breakout": "quiet"}, "coin": "HOME"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "long_open", '
+    b'"session-breakout": "off", "squeeze-breakout": "quiet"}, "coin": "BNB"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "quiet", '
+    b'"session-breakout": "off", "squeeze-breakout": "quiet"}, "coin": "ENA"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "quiet", '
+    b'"session-breakout": "off", "squeeze-breakout": "forming"}, "coin": "NEAR"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "short_open", '
+    b'"session-breakout": "off", "squeeze-breakout": "quiet"}, "coin": "PUMP"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "skipped", '
+    b'"session-breakout": "off", "squeeze-breakout": "forming"}, "coin": "INIT"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "short_open", '
+    b'"session-breakout": "off", "squeeze-breakout": "quiet"}, "coin": "ZIL"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "long_open", '
+    b'"session-breakout": "off", "squeeze-breakout": "long_open"}, "coin": "1000PEPE"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "quiet", '
+    b'"session-breakout": "off", "squeeze-breakout": "quiet"}, "coin": "BIRB"}, {"cells": '
+    b'{"adaptive-volatility-trend": "off", "amd-po3": "off", "kalman-supertrend": "quiet", '
+    b'"session-breakout": "off", "squeeze-breakout": "quiet"}, "coin": "4"}], "schema": 1, "state": '
+    b'"running", "strategies": {"adaptive-volatility-trend": {"closed_trades": 0, "enabled": false}, '
+    b'"amd-po3": {"closed_trades": 0, "enabled": false}, "kalman-supertrend": {"closed_trades": 0, '
+    b'"enabled": true}, "session-breakout": {"closed_trades": 0, "enabled": false}, "squeeze-breakout": '
+    b'{"closed_trades": 0, "enabled": true}}}'
+)
+SCANNER_LIVE_SIGNALS = (
+    b'{"action": "opened", "coin": "ZIL", "reason": "Kalman SuperTrend flip: the bar closed at 0.0010222, '
+    b'below the lower band 0.0010567; entered at the public quote", "side": "short", "strategy": '
+    b'"kalman-supertrend", "ts": "2026-12-25T07:00:00Z"}\n{"action": "opened", "coin": "SKYAI", "reason": '
+    b'"squeeze box breakout: the bar closed at 0.07304, below the box low 0.07467; entered at the public '
+    b'quote", "side": "short", "strategy": "squeeze-breakout", "ts": "2026-12-25T08:00:00Z"}\n{"action": '
+    b'"opened", "coin": "1000PEPE", "reason": "Kalman SuperTrend flip: the bar closed at 0.003955, above '
+    b'the upper band 0.00395418; entered at the public quote", "side": "long", "strategy": '
+    b'"kalman-supertrend", "ts": "2026-12-25T10:00:00Z"}\n{"action": "opened", "coin": "BNB", "reason": '
+    b'"Kalman SuperTrend flip: the bar closed at 473.36, above the upper band 472.454; entered at the '
+    b'public quote", "side": "long", "strategy": "kalman-supertrend", "ts": '
+    b'"2026-12-25T11:00:00Z"}\n{"action": "opened", "coin": "1000PEPE", "reason": "squeeze box breakout: '
+    b'the bar closed at 0.0040542, above the box high 0.0039812; entered at the public quote", "side": '
+    b'"long", "strategy": "squeeze-breakout", "ts": "2026-12-25T11:00:00Z"}\n{"action": "opened", "coin": '
+    b'"ETH", "reason": "Kalman SuperTrend flip: the bar closed at 1610.89, above the upper band 1599.03; '
+    b'entered at the public quote", "side": "long", "strategy": "kalman-supertrend", "ts": '
+    b'"2026-12-25T11:00:00Z"}\n{"action": "skipped", "coin": "SOL", "reason": "Kalman SuperTrend flip: the '
+    b'bar closed at 62.33, above the upper band 62.0897; the Chop or Expansion filter was on and there was '
+    b'no trade to reverse", "side": "long", "strategy": "kalman-supertrend", "ts": '
+    b'"2026-12-25T11:00:00Z"}\n{"action": "opened", "coin": "PUMP", "reason": "Kalman SuperTrend flip: the '
+    b'bar closed at 0.003114, below the lower band 0.00311539; entered at the public quote", "side": '
+    b'"short", "strategy": "kalman-supertrend", "ts": "2026-12-25T11:00:00Z"}\n{"action": "skipped", '
+    b'"coin": "INIT", "reason": "Kalman SuperTrend flip: the bar closed at 0.17809, above the upper band '
+    b'0.176643; the Chop or Expansion filter was on and there was no trade to reverse", "side": "long", '
+    b'"strategy": "kalman-supertrend", "ts": "2026-12-25T12:00:00Z"}\n'
+)
+SCANNER_LIVE_STATE = (
+    b'{"deadline": 1798785627.0, "first_started_at": 1798180828.5121179, "pairs": '
+    b'{"kalman-supertrend:1000PEPE": {"awaiting": [], "controller": {"_last_bar_ts": 1798196400.0, '
+    b'"_started_at": 1798180837.056117, "executor_failed": false, "loss_bound_crossed_at": null, "pending": '
+    b'null, "realized_quote": "0", "trade": {"breakeven": true, "closing": null, "created_at": '
+    b'1798192813.4696848, "entry": 0.0039583, "entry_ts": 1798192800.0, "executor_id": '
+    b'"9byKD6o1EnmCTMf6HACNoy2j8v8ZRh4cDGELUVhFNgxd", "seen": true, "side": 1, "stop": 0.0039583, '
+    b'"stop_sent": false, "tp1": 0.004014767152258601, "tp2": 0.004071234304517203, "tp3": '
+    b'0.004127701456775805, "width": 5.6467152258601845e-05}}, "executor": {"close_type": null, '
+    b'"filled_amount_quote": "20.00000000000000000000000000", "id": '
+    b'"9byKD6o1EnmCTMf6HACNoy2j8v8ZRh4cDGELUVhFNgxd", "is_active": true, "is_done": false, "net_pnl_quote": '
+    b'"0", "side": "BUY", "timestamp": 1798192813.4696848}, "last_quote": ["0.0040044", "0.0040045"], '
+    b'"last_signal": [1798192800.0, "opened"], "last_tick_ts": 1798201402.6542008, "open_position": '
+    b'{"entry_ask": "0.0039583", "entry_bid": "0.0039582", "entry_price": "0.0039583", "entry_ts": '
+    b'1798192813.4696848, "executor_id": "9byKD6o1EnmCTMf6HACNoy2j8v8ZRh4cDGELUVhFNgxd", "funding": [], '
+    b'"funding_rate_bps": "-1.91860000", "levels": {"entry": 0.0039583, "stop": 0.003901832847741398, '
+    b'"tp1": 0.004014767152258601, "tp3": 0.004127701456775805, "width": 5.6467152258601845e-05}, '
+    b'"open_funding_usdt": "0", "qty": "5052.674127782128691610034611", "side": "BUY", "stop_loss": '
+    b'"0.019265505964328589"}, "outage": null, "state_schema": 1, "virtual_balance_usdt": "100"}, '
+    b'"kalman-supertrend:BNB": {"awaiting": [], "controller": {"_last_bar_ts": 1798196400.0, "_started_at": '
+    b'1798180837.056117, "executor_failed": false, "loss_bound_crossed_at": null, "pending": null, '
+    b'"realized_quote": "0", "trade": {"breakeven": false, "closing": null, "created_at": '
+    b'1798196408.5398066, "entry": 473.49, "entry_ts": 1798196400.0, "executor_id": '
+    b'"9VCYzdE4ya8eNkNoj2cRaz97isnahppEgKH87vpDceJg", "seen": true, "side": 1, "stop": 468.1967555542506, '
+    b'"stop_sent": false, "tp1": 478.7832444457494, "tp2": 484.07648889149874, "tp3": 489.36973333724814, '
+    b'"width": 5.2932444457493775}}, "executor": {"close_type": null, "filled_amount_quote": '
+    b'"20.00000000000000000000000000", "id": "9VCYzdE4ya8eNkNoj2cRaz97isnahppEgKH87vpDceJg", "is_active": '
+    b'true, "is_done": false, "net_pnl_quote": "0", "side": "BUY", "timestamp": 1798196408.5398066}, '
+    b'"last_quote": ["471.490", "471.500"], "last_signal": [1798196400.0, "opened"], "last_tick_ts": '
+    b'1798201402.6542008, "open_position": {"entry_ask": "473.490", "entry_bid": "473.480", "entry_price": '
+    b'"473.490", "entry_ts": 1798196408.5398066, "executor_id": '
+    b'"9VCYzdE4ya8eNkNoj2cRaz97isnahppEgKH87vpDceJg", "funding": [], "funding_rate_bps": "0.48330000", '
+    b'"levels": {"entry": 473.49, "stop": 468.1967555542506, "tp1": 478.7832444457494, "tp3": '
+    b'489.36973333724814, "width": 5.2932444457493775}, "open_funding_usdt": "0", "qty": '
+    b'"0.04223954043380008025512682422", "side": "BUY", "stop_loss": "0.016179210639610925"}, "outage": '
+    b'null, "state_schema": 1, "virtual_balance_usdt": "100"}, "kalman-supertrend:BTC": {"awaiting": [], '
+    b'"controller": {"_last_bar_ts": 1798196400.0, "_started_at": 1798180837.056117, "executor_failed": '
+    b'false, "loss_bound_crossed_at": null, "pending": null, "realized_quote": "0", "trade": null}, '
+    b'"executor": null, "last_quote": ["50225.50", "50225.60"], "last_signal": null, "last_tick_ts": '
+    b'1798201402.6542008, "open_position": null, "outage": null, "state_schema": 1, "virtual_balance_usdt": '
+    b'"100"}, "kalman-supertrend:ETH": {"awaiting": [], "controller": {"_last_bar_ts": 1798196400.0, '
+    b'"_started_at": 1798180837.056117, "executor_failed": false, "loss_bound_crossed_at": null, "pending": '
+    b'null, "realized_quote": "0", "trade": {"breakeven": false, "closing": null, "created_at": '
+    b'1798196429.0869157, "entry": 1612.13, "entry_ts": 1798196400.0, "executor_id": '
+    b'"HFcVKCh2r9B8no9xohrHG7aPojfbFe1yT61jeajuRhKp", "seen": true, "side": 1, "stop": 1587.1247952438575, '
+    b'"stop_sent": false, "tp1": 1637.1352047561427, "tp2": 1662.140409512285, "tp3": 1687.1456142684274, '
+    b'"width": 25.00520475614246}}, "executor": {"close_type": null, "filled_amount_quote": '
+    b'"20.00000000000000000000000000", "id": "HFcVKCh2r9B8no9xohrHG7aPojfbFe1yT61jeajuRhKp", "is_active": '
+    b'true, "is_done": false, "net_pnl_quote": "0", "side": "BUY", "timestamp": 1798196429.0869157}, '
+    b'"last_quote": ["1609.32", "1609.33"], "last_signal": [1798196400.0, "opened"], "last_tick_ts": '
+    b'1798201402.6542008, "open_position": {"entry_ask": "1612.13", "entry_bid": "1612.12", "entry_price": '
+    b'"1612.13", "entry_ts": 1798196429.0869157, "executor_id": '
+    b'"HFcVKCh2r9B8no9xohrHG7aPojfbFe1yT61jeajuRhKp", "funding": [], "funding_rate_bps": "0.47210000", '
+    b'"levels": {"entry": 1612.13, "stop": 1587.1247952438575, "tp1": 1637.1352047561427, "tp3": '
+    b'1687.1456142684274, "width": 25.00520475614246}, "open_funding_usdt": "0", "qty": '
+    b'"0.01240594741118892397015129053", "side": "BUY", "stop_loss": "0.020510662760535726"}, "outage": '
+    b'null, "state_schema": 1, "virtual_balance_usdt": "100"}, "kalman-supertrend:PUMP": {"awaiting": [], '
+    b'"controller": {"_last_bar_ts": 1798196400.0, "_started_at": 1798180837.056117, "executor_failed": '
+    b'false, "loss_bound_crossed_at": null, "pending": null, "realized_quote": "0", "trade": {"breakeven": '
+    b'false, "closing": null, "created_at": 1798196429.0869157, "entry": 0.003112, "entry_ts": '
+    b'1798196400.0, "executor_id": "2aJkwzgqnVhESZB7RXVigkZJrofbzBW9aYnBMpEtnyqn", "seen": true, "side": '
+    b'-1, "stop": 0.003202073987171467, "stop_sent": false, "tp1": 0.0030219260128285332, "tp2": '
+    b'0.0029318520256570663, "tp3": 0.0028417780384855994, "width": 9.007398717146696e-05}}, "executor": '
+    b'{"close_type": null, "filled_amount_quote": "20.00000000000000000000000000", "id": '
+    b'"2aJkwzgqnVhESZB7RXVigkZJrofbzBW9aYnBMpEtnyqn", "is_active": true, "is_done": false, "net_pnl_quote": '
+    b'"0", "side": "SELL", "timestamp": 1798196429.0869157}, "last_quote": ["0.0031140", "0.0031150"], '
+    b'"last_signal": [1798196400.0, "opened"], "last_tick_ts": 1798201402.6542008, "open_position": '
+    b'{"entry_ask": "0.0031130", "entry_bid": "0.0031120", "entry_price": "0.0031120", "entry_ts": '
+    b'1798196429.0869157, "executor_id": "2aJkwzgqnVhESZB7RXVigkZJrofbzBW9aYnBMpEtnyqn", "funding": [], '
+    b'"funding_rate_bps": "0.50000000", "levels": {"entry": 0.003112, "stop": 0.003202073987171467, "tp1": '
+    b'0.0030219260128285332, "tp3": 0.0028417780384855994, "width": 9.007398717146696e-05}, '
+    b'"open_funding_usdt": "0", "qty": "6426.735218508997429305912596", "side": "SELL", "stop_loss": '
+    b'"0.033944083281319713"}, "outage": null, "state_schema": 1, "virtual_balance_usdt": "100"}, '
+    b'"kalman-supertrend:ZIL": {"awaiting": [], "controller": {"_last_bar_ts": 1798196400.0, "_started_at": '
+    b'1798180837.056117, "executor_failed": false, "loss_bound_crossed_at": null, "pending": null, '
+    b'"realized_quote": "0", "trade": {"breakeven": false, "closing": null, "created_at": '
+    b'1798182015.981508, "entry": 0.0010206, "entry_ts": 1798182000.0, "executor_id": '
+    b'"8kghzkYqqNkRuhsmk6bqBRAcMgbWPnqkP5wWWCHpmuAw", "seen": true, "side": -1, "stop": '
+    b'0.0010889575306211442, "stop_sent": false, "tp1": 0.0009522424693788556, "tp2": '
+    b'0.0008838849387577113, "tp3": 0.000815527408136567, "width": 6.835753062114435e-05}}, "executor": '
+    b'{"close_type": null, "filled_amount_quote": "20.00000000000000000000000000", "id": '
+    b'"8kghzkYqqNkRuhsmk6bqBRAcMgbWPnqkP5wWWCHpmuAw", "is_active": true, "is_done": false, "net_pnl_quote": '
+    b'"0", "side": "SELL", "timestamp": 1798182015.981508}, "last_quote": ["0.0010635", "0.0010641"], '
+    b'"last_signal": [1798182000.0, "opened"], "last_tick_ts": 1798201402.6542008, "open_position": '
+    b'{"entry_ask": "0.0010207", "entry_bid": "0.0010206", "entry_price": "0.0010206", "entry_ts": '
+    b'1798182015.981508, "executor_id": "8kghzkYqqNkRuhsmk6bqBRAcMgbWPnqkP5wWWCHpmuAw", "funding": '
+    b'[{"funding_time_ms": 1798185600001, "pnl_usdt": "0.002541359553203997648442092886", "rate": '
+    b'"0.00012738", "slot": 1798185600.0}], "funding_rate_bps": "0.50000000", "levels": {"entry": '
+    b'0.0010206, "stop": 0.0010889575306211442, "tp1": 0.0009522424693788556, "tp3": 0.000815527408136567, '
+    b'"width": 6.835753062114435e-05}, "open_funding_usdt": "0.002541359553203997648442092886", "qty": '
+    b'"19596.31589261218890848520478", "side": "SELL", "stop_loss": "0.07197778818454277"}, "outage": null, '
+    b'"state_schema": 1, "virtual_balance_usdt": "100"}, "squeeze-breakout:1000PEPE": {"awaiting": [], '
+    b'"controller": {"_last_bar_ts": 1798196400.0, "_started_at": 1798180837.056117, "executor_failed": '
+    b'false, "loss_bound_crossed_at": null, "pending": null, "realized_quote": "0", "trade": {"breakeven": '
+    b'false, "closing": null, "created_at": 1798196408.5398066, "entry": 0.0040542, "entry_ts": '
+    b'1798196400.0, "executor_id": "MWbBrYs4VsmPTvzwXr4LC5pj1e3dDAzBjYZsKh6wpk1", "seen": true, "side": 1, '
+    b'"stop": 0.0038323893516614732, "stop_sent": false, "tp1": 0.0041408436, "tp2": 0.0041944, "tp3": '
+    b'0.0042810436, "width": 0.00014020000000000005}}, "executor": {"close_type": null, '
+    b'"filled_amount_quote": "20.00024623567216182608374475", "id": '
+    b'"MWbBrYs4VsmPTvzwXr4LC5pj1e3dDAzBjYZsKh6wpk1", "is_active": true, "is_done": false, "net_pnl_quote": '
+    b'"0", "side": "BUY", "timestamp": 1798196408.5398066}, "last_quote": ["0.0040044", "0.0040045"], '
+    b'"last_signal": [1798196400.0, "opened"], "last_tick_ts": 1798201402.6542008, "open_position": '
+    b'{"entry_ask": "0.0040612", "entry_bid": "0.0040611", "entry_price": "0.0040612", "entry_ts": '
+    b'1798196408.5398066, "executor_id": "MWbBrYs4VsmPTvzwXr4LC5pj1e3dDAzBjYZsKh6wpk1", "funding": [], '
+    b'"funding_rate_bps": "-1.16930000", "levels": {"entry": 0.0040542, "stop": 0.0038323893516614732, '
+    b'"tp1": 0.0041408436, "tp3": 0.0042810436, "width": 0.00014020000000000005}, "open_funding_usdt": "0", '
+    b'"qty": "4924.713443236521674895042045", "side": "BUY", "stop_loss": "0.05971132364918523"}, "outage": '
+    b'null, "state_schema": 1, "virtual_balance_usdt": "100"}, "squeeze-breakout:BTC": {"awaiting": [], '
+    b'"controller": {"_last_bar_ts": 1798196400.0, "_started_at": 1798180837.056117, "executor_failed": '
+    b'false, "loss_bound_crossed_at": null, "pending": null, "realized_quote": "0", "trade": null}, '
+    b'"executor": null, "last_quote": ["50225.50", "50225.60"], "last_signal": null, "last_tick_ts": '
+    b'1798201402.6542008, "open_position": null, "outage": null, "state_schema": 1, "virtual_balance_usdt": '
+    b'"100"}, "squeeze-breakout:SKYAI": {"awaiting": [], "controller": {"_last_bar_ts": 1798196400.0, '
+    b'"_started_at": 1798180837.056117, "executor_failed": false, "loss_bound_crossed_at": null, "pending": '
+    b'null, "realized_quote": "0", "trade": {"breakeven": false, "closing": null, "created_at": '
+    b'1798185618.505877, "entry": 0.07304, "entry_ts": 1798185600.0, "executor_id": '
+    b'"3dAL2sPKfB53PJw2j93NWT4oK5MKbAk1M6rEQRxPq9CM", "seen": true, "side": -1, "stop": '
+    b'0.09519618725770872, "stop_sent": false, "tp1": 0.061545199999999994, "tp2": 0.05443999999999999, '
+    b'"tp3": 0.04294519999999998, "width": 0.018600000000000005}}, "executor": {"close_type": null, '
+    b'"filled_amount_quote": "19.99863415966673495868332992", "id": '
+    b'"3dAL2sPKfB53PJw2j93NWT4oK5MKbAk1M6rEQRxPq9CM", "is_active": true, "is_done": false, "net_pnl_quote": '
+    b'"0", "side": "SELL", "timestamp": 1798185618.505877}, "last_quote": ["0.0858600", "0.0858700"], '
+    b'"last_signal": [1798185600.0, "opened"], "last_tick_ts": 1798201402.6542008, "open_position": '
+    b'{"entry_ask": "0.0732200", "entry_bid": "0.0732100", "entry_price": "0.0732100", "entry_ts": '
+    b'1798185618.505877, "executor_id": "3dAL2sPKfB53PJw2j93NWT4oK5MKbAk1M6rEQRxPq9CM", "funding": [], '
+    b'"funding_rate_bps": "-2.13410000", "levels": {"entry": 0.07304, "stop": 0.09519618725770872, "tp1": '
+    b'0.061545199999999994, "tp3": 0.04294519999999998, "width": 0.018600000000000005}, '
+    b'"open_funding_usdt": "0", "qty": "273.1680666530082633340162535", "side": "SELL", "stop_loss": '
+    b'"0.3083431990376331"}, "outage": null, "state_schema": 1, "virtual_balance_usdt": "100"}}, "results": '
+    b'{}, "state_schema": 1}'
+)
+SCANNER_SKYAI_TRADE = (
+    b'{"close_reason": "reversal", "coin": "SKYAI", "entry_price": "0.0732100", "entry_ts_utc": '
+    b'"2026-12-25T08:00:18.505877+00:00", "exit_price": "0.0858700", "exit_ts_utc": '
+    b'"2026-12-25T12:23:22.654201+00:00", "fees_usdt": "0.02172778802158027726558765280", '
+    b'"funding_missing": false, "funding_rate_bps": "-2.13410000", "funding_settlements": [], '
+    b'"funding_usdt": "0", "gap_close": false, "gross_pnl_usdt": "-3.458307723827084613808645769", '
+    b'"levels": {"entry": 0.07304, "stop": 0.09519618725770872, "tp1": 0.061545199999999994, "tp3": '
+    b'0.04294519999999998, "width": 0.018600000000000005}, "leverage": 2, "net_pnl_bps": '
+    b'"-1743.116521008791653907296996", "net_pnl_usdt": "-3.485994960132585863075960201", "notional_usdt": '
+    b'"19.99863415966673495868332992", "pair": "SKYAI-USDT", "quantity": "273.1680666530082633340162535", '
+    b'"side": "SELL", "slippage_usdt": "0.005959448283920972001726779030", "stop_distance_pct": '
+    b'30.334319903763312, "strategy": "squeeze-breakout", "ts_utc": "2026-12-25T12:23:22.654201+00:00", '
+    b'"venue": "binance_perpetual_public", "version": "v1", "virtual_balance_after_usdt": '
+    b'"96.51400503986741413692403980"}\n'
+)
+SCANNER_SKYAI_RESULTS = (
+    b'{"squeeze-breakout": {"closed_trades": 1, "coins": {"SKYAI": {"closed_trades": 1, "net_pnl_usdt": '
+    b'"-3.485994960132585863075960201"}}, "net_pnl_usdt": "-3.485994960132585863075960201", '
+    b'"virtual_balance_usdt": "96.51400503986741413692403980"}}'
+)
+SCANNER_LIVE_CONFIG = (
+    b'# Paper run of the Dry Runs Scanner v1. Trading values are the two v1 controller yml '
+    b'files.\nstrategy: scanner\ndry_run:\n  enabled: true\n  connector_id: public_binance_futures\n  '
+    b'version: v1\n  virtual_balance_start_usdt: 100  # per strategy\n  loss_bound_action: record  # as '
+    b'both v1 runs\n'
+)
+# The page read them 28 seconds after that check.
+SCANNER_LIVE_READ_AT = datetime(2026, 12, 25, 12, 23, 50, tzinfo=timezone.utc).timestamp()
+
+
+def scanner_live_files(
+    version="v1", status=SCANNER_LIVE_STATUS, state=SCANNER_LIVE_STATE, signals=SCANNER_LIVE_SIGNALS, **more
+):
+    """One version folder's files: the live records unless named (None leaves one out), its
+    config, and any more."""
+    files = {
+        "status.json": status,
+        "state.json": state,
+        "signals.jsonl": signals,
+        f"code/config_scanner_{version}.yml": SCANNER_LIVE_CONFIG.replace(b"v1", version.encode()),
+        **more,
+    }
+    return {name: raw for name, raw in files.items() if raw is not None}
+
+
+def scanner_edit(raw, change):
+    """A copy of a JSON record with change applied to its parsed body."""
+    body = json.loads(raw)
+    change(body)
+    return json.dumps(body).encode()
 
 
 class FakePracticeBox:
-    """Stands in for incus: answers file pulls from each paper run's folder, by run, and the
-    practice box's docker inspect and top, by container, the way the box answers them."""
+    """Stands in for incus: answers file pulls from each paper run's folder, by run, and from
+    each scanner version's folder (files["scanner"] is v1, files["scanner/v2"] is v2), lists the
+    scanner's version folders, and answers the practice box's docker inspect and top, by
+    container, the way the box answers them."""
 
     def __init__(self, files=None, fail_pulls=False, containers=None):
         if files is None:
@@ -7653,6 +7918,16 @@ class FakePracticeBox:
     def pulled(self):
         return [call[call.index("pull") + 1] for call in self.calls if "pull" in call]
 
+    def listed(self):
+        return [call[call.index("query") + 1] for call in self.calls if "query" in call]
+
+    def scanner_folders(self):
+        return {
+            ("v1" if key == "scanner" else key.split("/", 1)[1]): folder
+            for key, folder in self.files.items()
+            if key == "scanner" or key.startswith("scanner/")
+        }
+
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
         text = kwargs.get("text")
@@ -7662,14 +7937,28 @@ class FakePracticeBox:
                 out, err = out.decode(), err.decode()
             return subprocess.CompletedProcess(argv, code, out, err)
 
+        if "query" in argv:
+            path = argv[argv.index("query") + 1]
+            if path != SCANNER_LIST_PATH:
+                raise AssertionError(f"listing outside the scanner's records: {path}")
+            if self.fail_pulls:
+                return answer(1, err=b"Error: permission denied")
+            versions = sorted(self.scanner_folders())
+            if not versions:
+                return answer(1, err=b"Error: Not Found")
+            return answer(0, json.dumps(versions).encode() + b"\n")
         if "pull" in argv:
             path = argv[argv.index("pull") + 1]
-            match = DRY_RUN_PULL_RE.fullmatch(path)
+            scanner = SCANNER_PULL_RE.fullmatch(path)
+            match = scanner or DRY_RUN_PULL_RE.fullmatch(path)
             if not match:
                 raise AssertionError(f"pull outside a paper run's folder: {path}")
             if self.fail_pulls:
                 return answer(1, err=b"Error: permission denied")
-            folder = self.files.get(match.group(1), {})
+            if scanner:
+                folder = self.scanner_folders().get(scanner.group(1), {})
+            else:
+                folder = self.files.get(match.group(1), {})
             if match.group(2) in folder:
                 return answer(0, folder[match.group(2)])
             # Incus gives the same answer for a missing file and a missing folder.
@@ -8138,6 +8427,9 @@ class DryRunsTest(unittest.TestCase):
                     # Pulled to standard output; nothing is written in the practice box or on the host.
                     self.assertEqual(argv[-1], "-")
                     self.assertTrue(argv[incus + 3].startswith("openrig-sandbox/home/team/hummingbot/"))
+                elif verb[0] == "query":
+                    # The scanner's folder list: with no --request, incus query sends a GET.
+                    self.assertEqual(argv[incus + 1:], ["query", SCANNER_LIST_PATH])
                 else:
                     self.assertEqual(verb, ["exec", "openrig-sandbox"])
                     docker = argv[argv.index("--") + 1:]
@@ -8397,16 +8689,18 @@ class ScannerTest(unittest.TestCase):
             "the scanner up by itself once its status.json appears.",
             text,
         )
-        # The four parts in order, each with one line on what it will show.
+        # The five parts in order, each with one line on what it will show.
         self.assertEqual(
             re.findall(r'<section class="sc-part[^"]*" aria-label="([^"]+)">', markup),
-            ["Status", "Coins and strategies", "Progress to 30 closed trades", "Latest signals"],
+            ["Status", "Open trades", "Coins and strategies", "Progress to 30 closed trades", "Latest signals"],
         )
         self.assertEqual(
             self.lines(page),
             [
                 "Will show whether the scanner is running, stopped or its data is too old, the time of its "
                 "last check, how many coins it watches, its open trades, and how many are long and short.",
+                "Will list every open paper trade: its strategy, coin, side, size, entry price, price now, "
+                "unrealised result before fees and funding, stop-loss and opening time.",
                 "Will show one row per coin and one column per strategy, each cell one state in words and colour.",
                 "Will show one bar per switched-on strategy, counting its closed paper trades up to 30.",
                 "Will list every signal, newest first: its time, coin, strategy, side, whether a trade opened "
@@ -8433,15 +8727,13 @@ class ScannerTest(unittest.TestCase):
         self.assertNotIn('role="progressbar"', markup)
         self.assertNotRegex(markup, r"<(form|button|input|select|textarea)\b")
         self.assertIn(
-            "Files status.json · signals.jsonl Folder in the practice box "
-            "/home/team/hummingbot/scanner/data/dry_run/scanner/v1/",
+            "Files status.json · signals.jsonl · state.json · trades.jsonl Folder in the practice box "
+            "/home/team/hummingbot/scanner/data/dry_run/scanner/",
             text,
         )
-        # It pulled just the two files from the agreed folder, and found neither.
-        self.assertEqual(
-            [path for path in self.box.pulled() if "/scanner/" in path],
-            [f"{SCANNER_FOLDER_PULLED}/status.json", f"{SCANNER_FOLDER_PULLED}/signals.jsonl"],
-        )
+        # It listed the agreed folder for version folders, found none, and pulled nothing.
+        self.assertEqual(self.box.listed(), [SCANNER_LIST_PATH])
+        self.assertEqual([path for path in self.box.pulled() if "/scanner/" in path], [])
 
         # The scanner writes its files: the next snapshot shows them with no change to the page.
         page = self.page({"status.json": SCANNER_STATUS, "signals.jsonl": SCANNER_SIGNALS})
@@ -8533,8 +8825,11 @@ class ScannerTest(unittest.TestCase):
         }.items():
             with self.subTest(case=name):
                 page = self.page({"status.json": raw, "signals.jsonl": SCANNER_SIGNALS})
-                self.assertIn(f"{not_read} Scanner Paper", visible_text(page))
-                self.assertEqual(self.lines(page), ["Status file not read"] * 3)
+                self.assertIn(f"{not_read} Scanner Paper v1", visible_text(page))
+                self.assertEqual(
+                    self.lines(page),
+                    ["Status file not read", "The scanner's state file is not there yet"] + ["Status file not read"] * 2,
+                )
                 self.assertEqual(len(self.signals(page)[0]), 5)
 
         with self.subTest(case="only the schema"):
@@ -8545,7 +8840,11 @@ class ScannerTest(unittest.TestCase):
                 "Long vs short — The status file gives no time of last check.",
             )
             self.assertEqual(
-                self.lines(page), ["Coins not in the status file", "Strategies not in the status file", "No signals yet"]
+                self.lines(page),
+                [
+                    "The scanner's state file is not there yet", "Coins not in the status file",
+                    "Strategies not in the status file", "No signals yet",
+                ],
             )
 
         with self.subTest(case="cells and counts missing"):
@@ -8566,7 +8865,11 @@ class ScannerTest(unittest.TestCase):
             status = scanner_status(coins=[], strategies={"squeeze-breakout": {"enabled": False, "closed_trades": 0}})
             page = self.page({"status.json": status})
             self.assertEqual(
-                self.lines(page), ["No coins in the status file", "No strategy is switched on yet", "No signals yet"]
+                self.lines(page),
+                [
+                    "The scanner's state file is not there yet", "No coins in the status file",
+                    "No strategy is switched on yet", "No signals yet",
+                ],
             )
 
         with self.subTest(case="unreadable signal lines"):
@@ -8588,8 +8891,12 @@ class ScannerTest(unittest.TestCase):
 
         with self.subTest(case="the practice box refuses every read"):
             page = self.page(box=FakePracticeBox(fail_pulls=True))
-            self.assertIn(f"{not_read} Scanner Paper", visible_text(page))
-            self.assertEqual(self.lines(page), ["Status file not read"] * 3 + ["The signals file was not read"])
+            self.assertIn(f"{not_read} Scanner Paper Binance perps", visible_text(page))
+            self.assertEqual(
+                self.lines(page),
+                ["Status file not read", "The scanner's state file was not read"] + ["Status file not read"] * 2
+                + ["The signals file was not read"],
+            )
 
     def test_a_signals_file_past_the_read_limit_shows_its_newest_lines(self):
         # 7,000 skipped signals a minute apart from Dec 20, 00:00 UTC, past the 1 MiB read limit.
@@ -8610,6 +8917,309 @@ class ScannerTest(unittest.TestCase):
         self.assertEqual(len(rows), 50)
         self.assertEqual(len(notes), 1)
         self.assertTrue(notes[0].endswith(" signals · newest first, Manila time · latest 50 shown"), notes[0])
+
+
+class ScannerTradesTest(unittest.TestCase):
+    """Scanner trades captain's ask: on each Dry Runs strategy tab, a clearly labelled Scanner
+    section beside the tab's own run, with that strategy's open trades (coin, side, size in USDT,
+    entry price, price now, unrealised result before fees and funding, stop-loss, opened time in
+    Manila), closed trades, and recent signals with each skipped one's reason; the scanner's
+    balance, results and 30-trade count kept apart from the run's, never added together; "not used
+    by the scanner" for a strategy it has switched off; its strategies and versions read from its
+    records, not fixed in the code; and on the Scanner tab an Open trades table with the same
+    columns plus strategy, each row linked to its strategy's tab."""
+
+    def setUp(self):
+        server.reset_page_cache()
+        server.reset_dry_run_candles_cache()
+        self.addCleanup(server.reset_page_cache)
+        self.addCleanup(server.reset_dry_run_candles_cache)
+
+    def snapshot(self, scanner=None):
+        """A Dry Runs snapshot of the two runs' own files plus these scanner version folders
+        (files["scanner"] is v1), read 28 seconds after the scanner's 8:23 PM check."""
+        files = dict(FakePracticeBox().files)
+        files.update(scanner or {})
+        self.box = FakePracticeBox(files=files)
+        with mock.patch.object(server.subprocess, "run", side_effect=self.box), \
+                mock.patch.object(server.urllib.request, "urlopen", side_effect=FakeKlines()), \
+                mock.patch.object(server.time, "time", return_value=SCANNER_LIVE_READ_AT):
+            return server.build_dry_runs()
+
+    def cards(self, page):
+        """Each Scanner section on a strategy tab, in page order."""
+        markup = page.decode() if isinstance(page, bytes) else page
+        return re.findall(r'<article class="card sc-card sc-strategy".*?</article>', markup, re.S)
+
+    def rows(self, markup, table):
+        """The shown cells of each body row of the tables with class table."""
+        parser = parse_btc(markup)
+        found = []
+        for line in btc_find(parser, "tr", anc_cls=table):
+            cells = [e for e in parser.elements if e["tag"] == "td" and any(a is line for a in e["ancestors"])]
+            if cells:
+                found.append([clean(cell["text"]) for cell in cells])
+        return found
+
+    def test_switched_on_tabs_show_the_scanners_trades_and_signals_beside_their_own_run(self):
+        snapshot = self.snapshot({"scanner": scanner_live_files()})
+        # Worked by hand from state.json: size is quantity times entry price; price now is the bid
+        # for a long and the ask for a short, where a close would fill; unrealised is price now
+        # less entry, times quantity, the other way round for a short; the stop-loss is the
+        # strategy's current one, moved to the entry price once its breakeven flag is set.
+        cases = {
+            "kalman-supertrend": (
+                "Kalman SuperTrend Sentinel",
+                [
+                    ["ETH", "Long", "$20.00", "1,612.13", "1,609.32", "−$0.03 −0.17%", "1,587.12", "Dec 25, 7:00 PM"],
+                    ["PUMP", "Short", "$20.00", "0.003112", "0.003115", "−$0.02 −0.10%", "0.0032021", "Dec 25, 7:00 PM"],
+                    ["BNB", "Long", "$20.00", "473.49", "471.49", "−$0.08 −0.42%", "468.20", "Dec 25, 7:00 PM"],
+                    ["1000PEPE", "Long", "$20.00", "0.0039583", "0.0040044", "+$0.23 +1.16%", "0.0039583 at entry",
+                     "Dec 25, 6:00 PM"],
+                    ["ZIL", "Short", "$20.00", "0.0010206", "0.0010641", "−$0.85 −4.26%", "0.001089", "Dec 25, 3:00 PM"],
+                ],
+                "Open trades 5 −$0.76 unrealised, before fees and funding",
+                # Signals newest first; of two at the same time, the later line in the file first.
+                [
+                    ["Dec 25, 8:00 PM", "INIT", "Long", "Skipped",
+                     "Kalman SuperTrend flip: the bar closed at 0.17809, above the upper band 0.176643; the Chop or "
+                     "Expansion filter was on and there was no trade to reverse"],
+                    ["Dec 25, 7:00 PM", "PUMP", "Short", "Opened",
+                     "Kalman SuperTrend flip: the bar closed at 0.003114, below the lower band 0.00311539; entered at "
+                     "the public quote"],
+                    ["Dec 25, 7:00 PM", "SOL", "Long", "Skipped",
+                     "Kalman SuperTrend flip: the bar closed at 62.33, above the upper band 62.0897; the Chop or "
+                     "Expansion filter was on and there was no trade to reverse"],
+                    ["Dec 25, 7:00 PM", "ETH", "Long", "Opened",
+                     "Kalman SuperTrend flip: the bar closed at 1610.89, above the upper band 1599.03; entered at the "
+                     "public quote"],
+                    ["Dec 25, 7:00 PM", "BNB", "Long", "Opened",
+                     "Kalman SuperTrend flip: the bar closed at 473.36, above the upper band 472.454; entered at the "
+                     "public quote"],
+                    ["Dec 25, 6:00 PM", "1000PEPE", "Long", "Opened",
+                     "Kalman SuperTrend flip: the bar closed at 0.003955, above the upper band 0.00395418; entered at "
+                     "the public quote"],
+                    ["Dec 25, 3:00 PM", "ZIL", "Short", "Opened",
+                     "Kalman SuperTrend flip: the bar closed at 0.0010222, below the lower band 0.0010567; entered at "
+                     "the public quote"],
+                ],
+                "7 signals, 2 skipped · newest first, Manila time",
+            ),
+            "squeeze-breakout": (
+                "Squeeze Breakout",
+                [
+                    ["1000PEPE", "Long", "$20.00", "0.0040612", "0.0040044", "−$0.28 −1.40%", "0.0038324", "Dec 25, 7:00 PM"],
+                    ["SKYAI", "Short", "$20.00", "0.07321", "0.08587", "−$3.46 −17.29%", "0.095196", "Dec 25, 4:00 PM"],
+                ],
+                "Open trades 2 −$3.74 unrealised, before fees and funding",
+                [
+                    ["Dec 25, 7:00 PM", "1000PEPE", "Long", "Opened",
+                     "squeeze box breakout: the bar closed at 0.0040542, above the box high 0.0039812; entered at the "
+                     "public quote"],
+                    ["Dec 25, 4:00 PM", "SKYAI", "Short", "Opened",
+                     "squeeze box breakout: the bar closed at 0.07304, below the box low 0.07467; entered at the "
+                     "public quote"],
+                ],
+                "2 signals, 0 skipped · newest first, Manila time",
+            ),
+        }
+        for slug, (name, open_rows, held, signal_rows, signal_note) in cases.items():
+            with self.subTest(tab=slug):
+                page = server.dry_run_page(slug, snapshot).decode()
+                cards = self.cards(page)
+                self.assertEqual(len(cards), 1)
+                card = cards[0]
+                # Below the tab's own paper-run card, in the same column of cards.
+                self.assertLess(page.index(f'data-style="dry" data-run="{slug}"'), page.index(card))
+                self.assertTrue(
+                    visible_text(card).startswith(
+                        f"Scanner · {name} Running Paper v1 Binance perps The scanner's own paper trades for "
+                        f"{name}, on every coin it watches. They are separate from this tab's paper run above: the "
+                        "scanner's balance, results and closed-trade count are its own and are never added to the "
+                        "run's."
+                    ),
+                    visible_text(card)[:300],
+                )
+                parser = parse_btc(card)
+                self.assertEqual(
+                    btc_text(parser, "th", anc_cls="sc-open"),
+                    ["Coin", "Side", "Size", "Entry price", "Price now", "Unrealised", "Stop-loss", "Opened"],
+                )
+                self.assertEqual(self.rows(card, "sc-open"), open_rows)
+                self.assertIn(
+                    "Unrealised is before fees and funding: the price move since entry, at the scanner's last quote "
+                    "on the side a close would fill (the bid for a long, the ask for a short). Prices are from its "
+                    "check at Dec 25, 8:23 PM. Prices are in USDT.",
+                    section_text(card, "Scanner open trades"),
+                )
+                self.assertTrue(section_text(card, "Scanner figures").endswith(held))
+                self.assertEqual(section_text(card, "Scanner closed trades"), "Closed trades No closed trades yet")
+                self.assertEqual(self.rows(card, "sc-recent"), signal_rows)
+                self.assertEqual(btc_text(parser, "p", cls="sc-note", anc_attrs={"aria-label": "Scanner signals"}),
+                                 [signal_note])
+                self.assertNotRegex(card, r"<(form|button|input|select|textarea)\b")
+
+    def test_tabs_of_strategies_the_scanner_has_switched_off_say_it_is_not_used(self):
+        snapshot = self.snapshot({"scanner": scanner_live_files()})
+        for slug, name in (
+            ("session-breakout", "Session Breakout"),
+            ("amd-po3", "AMD Po3"),
+            ("adaptive-volatility-trend", "Adaptive Volatility Trend"),
+        ):
+            with self.subTest(tab=slug):
+                cards = self.cards(server.dry_run_page(slug, snapshot))
+                self.assertEqual(len(cards), 1)
+                self.assertEqual(
+                    visible_text(cards[0]),
+                    f"Scanner · {name} Running Paper v1 Binance perps Not used by the scanner {name} is switched "
+                    "off in scanner v1, so the scanner has no trades or signals for it. Folder in the practice box "
+                    "/home/team/hummingbot/scanner/data/dry_run/scanner/v1/ Every strategy Scanner tab",
+                )
+
+    def test_the_scanner_tabs_open_trades_name_each_strategy_and_link_to_its_tab(self):
+        snapshot = self.snapshot({"scanner": scanner_live_files()})
+        page = server.scanner_page(snapshot).decode()
+        self.assertEqual(
+            re.findall(r'<section class="sc-part[^"]*" aria-label="([^"]+)">', page),
+            ["Status", "Open trades", "Coins and strategies", "Progress to 30 closed trades", "Latest signals"],
+        )
+        part = page[page.rindex("<", 0, page.index('aria-label="Open trades"')):]
+        part = part[: part.index("</section>")]
+        self.assertEqual(
+            btc_text(parse_btc(part), "th"),
+            ["Strategy", "Coin", "Side", "Size", "Entry price", "Price now", "Unrealised", "Stop-loss", "Opened"],
+        )
+        self.assertIn("7 open · newest first, Manila time", visible_text(part))
+        self.assertIn("Unrealised is before fees and funding", visible_text(part))
+        # Newest first by opening time; of two opened together, Squeeze Breakout before Kalman
+        # SuperTrend as the tabs list them, then by coin.
+        expected = [
+            ("kalman-supertrend", "Kalman SuperTrend", "ETH"),
+            ("kalman-supertrend", "Kalman SuperTrend", "PUMP"),
+            ("squeeze-breakout", "Squeeze Breakout", "1000PEPE"),
+            ("kalman-supertrend", "Kalman SuperTrend", "BNB"),
+            ("kalman-supertrend", "Kalman SuperTrend", "1000PEPE"),
+            ("squeeze-breakout", "Squeeze Breakout", "SKYAI"),
+            ("kalman-supertrend", "Kalman SuperTrend", "ZIL"),
+        ]
+        rows = self.rows(part, "sc-open")
+        self.assertEqual([(row[0], row[1]) for row in rows], [(name, coin) for _slug, name, coin in expected])
+        self.assertEqual(
+            re.findall(r'<tr class="ot-row"><td class="ot-strategy" data-label="Strategy">'
+                       r'<a class="ot-link" href="([^"]+)">([^<]+)</a>', part),
+            [(f"/dry-runs/{slug}#scanner-v1", name) for slug, name, _coin in expected],
+        )
+        # The other columns are the strategy tab's own row for that trade, and each link lands on
+        # that tab's Scanner section.
+        for slug, _name, coin in expected:
+            card = self.cards(server.dry_run_page(slug, snapshot))[0]
+            self.assertIn('id="scanner-v1"', card)
+            tab_rows = {row[0]: row for row in self.rows(card, "sc-open")}
+            self.assertEqual(next(row[1:] for row in rows if row[1] == coin and row[0] == _name), tab_rows[coin])
+
+    def test_the_scanners_balance_results_and_count_stay_apart_from_the_runs(self):
+        # The scanner closes the SKYAI Squeeze short on an opposite signal: status.json counts the
+        # trade, state.json drops the position and books the result, trades.jsonl gains the row.
+        def closed_status(body):
+            body["strategies"]["squeeze-breakout"]["closed_trades"] = 1
+            next(item for item in body["coins"] if item["coin"] == "SKYAI")["cells"]["squeeze-breakout"] = "quiet"
+
+        def closed_state(body):
+            body["pairs"]["squeeze-breakout:SKYAI"]["open_position"] = None
+            body["results"] = json.loads(SCANNER_SKYAI_RESULTS)
+
+        closed = self.snapshot({"scanner": scanner_live_files(
+            status=scanner_edit(SCANNER_LIVE_STATUS, closed_status),
+            state=scanner_edit(SCANNER_LIVE_STATE, closed_state),
+            **{"trades.jsonl": SCANNER_SKYAI_TRADE},
+        )})
+        page = server.dry_run_page("squeeze-breakout", closed).decode()
+        card = self.cards(page)[0]
+        # $100.00 start less the trade's −$3.485994… after fees and funding, as the scanner books it.
+        self.assertEqual(
+            section_text(card, "Scanner figures"),
+            "Scanner figures · Squeeze Breakout Paper balance $96.51 Start balance plus its closed trades "
+            "Closed trades 1 of 30 Closed paper trades so far Result −$3.49 Closed trades, after fees and funding "
+            "Open trades 1 −$0.28 unrealised, before fees and funding",
+        )
+        self.assertEqual(
+            self.rows(card, "sc-closed"),
+            [["Dec 25, 8:23 PM", "SKYAI", "Short", "$20.00", "0.07321", "0.08587", "−$3.49", "Opposite signal"]],
+        )
+        self.assertEqual(
+            btc_text(parse_btc(card), "th", anc_cls="sc-closed"),
+            ["Closed", "Coin", "Side", "Size", "Entry price", "Exit price", "Result", "Why it closed"],
+        )
+
+        # The run's own card and its Dashboard tile read the same with or without the scanner's
+        # trade: no scanner figure is added to the run's.
+        alone = self.snapshot()
+        own = re.compile(r'<article class="card btc-card dry-card".*?</article>', re.S)
+        alone_card = own.search(server.dry_run_page("squeeze-breakout", alone).decode()).group(0)
+        self.assertEqual(visible_text(own.search(page).group(0)), visible_text(alone_card))
+        self.assertIn("No closed trade yet", visible_text(alone_card))
+        now_ms = int(SCANNER_LIVE_READ_AT * 1000)
+        self.assertEqual(server.dry_runs_row(closed, now_ms=now_ms), server.dry_runs_row(alone, now_ms=now_ms))
+
+    def test_versions_and_switched_on_strategies_come_from_the_scanners_records(self):
+        with self.subTest(case="no scanner folder yet"):
+            snapshot = self.snapshot()
+            for slug, _name in DRY_RUN_TABS:
+                cards = self.cards(server.dry_run_page(slug, snapshot))
+                self.assertEqual(len(cards), 1)
+                self.assertIn("Scanner not started yet", visible_text(cards[0]))
+            self.assertEqual([path for path in self.box.pulled() if "/scanner/" in path], [])
+
+        with self.subTest(case="a version folder holding only its code"):
+            snapshot = self.snapshot({
+                "scanner": scanner_live_files(),
+                "scanner/v2": {"code/config_scanner_v2.yml": SCANNER_LIVE_CONFIG.replace(b"v1", b"v2")},
+            })
+            self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', server.scanner_page(snapshot).decode()),
+                             ["v1"])
+            for slug, _name in DRY_RUN_TABS:
+                self.assertEqual(
+                    re.findall(r'id="(scanner-v\d+)"', server.dry_run_page(slug, snapshot).decode()), ["scanner-v1"]
+                )
+            # It looked for v2's status and state, found neither, and read nothing more there.
+            self.assertEqual(
+                [path for path in self.box.pulled() if "/scanner/v2/" in path],
+                [f"{SCANNER_ROOT_PULLED}/v2/status.json", f"{SCANNER_ROOT_PULLED}/v2/state.json"],
+            )
+
+        with self.subTest(case="version 2 starts with Session Breakout switched on"):
+            def session_on(body):
+                body["strategies"]["session-breakout"] = {"closed_trades": 0, "enabled": True}
+                for item in body["coins"]:
+                    item["cells"]["session-breakout"] = "quiet"
+
+            def fresh(body):
+                body["pairs"] = {}
+
+            snapshot = self.snapshot({
+                "scanner": scanner_live_files(),
+                "scanner/v2": scanner_live_files(
+                    "v2", status=scanner_edit(SCANNER_LIVE_STATUS, session_on),
+                    state=scanner_edit(SCANNER_LIVE_STATE, fresh), signals=None,
+                ),
+            })
+            self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', server.scanner_page(snapshot).decode()),
+                             ["v2", "v1"])
+            v2, v1 = self.cards(server.dry_run_page("session-breakout", snapshot))
+            self.assertIn('id="scanner-v2"', v2)
+            self.assertEqual(
+                section_text(v2, "Scanner figures"),
+                "Scanner figures · Session Breakout Paper balance $100.00 Start balance; no trade has closed yet "
+                "Closed trades 0 of 30 Closed paper trades so far Result No closed trade yet Shows once a trade closes "
+                "Open trades 0 None open",
+            )
+            self.assertEqual(section_text(v2, "Scanner open trades"), "Open trades No open trades")
+            self.assertEqual(section_text(v2, "Scanner signals"), "Recent signals No signals yet")
+            self.assertIn("Session Breakout is switched off in scanner v1", visible_text(v1))
+            # A tab both versions use shows each version's own section, newest first.
+            kalman_v2, kalman_v1 = self.cards(server.dry_run_page("kalman-supertrend", snapshot))
+            self.assertEqual(section_text(kalman_v2, "Scanner open trades"), "Open trades No open trades")
+            self.assertEqual(len(self.rows(kalman_v1, "sc-open")), 5)
 
 
 # Dashboard rows captain's ask: real readings from the host at 11:55:41 AM Manila on Dec 25,
