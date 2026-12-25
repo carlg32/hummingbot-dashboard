@@ -167,8 +167,21 @@ Intents:
 - Bot-count cards captain's ask: the Dashboard at / loses its Running, With data and On standby
   cards and any wording about those counts, so Total Balance and Accounts sit right under the
   title with no gap; the rest of the page stays, and other pages keep their own small cards.
+- Perps XEMM pages captain's ask: /perps-xemm gains a Scanner strip and, right under it, a Profit and
+  positions strip in the Spot XEMM style. /perps-xemm/scanner reads only the perp scanner's
+  corridors.json: last scan, coins, exchanges, routes screened and passing; Scanner stopped or late
+  after 10 minutes with the last scan time; passing routes best first against the required edge from
+  the file's settings; funding per 8 h as you pay or you receive, shown but not subtracted; failed
+  routes in a closed section in plain words; no estimated $ per day. /perps-xemm/positions judges each
+  recorded perp run's trade by its real total, netting the run's trade file with conf_perp_close_*
+  files by container, exchange and pair in time order so a close counts once: JELLYJELLY on hb4 is
+  Closed later near -$0.43, STRN on hb4 matches its -0.1626, the BNB runs on hb1 leave nothing open,
+  and early SOL files with no run summary are left out. Price now, Leverage, Distance to liquidation
+  and Last checked read not available, never 0, and open positions say they come from trade records,
+  not confirmed on the exchange. Display only.
 """
 
+import html
 import http.client
 import io
 import json
@@ -220,6 +233,11 @@ def setUpModule():
     scanner_patcher = mock.patch.object(server, "SPOT_SCANNER_FILE", Path(_RUNS_FOLDER.name) / "none-corridors.json")
     scanner_patcher.start()
     unittest.addModuleCleanup(scanner_patcher.stop)
+    perp_scanner_patcher = mock.patch.object(
+        server, "PERP_SCANNER_FILE", Path(_RUNS_FOLDER.name) / "none-perp-corridors.json"
+    )
+    perp_scanner_patcher.start()
+    unittest.addModuleCleanup(perp_scanner_patcher.stop)
     unittest.addModuleCleanup(_RUNS_FOLDER.cleanup)
 
 
@@ -5853,6 +5871,741 @@ class SpotXemmScannerTest(unittest.TestCase):
         self.assertIn('<a href="/spot-xemm" aria-label="Spot XEMM" aria-current="page">', page)
         self.assertIn('<a href="/spot-xemm">&lsaquo; Back to Spot XEMM</a>', page)
         self.assertIn('<meta http-equiv="refresh" content="120">', page)
+
+
+# The perp scanner's corridors.json as the host held it, cut to 12 of its 200 measured routes (seven
+# that pass every rule, five that failed) and without its venue_stats and history.
+PERP_SCANNER_JSON = """\
+{
+ "asof": "2026-12-25T05:01:00Z",
+ "settings": {"clip_usd": 20.0, "lead_min_net_bps": 5.0, "required_edge_bps": 19.0, "target_edge_bps": 40.0, "spread_rule": "max(5.0 bp, 0.5 x net at clip)", "capacity_floor_bps": 0.0, "cycle_seconds": 120.0, "volume_check": true, "include_unknown_volume": false},
+ "stats": {"cycle": 40, "ts": 1798174860.6890197, "venues_ok": ["binance_perp", "gate_io_perp", "grvt_perp", "lighter_perp", "okx_perp", "hyperliquid_perp", "bitget_perp", "bybit_perp", "derive_perp", "evedex_perp", "pacifica_perp", "decibel_perp", "architect_perp", "backpack_perp"], "venues_failed": {}, "venues_auth_blocked": ["decibel_perp", "architect_perp"], "usdc_usdt_mid": 1.000405, "assets_on_2plus_venues": 963, "corridors_screened": 31144, "corridors_net_above_min_at_top": 3749, "corridors_below_min_notional": 2084, "candidates": 200, "books_needed": 197, "books_fetched": 197, "measured": 200, "leads": 98, "seconds_discovery": 4.4, "seconds_total": 52.6},
+ "corridors": [
+  {"key": "SAMSUNG:okx_perp:grvt_perp:buy", "base": "SAMSUNG", "side": "buy", "maker": "okx_perp", "taker": "grvt_perp", "maker_symbol": "SAMSUNG-USDT-SWAP", "taker_symbol": "SAMSUNG_USDT_Perp", "maker_quote": "USDT", "taker_quote": "USDT", "cross_quote": false, "screen_net_bps": 162.122, "net_top_bps": 162.122, "net_at_clip_bps": 162.122, "gross_top_bps": 168.622, "hedge_slip_bps": 0.0, "capacity_usd": 166633.06, "capacity_open": true, "top_only_book": false, "maker_book_source": "rest", "hedge_book_source": "rest", "maker_spread_bps": 0.733, "spread_cap_bps": 81.061, "maker_top_usd": 1282.16, "hedge_top_usd": 2995.92, "maker_vol_usd": 18113669.736, "taker_vol_usd": 91856.501, "maker_fee_bps": 2.0, "taker_fee_bps": 4.5, "maker_fee_status": "BASE_TIER", "taker_fee_status": "MEASURED", "maker_funding_bps_8h": null, "hedge_funding_bps_8h": 0.0, "funding_carry_bps_8h": null, "funding_flag": null, "maker_open_interest_usd": null, "hedge_open_interest_usd": 18903.325, "mid_gap_bps": 170.082, "est_daily_usd": 1468.309, "volume_check": "ok", "volume_share_at_quote": 1.0, "below_min": [], "flags": [], "blockers": [], "lead": true, "persist": {"coverage_hours": 23, "hours_in_profit": 23, "hours_lead": 22, "share": 1.0, "lead_share": 0.9565217391304348, "avg_pos_net_bps": 122.97016876350808, "cycles": 661, "hit_rate": 0.9213313161875946, "dip_share": 0.0, "worst_net_bps": 27.676852966840045}, "measured_ts": 1798174906.203, "buffer_bps": 143.122, "strategy_ready": true},
+  {"key": "KORU:bitget_perp:bybit_perp:sell", "base": "KORU", "side": "sell", "maker": "bitget_perp", "taker": "bybit_perp", "maker_symbol": "KORUUSDT", "taker_symbol": "KORUUSDT", "maker_quote": "USDT", "taker_quote": "USDT", "cross_quote": false, "screen_net_bps": 120.552, "net_top_bps": 120.552, "net_at_clip_bps": 120.552, "gross_top_bps": 128.052, "hedge_slip_bps": 0.0, "capacity_usd": 1279513.65, "capacity_open": true, "top_only_book": false, "maker_book_source": "rest", "hedge_book_source": "rest", "maker_spread_bps": 1.489, "spread_cap_bps": 60.276, "maker_top_usd": 801.286, "hedge_top_usd": 12116.259, "maker_vol_usd": 71807158.049, "taker_vol_usd": 13353641.51, "maker_fee_bps": 2.0, "taker_fee_bps": 5.5, "maker_fee_status": "VENUE_METADATA", "taker_fee_status": "BASE_TIER", "maker_funding_bps_8h": 0.0, "hedge_funding_bps_8h": 0.0, "funding_carry_bps_8h": 0.0, "funding_flag": null, "maker_open_interest_usd": null, "hedge_open_interest_usd": 8450991.64, "mid_gap_bps": 136.604, "est_daily_usd": 4328.263, "volume_check": "ok", "volume_share_at_quote": 1.0, "below_min": [], "flags": [], "blockers": [], "lead": true, "persist": {"coverage_hours": 23, "hours_in_profit": 23, "hours_lead": 9, "share": 1.0, "lead_share": 0.391304347826087, "avg_pos_net_bps": 56.94743428787082, "cycles": 661, "hit_rate": 0.6278366111951589, "dip_share": 0.0, "worst_net_bps": 6.035870055647978}, "measured_ts": 1798174906.203, "buffer_bps": 101.552, "strategy_ready": true},
+  {"key": "SAMSUNG:grvt_perp:bybit_perp:sell", "base": "SAMSUNG", "side": "sell", "maker": "grvt_perp", "taker": "bybit_perp", "maker_symbol": "SAMSUNG_USDT_Perp", "taker_symbol": "SAMSUNGUSDT", "maker_quote": "USDT", "taker_quote": "USDT", "cross_quote": false, "screen_net_bps": 114.87, "net_top_bps": 114.87, "net_at_clip_bps": 114.87, "gross_top_bps": 120.36, "hedge_slip_bps": 0.0, "capacity_usd": 75951.75, "capacity_open": true, "top_only_book": false, "maker_book_source": "rest", "hedge_book_source": "rest", "maker_spread_bps": 3.604, "spread_cap_bps": 57.435, "maker_top_usd": 1541.512, "hedge_top_usd": 1717.612, "maker_vol_usd": 91856.501, "taker_vol_usd": 10352641.803, "maker_fee_bps": -0.01, "taker_fee_bps": 5.5, "maker_fee_status": "MEASURED", "taker_fee_status": "BASE_TIER", "maker_funding_bps_8h": 0.0, "hedge_funding_bps_8h": -12.183, "funding_carry_bps_8h": -12.183, "funding_flag": null, "maker_open_interest_usd": 18903.325, "hedge_open_interest_usd": 11396949.73, "mid_gap_bps": 120.372, "est_daily_usd": 5.276, "volume_check": "no_prints", "volume_share_at_quote": null, "below_min": [], "flags": [], "blockers": [], "lead": true, "persist": {"coverage_hours": 23, "hours_in_profit": 23, "hours_lead": 23, "share": 1.0, "lead_share": 1.0, "avg_pos_net_bps": 91.95170162510169, "cycles": 661, "hit_rate": 0.9909228441754917, "dip_share": 0.0, "worst_net_bps": 32.91848625154259}, "measured_ts": 1798174906.203, "buffer_bps": 95.87, "strategy_ready": true},
+  {"key": "SAMSUNG:okx_perp:gate_io_perp:buy", "base": "SAMSUNG", "side": "buy", "maker": "okx_perp", "taker": "gate_io_perp", "maker_symbol": "SAMSUNG-USDT-SWAP", "taker_symbol": "SAMSUNG_USDT", "maker_quote": "USDT", "taker_quote": "USDT", "cross_quote": false, "screen_net_bps": 91.673, "net_top_bps": 91.673, "net_at_clip_bps": 91.673, "gross_top_bps": 101.173, "hedge_slip_bps": 0.0, "capacity_usd": 478590.772, "capacity_open": true, "top_only_book": false, "maker_book_source": "rest", "hedge_book_source": "rest", "maker_spread_bps": 0.733, "spread_cap_bps": 45.837, "maker_top_usd": 1282.16, "hedge_top_usd": 1415.001, "maker_vol_usd": 18113669.736, "taker_vol_usd": 12048476.0, "maker_fee_bps": 2.0, "taker_fee_bps": 7.5, "maker_fee_status": "BASE_TIER", "taker_fee_status": "VENUE_METADATA", "maker_funding_bps_8h": null, "hedge_funding_bps_8h": 1.446, "funding_carry_bps_8h": null, "funding_flag": null, "maker_open_interest_usd": null, "hedge_open_interest_usd": null, "mid_gap_bps": 101.169, "est_daily_usd": 830.267, "volume_check": "ok", "volume_share_at_quote": 1.0, "below_min": [], "flags": [], "blockers": [], "lead": true, "persist": {"coverage_hours": 23, "hours_in_profit": 18, "hours_lead": 15, "share": 0.782608695652174, "lead_share": 0.6521739130434783, "avg_pos_net_bps": 78.66327703067776, "cycles": 661, "hit_rate": 0.6792738275340393, "dip_share": 0.23751891074130105, "worst_net_bps": -13.866812227074401}, "measured_ts": 1798174906.204, "buffer_bps": 72.673, "strategy_ready": true},
+  {"key": "DRV:derive_perp:bybit_perp:buy", "base": "DRV", "side": "buy", "maker": "derive_perp", "taker": "bybit_perp", "maker_symbol": "DRV-PERP", "taker_symbol": "DRVUSDT", "maker_quote": "USDC", "taker_quote": "USDT", "cross_quote": true, "screen_net_bps": 28.323, "net_top_bps": 28.323, "net_at_clip_bps": 28.323, "gross_top_bps": 34.823, "hedge_slip_bps": 0.0, "capacity_usd": 7316.244, "capacity_open": false, "top_only_book": true, "maker_book_source": "ticker_top", "hedge_book_source": "rest", "maker_spread_bps": 5.981, "spread_cap_bps": 14.162, "maker_top_usd": 5247.291, "hedge_top_usd": 88.934, "maker_vol_usd": 356710.925, "taker_vol_usd": 1396726.956, "maker_fee_bps": 1.0, "taker_fee_bps": 5.5, "maker_fee_status": "VENUE_METADATA", "taker_fee_status": "BASE_TIER", "maker_funding_bps_8h": 1.0, "hedge_funding_bps_8h": -5.073, "funding_carry_bps_8h": 6.073, "funding_flag": null, "maker_open_interest_usd": 167198.616, "hedge_open_interest_usd": 2367290.86, "mid_gap_bps": 36.306, "est_daily_usd": 5.052, "volume_check": "not_checked", "volume_share_at_quote": null, "below_min": [], "flags": [], "blockers": [], "lead": true, "persist": {"coverage_hours": 23, "hours_in_profit": 23, "hours_lead": 0, "share": 1.0, "lead_share": 0.0, "avg_pos_net_bps": 36.889188701723086, "cycles": 661, "hit_rate": 0.4568835098335855, "dip_share": 0.02874432677760963, "worst_net_bps": -8.415370117242723}, "measured_ts": 1798174906.208, "buffer_bps": 9.323, "strategy_ready": true},
+  {"key": "SAMSUNG:grvt_perp:pacifica_perp:sell", "base": "SAMSUNG", "side": "sell", "maker": "grvt_perp", "taker": "pacifica_perp", "maker_symbol": "SAMSUNG_USDT_Perp", "taker_symbol": "SAMSUNG", "maker_quote": "USDT", "taker_quote": "USDC", "cross_quote": true, "screen_net_bps": 51.804, "net_top_bps": 16.474, "net_at_clip_bps": 16.474, "gross_top_bps": 20.464, "hedge_slip_bps": 0.0, "capacity_usd": 1906.939, "capacity_open": false, "top_only_book": false, "maker_book_source": "rest", "hedge_book_source": "rest", "maker_spread_bps": 3.604, "spread_cap_bps": 8.237, "maker_top_usd": 1541.512, "hedge_top_usd": 263.086, "maker_vol_usd": 91856.501, "taker_vol_usd": 236315.133, "maker_fee_bps": -0.01, "taker_fee_bps": 4.0, "maker_fee_status": "MEASURED", "taker_fee_status": "BASE_TIER", "maker_funding_bps_8h": 0.0, "hedge_funding_bps_8h": 0.0, "funding_carry_bps_8h": 0.0, "funding_flag": null, "maker_open_interest_usd": 18903.325, "hedge_open_interest_usd": 282345.686, "mid_gap_bps": 54.295, "est_daily_usd": 0.757, "volume_check": "no_prints", "volume_share_at_quote": null, "below_min": [], "flags": [], "blockers": [], "lead": true, "persist": {"coverage_hours": 23, "hours_in_profit": 23, "hours_lead": 20, "share": 1.0, "lead_share": 0.8695652173913043, "avg_pos_net_bps": 47.08309587982287, "cycles": 661, "hit_rate": 0.7322239031770046, "dip_share": 0.001512859304084735, "worst_net_bps": -3.3194545230493224}, "measured_ts": 1798174906.212, "buffer_bps": -2.526, "strategy_ready": false},
+  {"key": "AERO:binance_perp:backpack_perp:sell", "base": "AERO", "side": "sell", "maker": "binance_perp", "taker": "backpack_perp", "maker_symbol": "AEROUSDT", "taker_symbol": "AERO_USDC_PERP", "maker_quote": "USDT", "taker_quote": "USDC", "cross_quote": true, "screen_net_bps": 59.36, "net_top_bps": 6.527, "net_at_clip_bps": 6.527, "gross_top_bps": 13.527, "hedge_slip_bps": 0.0, "capacity_usd": 34494.735, "capacity_open": false, "top_only_book": false, "maker_book_source": "rest", "hedge_book_source": "rest", "maker_spread_bps": 2.441, "spread_cap_bps": 5.0, "maker_top_usd": 183.304, "hedge_top_usd": 6158.329, "maker_vol_usd": 12999221.962, "taker_vol_usd": 180070.424, "maker_fee_bps": 2.0, "taker_fee_bps": 5.0, "maker_fee_status": "BASE_TIER", "taker_fee_status": "BASE_TIER", "maker_funding_bps_8h": 0.5, "hedge_funding_bps_8h": null, "funding_carry_bps_8h": null, "funding_flag": null, "maker_open_interest_usd": null, "hedge_open_interest_usd": null, "mid_gap_bps": 65.573, "est_daily_usd": 42.421, "volume_check": "not_checked", "volume_share_at_quote": null, "below_min": [], "flags": [], "blockers": [], "lead": true, "persist": {"coverage_hours": 23, "hours_in_profit": 10, "hours_lead": 0, "share": 0.43478260869565216, "lead_share": 0.0, "avg_pos_net_bps": 31.542542415960458, "cycles": 661, "hit_rate": 0.12859304084720122, "dip_share": 0.518910741301059, "worst_net_bps": -14.950000000001362}, "measured_ts": 1798174906.212, "buffer_bps": -12.473, "strategy_ready": false},
+  {"key": "INIT:gate_io_perp:bybit_perp:buy", "base": "INIT", "side": "buy", "maker": "gate_io_perp", "taker": "bybit_perp", "maker_symbol": "INIT_USDT", "taker_symbol": "INITUSDT", "maker_quote": "USDT", "taker_quote": "USDT", "cross_quote": false, "screen_net_bps": 180.575, "net_top_bps": 177.814, "net_at_clip_bps": 177.613, "gross_top_bps": 182.314, "hedge_slip_bps": 0.197, "capacity_usd": 2237.709, "capacity_open": true, "top_only_book": false, "maker_book_source": "rest", "hedge_book_source": "rest", "maker_spread_bps": 6.438, "spread_cap_bps": 88.807, "maker_top_usd": 16.148, "hedge_top_usd": 12.126, "maker_vol_usd": 11915537.0, "taker_vol_usd": 70545428.769, "maker_fee_bps": -1.0, "taker_fee_bps": 5.5, "maker_fee_status": "VENUE_METADATA", "taker_fee_status": "BASE_TIER", "maker_funding_bps_8h": -48.95, "hedge_funding_bps_8h": 1.0, "funding_carry_bps_8h": -49.95, "funding_flag": "carry_receive", "maker_open_interest_usd": null, "hedge_open_interest_usd": 7689085.09, "mid_gap_bps": 182.783, "est_daily_usd": 1058.178, "volume_check": "not_checked", "volume_share_at_quote": null, "below_min": [], "flags": [], "blockers": ["maker_top<40usd", "hedge_top<40usd"], "lead": false, "persist": {"coverage_hours": 23, "hours_in_profit": 9, "hours_lead": 0, "share": 0.391304347826087, "lead_share": 0.0, "avg_pos_net_bps": 125.74209964634267, "cycles": 661, "hit_rate": 0.8819969742813918, "dip_share": 0.6671709531013617, "worst_net_bps": -12.942590385379592}, "measured_ts": 1798174906.203, "buffer_bps": 158.613, "strategy_ready": true},
+  {"key": "BTW:bybit_perp:bitget_perp:sell", "base": "BTW", "side": "sell", "maker": "bybit_perp", "taker": "bitget_perp", "maker_symbol": "BTWUSDT", "taker_symbol": "BTWUSDT", "maker_quote": "USDT", "taker_quote": "USDT", "cross_quote": false, "screen_net_bps": 161.047, "net_top_bps": 152.018, "net_at_clip_bps": 152.018, "gross_top_bps": 160.018, "hedge_slip_bps": 0.0, "capacity_usd": 3200.362, "capacity_open": true, "top_only_book": false, "maker_book_source": "rest", "hedge_book_source": "rest", "maker_spread_bps": 4.599, "spread_cap_bps": 76.009, "maker_top_usd": 17.398, "hedge_top_usd": 183.18, "maker_vol_usd": 66933351.644, "taker_vol_usd": 18814213.986, "maker_fee_bps": 2.0, "taker_fee_bps": 6.0, "maker_fee_status": "BASE_TIER", "taker_fee_status": "VENUE_METADATA", "maker_funding_bps_8h": 1.0, "hedge_funding_bps_8h": -818.72, "funding_carry_bps_8h": -819.72, "funding_flag": "carry_receive", "maker_open_interest_usd": 5223909.76, "hedge_open_interest_usd": null, "mid_gap_bps": 171.825, "est_daily_usd": 5087.55, "volume_check": "suspect", "volume_share_at_quote": 0.124, "below_min": [], "flags": ["suspect_volume"], "blockers": ["flag:suspect_volume", "maker_top<40usd"], "lead": false, "persist": {"coverage_hours": 23, "hours_in_profit": 23, "hours_lead": 2, "share": 1.0, "lead_share": 0.08695652173913043, "avg_pos_net_bps": 92.13032470505001, "cycles": 661, "hit_rate": 0.9409984871406959, "dip_share": 0.0, "worst_net_bps": 5.063793267854213}, "measured_ts": 1798174906.203, "buffer_bps": 133.018, "strategy_ready": true},
+  {"key": "SAMSUNG:pacifica_perp:okx_perp:sell", "base": "SAMSUNG", "side": "sell", "maker": "pacifica_perp", "taker": "okx_perp", "maker_symbol": "SAMSUNG", "taker_symbol": "SAMSUNG-USDT-SWAP", "maker_quote": "USDC", "taker_quote": "USDT", "cross_quote": true, "screen_net_bps": 106.988, "net_top_bps": 141.988, "net_at_clip_bps": 141.988, "gross_top_bps": 148.488, "hedge_slip_bps": 0.0, "capacity_usd": 42687.7, "capacity_open": true, "top_only_book": false, "maker_book_source": "rest", "hedge_book_source": "rest", "maker_spread_bps": 71.056, "spread_cap_bps": 70.994, "maker_top_usd": 263.086, "hedge_top_usd": 2278.047, "maker_vol_usd": 236315.133, "taker_vol_usd": 18113669.736, "maker_fee_bps": 1.5, "taker_fee_bps": 5.0, "maker_fee_status": "BASE_TIER", "taker_fee_status": "BASE_TIER", "maker_funding_bps_8h": 0.0, "hedge_funding_bps_8h": null, "funding_carry_bps_8h": null, "funding_flag": null, "maker_open_interest_usd": 282345.686, "hedge_open_interest_usd": null, "mid_gap_bps": 115.161, "est_daily_usd": 16.777, "volume_check": "no_prints", "volume_share_at_quote": 1.0, "below_min": [], "flags": ["spread_too_wide"], "blockers": ["flag:spread_too_wide"], "lead": false, "persist": {"coverage_hours": 23, "hours_in_profit": 23, "hours_lead": 7, "share": 1.0, "lead_share": 0.30434782608695654, "avg_pos_net_bps": 72.48746464840575, "cycles": 661, "hit_rate": 0.7095310136157338, "dip_share": 0.001512859304084735, "worst_net_bps": -5.39254003967017}, "measured_ts": 1798174906.211, "buffer_bps": 122.988, "strategy_ready": true},
+  {"key": "UNITREE:lighter_perp:bybit_perp:buy", "base": "UNITREE", "side": "buy", "maker": "lighter_perp", "taker": "bybit_perp", "maker_symbol": "UNITREE", "taker_symbol": "UNITREEUSDT", "maker_quote": "USDC", "taker_quote": "USDT", "cross_quote": true, "screen_net_bps": 34.969, "net_top_bps": 4.031, "net_at_clip_bps": 4.031, "gross_top_bps": 9.531, "hedge_slip_bps": 0.0, "capacity_usd": 1482.04, "capacity_open": false, "top_only_book": false, "maker_book_source": "rest", "hedge_book_source": "rest", "maker_spread_bps": 3.635, "spread_cap_bps": 5.0, "maker_top_usd": 154.764, "hedge_top_usd": 65.942, "maker_vol_usd": 240471.23, "taker_vol_usd": 2095725.656, "maker_fee_bps": 0.0, "taker_fee_bps": 5.5, "maker_fee_status": "VENUE_METADATA", "taker_fee_status": "BASE_TIER", "maker_funding_bps_8h": null, "hedge_funding_bps_8h": 0.0, "funding_carry_bps_8h": null, "funding_flag": null, "maker_open_interest_usd": 1204914.632, "hedge_open_interest_usd": 2491278.34, "mid_gap_bps": 43.348, "est_daily_usd": 0.485, "volume_check": "not_checked", "volume_share_at_quote": null, "below_min": [], "flags": [], "blockers": ["net<5bp"], "lead": false, "persist": {"coverage_hours": 23, "hours_in_profit": 21, "hours_lead": 0, "share": 0.9130434782608695, "lead_share": 0.0, "avg_pos_net_bps": 7.101256520388446, "cycles": 661, "hit_rate": 0.0015128593040847202, "dip_share": 0.1316187594553706, "worst_net_bps": -14.663939871545452}, "measured_ts": 1798174906.214, "buffer_bps": -14.969, "strategy_ready": false},
+  {"key": "CVXSTOCK:bybit_perp:bitget_perp:sell", "base": "CVXSTOCK", "side": "sell", "maker": "bybit_perp", "taker": "bitget_perp", "maker_symbol": "CVXSTOCKUSDT", "taker_symbol": "CVXSTOCKUSDT", "maker_quote": "USDT", "taker_quote": "USDT", "cross_quote": false, "screen_net_bps": 36.246, "net_top_bps": 17.215, "net_at_clip_bps": 1.462, "gross_top_bps": 25.215, "hedge_slip_bps": 15.793, "capacity_usd": 95.4, "capacity_open": false, "top_only_book": false, "maker_book_source": "rest", "hedge_book_source": "rest", "maker_spread_bps": 4.283, "spread_cap_bps": 5.0, "maker_top_usd": 243.82, "hedge_top_usd": 2.097, "maker_vol_usd": 120384.127, "taker_vol_usd": 24673.149, "maker_fee_bps": 2.0, "taker_fee_bps": 6.0, "maker_fee_status": "BASE_TIER", "taker_fee_status": "VENUE_METADATA", "maker_funding_bps_8h": 0.0, "hedge_funding_bps_8h": 0.0, "funding_carry_bps_8h": 0.0, "funding_flag": null, "maker_open_interest_usd": 153646.13, "hedge_open_interest_usd": null, "mid_gap_bps": 43.492, "est_daily_usd": 0.088, "volume_check": "not_checked", "volume_share_at_quote": null, "below_min": [], "flags": [], "blockers": ["net<5bp", "hedge_top<40usd"], "lead": false, "persist": {"coverage_hours": 23, "hours_in_profit": 11, "hours_lead": 0, "share": 0.4782608695652174, "lead_share": 0.0, "avg_pos_net_bps": 37.77644158813334, "cycles": 661, "hit_rate": 0.17397881996974282, "dip_share": 0.5582450832072617, "worst_net_bps": -7.999999999999999}, "measured_ts": 1798174906.206, "buffer_bps": -17.538, "strategy_ready": false}
+ ]
+}
+"""
+PERP_SCANNER_ASOF = datetime(2026, 12, 25, 5, 1, 0, tzinfo=timezone.utc)
+# Typed by hand from the fixture: the edge minus the file's 19 bp required edge, the largest order
+# with + where the fetched book ran out and ^ where the exchange gave only its best price, the
+# maker's then the hedge's 24 h volume, and funding carry per 8 h by its sign.
+PERP_SCANNER_LEAD_ROWS = [
+    ["SAMSUNG", "Buy", "OKX → GRVT", "162.1 bp", "Clears 143.1 bp above", "$166,633+", "0.7 bp",
+     "$18.1M | hedge $91.9K", "Not in the feed", "23 of 24 | 1 h not scanned", "OK"],
+    ["KORU", "Sell", "Bitget → Bybit", "120.6 bp", "Clears 101.6 bp above", "$1,279,514+", "1.5 bp",
+     "$71.8M | hedge $13.4M", "0 bp | nothing either way", "23 of 24 | 1 h not scanned", "OK"],
+    ["SAMSUNG", "Sell", "GRVT → Bybit", "114.9 bp", "Clears 95.9 bp above", "$75,952+", "3.6 bp",
+     "$91.9K | hedge $10.4M", "12.2 bp | you receive", "23 of 24 | 1 h not scanned", "No trades in the sample"],
+    ["SAMSUNG", "Buy", "OKX → Gate", "91.7 bp", "Clears 72.7 bp above", "$478,591+", "0.7 bp",
+     "$18.1M | hedge $12.0M", "Not in the feed", "18 of 24 | 1 h not scanned", "OK"],
+    ["DRV", "Buy", "Derive → Bybit", "28.3 bp", "Clears 9.3 bp above", "$7,316^", "6.0 bp",
+     "$357K | hedge $1.4M", "6.1 bp | you pay", "23 of 24 | 1 h not scanned", "Not checked"],
+    ["SAMSUNG", "Sell", "GRVT → Pacifica", "16.5 bp", "Does not clear 2.5 bp below", "$1,907", "3.6 bp",
+     "$91.9K | hedge $236K", "0 bp | nothing either way", "23 of 24 | 1 h not scanned", "No trades in the sample"],
+    ["AERO", "Sell", "Binance → Backpack", "6.5 bp", "Does not clear 12.5 bp below", "$34,495", "2.4 bp",
+     "$13.0M | hedge $180K", "Not in the feed", "10 of 24 | 1 h not scanned", "Not checked"],
+]
+
+
+class PerpTableParser(HTMLParser):
+    """Each row's cell texts of one table by class. A <small> or <li> starts a new part of its
+    cell, and the parts join with " | "."""
+
+    def __init__(self, table_class):
+        super().__init__()
+        self.table_class = table_class
+        self.inside = False
+        self.rows = []
+        self.parts = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "table" and self.table_class in (attrs.get("class") or "").split():
+            self.inside = True
+        elif self.inside and tag == "tr":
+            self.rows.append([])
+        elif self.inside and tag in {"th", "td"}:
+            self.parts = [[]]
+        elif self.parts is not None and tag in {"small", "li"}:
+            self.parts.append([])
+
+    def handle_endtag(self, tag):
+        if tag == "table":
+            self.inside = False
+        elif self.parts is not None and tag in {"th", "td"}:
+            texts = [clean("".join(part)) for part in self.parts]
+            self.rows[-1].append(" | ".join(text for text in texts if text))
+            self.parts = None
+
+    def handle_data(self, data):
+        if self.parts is not None:
+            self.parts[-1].append(data)
+
+
+def perp_table(page, table_class):
+    parser = PerpTableParser(table_class)
+    parser.feed(page.decode() if isinstance(page, bytes) else page)
+    columns, *rows = parser.rows
+    return columns, rows
+
+
+class PerpsXemmScannerTest(unittest.TestCase):
+    """Captain's ask: /perps-xemm gets a Scanner strip and, right under it, a Profit and positions
+    strip in the Spot XEMM style, and /perps-xemm/scanner is a read-only page built from the perp
+    scanner's corridors.json alone, which says Scanner stopped or late after 10 minutes."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.path = self.folder / "corridors.json"
+        patcher = mock.patch.object(server, "PERP_SCANNER_FILE", self.path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.at(PERP_SCANNER_ASOF + timedelta(minutes=2, seconds=1))
+
+    def at(self, moment):
+        patcher = mock.patch.object(server, "spot_scanner_clock", return_value=moment)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write(self, text=PERP_SCANNER_JSON):
+        self.path.write_bytes(text.encode("utf-8") if isinstance(text, str) else text)
+
+    def write_changed(self, change):
+        body = json.loads(PERP_SCANNER_JSON)
+        change(body)
+        self.write(json.dumps(body))
+
+    def page(self):
+        sent = []
+        direct_handler(server.PERP_SCANNER_PATH, sent.append).do_GET()
+        return sent[0].decode()
+
+    def perps_xemm(self):
+        state = {
+            "dashboard": {"rows": [make_row("hb1", style="Perps XEMM", script="run.yml")], "problem": "", "built_at": None}
+        }
+        with mock.patch.object(server, "PAGE_STATE", state), mock.patch.object(
+            server, "schedule_page_refresh"
+        ), mock.patch.object(server, "load_inventory", return_value=None):
+            return server.serve_type("perps-xemm").decode(), server.serve_type("spot-xemm").decode()
+
+    def strip_text(self, page):
+        start = page.index('<a class="unlabeled-strip px-link"')
+        return visible_text(page[start:page.index("</a>", start)])
+
+    def test_scanner_strip_comes_first_and_profit_and_positions_sits_right_under_it(self):
+        self.write()
+        perps, spot = self.perps_xemm()
+        self.assertEqual(
+            self.strip_text(perps),
+            "Perps XEMM scanner · Running · last scan Dec 25, 1:01 PM, 2 min ago · "
+            "7 routes pass every rule, 5 clear the 19 bp required edge Scanner ›",
+        )
+        start = perps.index('<a class="unlabeled-strip px-link" href="/perps-xemm/scanner">')
+        self.assertEqual(perps.index('<a class="unlabeled-strip'), start)
+        strip_end = perps.index("</a>", start) + len("</a>")
+        self.assertEqual(perps.index('<a class="unlabeled-strip pp-link" href="/perps-xemm/positions">'), strip_end)
+        self.assertNotIn("/perps-xemm/scanner", spot)
+        self.assertNotIn("/perps-xemm/positions", spot)
+
+    def test_strip_still_shows_the_link_with_not_available_when_the_file_cannot_be_read(self):
+        for name, make in {
+            "missing": lambda: None,
+            "half-written": lambda: self.write(PERP_SCANNER_JSON.encode()[: len(PERP_SCANNER_JSON) // 2]),
+            "without required edge": lambda: self.write_changed(lambda body: body["settings"].pop("required_edge_bps")),
+        }.items():
+            with self.subTest(name):
+                self.path.unlink(missing_ok=True)
+                make()
+                perps, _spot = self.perps_xemm()
+                self.assertEqual(self.strip_text(perps), "Perps XEMM scanner · not available Scanner ›")
+
+    def test_a_scan_older_than_10_minutes_reads_scanner_stopped_or_late_with_its_time(self):
+        self.write()
+        self.at(PERP_SCANNER_ASOF + timedelta(minutes=10))
+        perps, _spot = self.perps_xemm()
+        self.assertIn("Running · last scan Dec 25, 1:01 PM, 10 min ago", self.strip_text(perps))
+        self.assertIn('<dd class="ok">Running</dd>', self.page())
+
+        self.at(PERP_SCANNER_ASOF + timedelta(minutes=10, seconds=1))
+        perps, _spot = self.perps_xemm()
+        self.assertEqual(
+            self.strip_text(perps),
+            "Perps XEMM scanner · Scanner stopped or late · last scan Dec 25, 1:01 PM, 10 min ago · "
+            "7 routes passed every rule then Scanner ›",
+        )
+        page = self.page()
+        self.assertIn('<dd class="bad">Scanner stopped or late</dd>', page)
+        self.assertIn(
+            "Scanner stopped or late: the last scan was at Dec 25, 1:01 PM Manila time, 10 min ago, more than "
+            "10 minutes. The scanner writes about every 2 minutes. Everything below is from that scan.",
+            visible_text(page),
+        )
+
+    def test_status_line_has_the_last_scan_coins_exchanges_and_route_counts(self):
+        self.write()
+        status = section_text(self.page(), "Scanner status")
+        # 14 exchanges answered; decibel_perp and architect_perp refused anonymous price reads.
+        self.assertIn(
+            "State Running Last scan 1:01 PM Dec 25, 2 min ago Coins 963 on two or more exchanges "
+            "Exchanges 12 of 14 gave prices Routes screened 31,144 on price alone Pass every rule 7 "
+            "Clear the required edge 5 and pass every rule",
+            status,
+        )
+
+    def test_routes_that_pass_every_rule_are_listed_best_edge_first(self):
+        self.write()
+        columns, rows = perp_table(self.page(), "sx-leads")
+        self.assertEqual(
+            columns,
+            ["Coin", "Side", "Maker → hedge", "Edge after fees", "Above the required edge", "Largest order",
+             "Maker spread", "24 h volume, maker and hedge", "Funding per 8 h", "Hours in profit, of 24",
+             "Volume check"],
+        )
+        self.assertEqual(rows, PERP_SCANNER_LEAD_ROWS)
+
+    def test_required_edge_comes_from_the_scanner_settings(self):
+        self.write_changed(lambda body: body["settings"].update(required_edge_bps=100.0))
+        page = self.page()
+        _columns, rows = perp_table(page, "sx-leads")
+        self.assertEqual(
+            [row[4] for row in rows],
+            ["Clears 62.1 bp above", "Clears 20.6 bp above", "Clears 14.9 bp above", "Does not clear 8.3 bp below",
+             "Does not clear 71.7 bp below", "Does not clear 83.5 bp below", "Does not clear 93.5 bp below"],
+        )
+        self.assertIn("The required edge, 100 bp (1%), comes from the scanner's own settings.", visible_text(page))
+        perps, _spot = self.perps_xemm()
+        self.assertIn("7 routes pass every rule, 3 clear the 100 bp required edge", self.strip_text(perps))
+
+    def test_funding_is_shown_as_paid_or_received_and_not_subtracted_from_the_edge(self):
+        self.write()
+        page = self.page()
+        text = visible_text(page)
+        self.assertIn(
+            "Funding per 8 h: what holding both sides through funding would cost (you pay) or earn (you "
+            "receive). Funding is shown but not subtracted from the edge.",
+            text,
+        )
+        self.assertTrue(
+            text.endswith(
+                "These are price gaps after fees at the time of the scan, not trades or profit. "
+                "Funding is shown but not subtracted from the edge."
+            )
+        )
+
+    def test_failed_routes_sit_in_a_closed_section_with_plain_reasons(self):
+        self.write()
+        page = self.page()
+        self.assertIn('<details class="sx-failed"><summary>Routes that failed: 5</summary>', page)
+        columns, rows = perp_table(page, "sx-fails")
+        self.assertEqual(columns, ["Coin", "Side", "Maker → hedge", "Edge after fees", "Why it did not pass"])
+        self.assertEqual(
+            rows,
+            [
+                ["INIT", "Buy", "Gate → Bybit", "177.6 bp",
+                 "Maker exchange has under $40 at its best price | Hedge exchange has under $40 at its best price"],
+                ["BTW", "Sell", "Bybit → Bitget", "152.0 bp",
+                 "Under half of recent trading on the maker exchange was at its best prices | "
+                 "Maker exchange has under $40 at its best price"],
+                ["SAMSUNG", "Sell", "Pacifica → OKX", "142.0 bp",
+                 "Maker spread 71.1 bp is wider than the 71.0 bp the spread rule allows"],
+                ["UNITREE", "Buy", "Lighter → Bybit", "4.0 bp", "Edge after fees under 5 bp"],
+                ["CVXSTOCK", "Sell", "Bybit → Bitget", "1.5 bp",
+                 "Edge after fees under 5 bp | Hedge exchange has under $40 at its best price"],
+            ],
+        )
+
+    def test_page_leaves_out_estimated_dollars_per_day_and_the_file_path(self):
+        self.write()
+        page = self.page()
+        # KORU's est_daily_usd in the fixture is 4328.263 and BTW's 5087.55.
+        for figure in ("4328", "4,328", "5087", "5,087"):
+            self.assertNotIn(figure, page)
+        self.assertNotIn("per day", visible_text(page))
+        self.assertNotIn(str(self.folder), page)
+        self.assertNotIn("corridors.json", page)
+        self.assertNotIn("perp-scanner-v3", page)
+
+    def test_page_says_in_plain_words_why_the_file_was_not_shown(self):
+        cases = {
+            "missing": (lambda: None, "The scanner's file is not there, so there is nothing to show yet."),
+            "half-written": (
+                lambda: self.write(PERP_SCANNER_JSON.encode()[: len(PERP_SCANNER_JSON) // 2]),
+                "The scanner's file was half-written or damaged when the page read it.",
+            ),
+            "too large": (
+                self.write,
+                "The scanner's file is larger than the 4 MB this page reads, so it was not read.",
+            ),
+            "without scan time": (
+                lambda: self.write_changed(lambda body: body.pop("asof")),
+                "The scanner's file has no scan time, required edge or list of routes, so nothing is shown.",
+            ),
+            "not a file": (lambda: self.path.mkdir(), "The page could not open the scanner's file."),
+        }
+        for name, (make, message) in cases.items():
+            with self.subTest(name):
+                if self.path.is_dir():
+                    self.path.rmdir()
+                self.path.unlink(missing_ok=True)
+                # The fixture is about 19 KB, so a 1 KB limit stands in for a file over 4 MB.
+                limit = 1024 if name == "too large" else server.PERP_SCANNER_MAX_BYTES
+                make()
+                with mock.patch.object(server, "PERP_SCANNER_MAX_BYTES", limit):
+                    if name == "not a file":
+                        with self.assertLogs("bot-page", "WARNING") as logs:
+                            page = self.page()
+                        self.assertEqual(len(logs.output), 1)
+                        self.assertIn("perp scanner file not read", logs.output[0])
+                    else:
+                        page = self.page()
+                self.assertIn(message, visible_text(page))
+                self.assertIn("<h1>Perps XEMM Scanner</h1>", page)
+                self.assertNotIn("<table", page)
+
+    def test_route_serves_the_page_under_the_perps_xemm_tab(self):
+        self.write()
+        page = self.page()
+        self.assertIn("<title>Perps XEMM Scanner · Hummingbot</title>", page)
+        self.assertIn('<a href="/perps-xemm" aria-label="Perps XEMM" aria-current="page">', page)
+        self.assertIn('<a href="/perps-xemm">&lsaquo; Back to Perps XEMM</a>', page)
+        self.assertIn('<meta http-equiv="refresh" content="120">', page)
+
+
+# The other perp runs' run-summary.json files as the review wrote them; hb1's runs 1 and 2 are in
+# HB1_RUN_SUMMARIES. JELLYJELLY's summary says -0.067 and not final because the Binance short was
+# still open when it was written.
+PERP_RUN_SUMMARIES = {
+    "perp-xemm-binance-okx-jellyjelly-1": {
+        "schema": 1, "run_number": 2, "run_folder": "perp-xemm-binance-okx-jellyjelly-1", "container": "hb4",
+        "settings": "conf_perp_xemm_jellyjelly_binance_okx", "style": "Perps XEMM", "pair": "JELLYJELLY",
+        "venues": ["Binance", "OKX"], "start_utc": "2026-12-22T08:35:57Z", "end_utc": "2026-12-22T08:41:35Z",
+        "duration": "5 min", "net_pnl_usd": -0.067, "volume_usd": 51.77, "fills": 4, "funding_usd": 0,
+        "result": "Failed",
+        "quote_note": "USDT and USDC counted as $1; net P&L not final because the Binance short is still open, "
+        "fees and funding not read",
+        "written_utc": "2026-12-22T08:55:00Z",
+    },
+    "perp-xemm-gate_io-okx-strn-1": {
+        "schema": 1, "run_number": 3, "run_folder": "perp-xemm-gate_io-okx-strn-1", "container": "hb4",
+        "settings": "conf_perp_xemm_strn_gate_io_okx", "style": "Perps XEMM", "pair": "STRN",
+        "venues": ["Gate", "OKX"], "start_utc": "2026-12-22T16:50:23Z", "end_utc": "2026-12-22T16:52:08Z",
+        "duration": "1 min", "net_pnl_usd": -0.1626, "volume_usd": 70.64, "fills": 4, "funding_usd": 0,
+        "result": "Partial", "quote_note": "USDT and USDC counted as $1", "written_utc": "2026-12-22T16:58:00Z",
+    },
+    "perp-xemm-kucoin-okx-dos-1": {
+        "schema": 1, "run_number": 1, "run_folder": "perp-xemm-kucoin-okx-dos-1", "container": "hb4",
+        "settings": "conf_perp_xemm_dos_kucoin_okx", "style": "Perps XEMM", "pair": "DOS",
+        "venues": ["KuCoin", "OKX"], "start_utc": "2026-12-22T08:06:52Z", "end_utc": "2026-12-22T08:16:09Z",
+        "duration": "9 min", "net_pnl_usd": 0, "volume_usd": 0, "fills": 0, "funding_usd": 0,
+        "result": "Failed", "quote_note": "USDT and USDC counted as $1", "written_utc": "2026-12-22T08:25:00Z",
+    },
+    "perp-xemm-bnb-grvt-lighter-3": {
+        "schema": 1, "run_number": 3, "run_folder": "perp-xemm-bnb-grvt-lighter-3", "container": "hb1",
+        "settings": "conf_perp_xemm_bnb_grvt_lighter", "style": "Perps XEMM", "pair": "BNB",
+        "venues": ["GRVT", "Lighter"], "start_utc": "2026-12-14T04:58:38Z", "end_utc": "2026-12-14T06:03:40Z",
+        "duration": "1 h 5 min", "net_pnl_usd": 0, "volume_usd": 0, "fills": 0, "funding_usd": 0,
+        "result": "Untested", "quote_note": "USDT and USDC counted as $1", "written_utc": "2026-12-14T06:06:57Z",
+    },
+    "perp-xemm-bnb-grvt-lighter-4": {
+        "schema": 1, "run_number": 4, "run_folder": "perp-xemm-bnb-grvt-lighter-4", "container": "hb1",
+        "settings": "conf_perp_xemm_bnb_grvt_lighter", "style": "Perps XEMM", "pair": "BNB",
+        "venues": ["GRVT", "Lighter"], "start_utc": "2026-12-16T05:34:21Z", "end_utc": "2026-12-16T08:50:01Z",
+        "duration": "3 h 15 min", "net_pnl_usd": 0, "volume_usd": 0, "fills": 0, "funding_usd": 0,
+        "result": "Untested", "quote_note": "USDT and USDC counted as $1", "written_utc": "2026-12-16T08:53:52Z",
+    },
+}
+# The bots' perp trade files as the host holds them, by container and file name. Each fill is
+# (timestamp ms, market, symbol, base, quote, side, order type, price, amount, fee in quote,
+# order id, exchange trade id, position), price, amount and fee stored x 10^6 as Hummingbot does.
+PERP_TRADE_FILES = {
+    "hb4": {
+        "conf_perp_xemm_jellyjelly_binance_okx.sqlite": [
+            (1797928770000, "binance_perpetual", "JELLYJELLY-USDT", "JELLYJELLY", "USDT", "SELL", "LIMIT_MAKER",
+             24480, 720000000, 3525, "x-nbQe1H39SJYUT66334e9ad48bc3b07", "269234096", "OPEN"),
+            (1797928770000, "okx_perpetual", "JELLYJELLY-USDT", "JELLYJELLY", "USDT", "BUY", "MARKET",
+             24400, 700000000, 8540, "93027a12dac34fBCBJYUT8f2021323db", "147308223", "OPEN"),
+            (1797928773000, "okx_perpetual", "JELLYJELLY-USDT", "JELLYJELLY", "USDT", "SELL", "MARKET",
+             24380, 100000000, 1219, "93027a12dac34fBCSJYUT16ca9c4bb81", "147308225", "CLOSE"),
+            (1797928773000, "okx_perpetual", "JELLYJELLY-USDT", "JELLYJELLY", "USDT", "SELL", "MARKET",
+             24370, 500000000, 6092, "93027a12dac34fBCSJYUT16ca9c4bb81", "147308226", "CLOSE"),
+            (1797928784000, "okx_perpetual", "JELLYJELLY-USDT", "JELLYJELLY", "USDT", "SELL", "MARKET",
+             24350, 100000000, 1217, "93027a12dac34fBCSJYUTc0da2151ede", "147308246", "CLOSE"),
+        ],
+        # The close script that bought the Binance short back on Dec 22 at 10:29 UTC.
+        "conf_perp_close_binance_jellyjelly_once.sqlite": [
+            (1797935346000, "binance_perpetual", "JELLYJELLY-USDT", "JELLYJELLY", "USDT", "BUY", "MARKET",
+             25000, 7000000, 87, "x-nbQe1H39BJYUT6633671a0a6f2df47", "269280006", "CLOSE"),
+            (1797935346000, "binance_perpetual", "JELLYJELLY-USDT", "JELLYJELLY", "USDT", "BUY", "MARKET",
+             25010, 713000000, 8916, "x-nbQe1H39BJYUT6633671a0a6f2df47", "269280007", "CLOSE"),
+        ],
+        "conf_perp_close_binance_jellyjelly_plan_once.sqlite": [],
+        "conf_perp_xemm_strn_gate_io_okx.sqlite": [
+            (1797958308000, "gate_io_perpetual", "STRN-USDT", "STRN", "USDT", "BUY", "LIMIT_MAKER",
+             45190, 390000000, 3524, "t-HBOTBSNUT6633bca4509a00f7bcb", "112235", "OPEN"),
+            (1797958308000, "okx_perpetual", "STRN-USDT", "STRN", "USDT", "SELL", "MARKET",
+             45390, 390000000, 8851, "93027a12dac34fBCSSNUT51ea3e76174", "6630595", "OPEN"),
+            (1797958311000, "gate_io_perpetual", "STRN-USDT", "STRN", "USDT", "SELL", "MARKET",
+             45000, 390000000, 8774, "t-HBOTSSNUT6633bca7343d60f7bcb", "112236", "CLOSE"),
+            (1797958311000, "okx_perpetual", "STRN-USDT", "STRN", "USDT", "BUY", "MARKET",
+             45540, 390000000, 8880, "93027a12dac34fBCBSNUTbf53f46891c", "6630623", "CLOSE"),
+        ],
+        "conf_perp_xemm_dos_kucoin_okx.sqlite": [],
+    },
+    "hb1": {
+        "conf_perp_xemm_bnb_grvt_lighter.sqlite": [
+            (1797136963000, "grvt_perpetual", "BNB-USDT", "BNB", "USDT", "SELL", "LIMIT_MAKER",
+             453820000, 40000, -18, "10153029502571000240", "237001058-1", "OPEN"),
+            (1797136964000, "lighter_perpetual", "BNB-USDC", "BNB", "USDC", "BUY", "MARKET",
+             453760300, 40000, 0, "227092617655836", "43049564073", "OPEN"),
+            (1797168907000, "grvt_perpetual", "BNB-USDT", "BNB", "USDT", "SELL", "LIMIT_MAKER",
+             450750000, 40000, -18, "16379443022087476350", "237192568-1", "OPEN"),
+            (1797168909000, "lighter_perpetual", "BNB-USDC", "BNB", "USDC", "BUY", "MARKET",
+             450680900, 40000, 0, "132652317705572", "43050123561", "OPEN"),
+            (1797168912000, "grvt_perpetual", "BNB-USDT", "BNB", "USDT", "BUY", "MARKET",
+             450990000, 40000, 8117, "16379443022087492681", "237192593-1", "CLOSE"),
+            (1797168912000, "lighter_perpetual", "BNB-USDC", "BNB", "USDC", "SELL", "MARKET",
+             450341400, 40000, 0, "132652317709855", "43050123700", "CLOSE"),
+        ],
+        # Run 1's close-out files; the verify and read files beside them hold no fills.
+        "conf_perp_close_both_grvt.sqlite": [
+            (1797148806000, "grvt_perpetual", "BNB-USDT", "BNB", "USDT", "BUY", "MARKET",
+             456850000, 40000, 8223, "14589606609328671604", "237072511-1", "CLOSE"),
+        ],
+        "conf_perp_close_both_lighter.sqlite": [
+            (1797148874000, "lighter_perpetual", "BNB-USDC", "BNB", "USDC", "SELL", "MARKET",
+             456273800, 40000, 0, "185477373523217", "43049770004", "CLOSE"),
+        ],
+        "conf_perp_close_verify_grvt.sqlite": [],
+        "conf_perp_close_verify_lighter.sqlite": [],
+    },
+}
+# Funding rows (timestamp, market, symbol, rate, amount); hb1 stores the time as milliseconds / 1e6.
+PERP_FUNDING_ROWS = {
+    ("hb1", "conf_perp_xemm_bnb_grvt_lighter.sqlite"): [
+        (1797138, "lighter_perpetual", "BNB-USDC", 1.2e-05, -0.000218),
+        (1797141.6, "lighter_perpetual", "BNB-USDC", 1.2e-05, -0.000218),
+    ],
+}
+# Two of the main bot's early SOL test files from Dec 4 to 7, which no run summary names: the
+# Evedex test sold 5.19 SOL on Hyperliquid against 1.7 bought on Evedex, and the GRVT test was
+# never closed.
+EARLY_SOL_FILES = {
+    "conf_perp_xemm_sol_evedex.sqlite": [
+        (1796615689000, "hyperliquid_perpetual", "SOL-USD", "SOL", "USD", "SELL", "LIMIT_MAKER",
+         61380000, 1700000, 15025, "0x60f4c4366c598084a4966568ee625c5c", "925516720259331", "OPEN"),
+        (1796624270000, "hyperliquid_perpetual", "SOL-USD", "SOL", "USD", "SELL", "LIMIT_MAKER",
+         61971000, 1690000, 15081, "0x3375b2ebef08ead1fec0a30e0f80105d", "1053158299869540", "OPEN"),
+        (1796624639000, "hyperliquid_perpetual", "SOL-USD", "SOL", "USD", "SELL", "LIMIT_MAKER",
+         61771000, 1800000, 16011, "0x9a0161a4259f35f8b93c28b3a613d65b", "151759660427412", "OPEN"),
+        (1796624640000, "evedex_perpetual", "SOL-USDT", "SOL", "USDT", "BUY", "MARKET",
+         61790000, 1700000, 47269, "HBOTBSLUT66205456ccf884a9092bb8b",
+         "00501:f12f7913810e4454a2047b24b1_2026-12-07T06:24:00.184Z_1.7_61.79", "OPEN"),
+    ],
+    "conf_perp_xemm_sol_grvt.sqlite": [
+        (1796652336000, "hyperliquid_perpetual", "SOL-USD", "SOL", "USD", "SELL", "LIMIT_MAKER",
+         60990000, 500000, 4391, "0x524af2789bcf4c20b6f203fcd37a1940", "221978787637563", "OPEN"),
+        (1796652337000, "grvt_perpetual", "SOL-USDT", "SOL", "USDT", "BUY", "MARKET",
+         61030000, 500000, 13731, "16967128604250981826", "233991714-1", "OPEN"),
+    ],
+}
+PERP_BOOK_NOW = datetime(2026, 12, 25, 5, 5, tzinfo=timezone.utc)
+PERP_TRADE_COLUMNS = [
+    "Time", "Run", "Coin", "Maker → hedge", "Maker filled", "Hedge filled", "Seconds to hedge", "Left over",
+    "Trading P&L", "Fees", "Funding", "Leftover P&L", "Real total", "Status",
+]
+PERP_OPEN_COLUMNS = [
+    "Coin", "Run", "Exchange", "Long/Short", "Size", "Entry price", "Price now", "Value $", "P&L $", "P&L %",
+    "Funding so far", "Leverage", "Distance to liquidation", "Open for", "Hedge status", "Last checked on exchange",
+]
+
+
+class PerpPositionsTest(unittest.TestCase):
+    """Captain's ask: /perps-xemm/positions judges each recorded perp run's trade by its real total,
+    netting each run's trade file with the close-script files by container, exchange and pair in time
+    order, read only, and shows not available, never 0, for what only the exchange can tell."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name)
+        self.runs = self.base / "runs"
+        self.roots = {}
+        for container, files in PERP_TRADE_FILES.items():
+            for name, fills in files.items():
+                self.write_trades(container, name, fills, PERP_FUNDING_ROWS.get((container, name), ()))
+        for folder_name, body in {**HB1_RUN_SUMMARIES, **PERP_RUN_SUMMARIES}.items():
+            self.write_summary(folder_name, body)
+        for name, value in (("RUNS_ROOT", self.runs), ("instance_root", self.roots.get)):
+            patcher = mock.patch.object(server, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        server.RUN_SUMMARY_CACHE.clear()
+        server.PERP_TRADE_CACHE.clear()
+
+    def write_trades(self, container, name, fills, funding=()):
+        path = self.roots.setdefault(container, self.base / container) / "data" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)
+        connection = sqlite3.connect(path)
+        for statement in TRADE_SCHEMA:
+            connection.execute(statement)
+        connection.executemany(
+            "INSERT INTO TradeFill (timestamp, market, symbol, base_asset, quote_asset, trade_type, order_type,"
+            " price, amount, trade_fee_in_quote, order_id, exchange_trade_id, position)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            fills,
+        )
+        connection.executemany(
+            "INSERT INTO FundingPayment (timestamp, market, symbol, rate, amount) VALUES (?,?,?,?,?)", funding
+        )
+        connection.commit()
+        connection.close()
+
+    def write_summary(self, folder_name, body):
+        path = self.runs / folder_name / "06-review" / "run-summary.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(body, indent=2), encoding="utf-8")
+
+    def book(self):
+        return server.load_perp_book(PERP_BOOK_NOW)
+
+    def page(self):
+        return server.perp_positions_page(self.book()).decode()
+
+    def trade(self, book, coin, run):
+        return next(trade for trade in book["trades"] if trade["coin"] == coin and trade["runs"][0]["run"] == run)
+
+    def strip_text(self):
+        state = {"dashboard": {"rows": [], "problem": "", "built_at": None}}
+        with mock.patch.object(server, "PAGE_STATE", state), mock.patch.object(server, "schedule_page_refresh"):
+            page = server.serve_type("perps-xemm").decode()
+        start = page.index('<a class="unlabeled-strip pp-link" href="/perps-xemm/positions">')
+        return visible_text(page[start:page.index("</a>", start)])
+
+    def test_jellyjelly_short_left_on_binance_is_closed_later_at_its_recomputed_real_total(self):
+        # OKX bought 700 at 0.02440 and sold them at 0.02438 (100), 0.02437 (500) and 0.02435 (100):
+        #   100 x -0.00002 + 500 x -0.00003 + 100 x -0.00005 = -0.022.
+        # The close script bought Binance's 720 short from 0.02448 back at 0.02500 (7) and 0.02501 (713):
+        #   7 x -0.00052 + 713 x -0.00053 = -0.00364 - 0.37789 = -0.38153.
+        # Fees: run 0.003525 + 0.00854 + 0.001219 + 0.006092 + 0.001217 = 0.020593, close 0.000087 +
+        # 0.008916 = 0.009003. Real total -0.022 - 0.38153 - 0.020593 - 0.009003 = -0.433126.
+        jelly = self.trade(self.book(), "JELLYJELLY", 2)
+        self.assertEqual(jelly["status"], "Closed later")
+        self.assertEqual(jelly["trading"], Decimal("-0.022"))
+        self.assertEqual(jelly["leftover_pnl"], Decimal("-0.38153"))
+        self.assertEqual(jelly["fees"], Decimal("0.029596"))
+        self.assertEqual(jelly["funding"], 0)
+        self.assertEqual(jelly["total"], Decimal("-0.433126"))
+        self.assertEqual(
+            jelly["left"], [{"connector": "binance_perpetual", "qty": Decimal("-720"), "entry": Decimal("0.02448")}]
+        )
+        # The short stayed open after the run ended, when the bot no longer recorded funding.
+        self.assertTrue(jelly["funding_gap"])
+        self.assertEqual(self.book()["open"], [])
+
+    def test_strn_nets_to_its_run_summary(self):
+        # Gate bought 390 at 0.04519 and sold at 0.04500: -0.0741; OKX sold 390 at 0.04539 and bought
+        # at 0.04554: -0.0585. Fees 0.003524 + 0.008851 + 0.008774 + 0.00888 = 0.030029.
+        strn = self.trade(self.book(), "STRN", 3)
+        self.assertEqual(strn["status"], "Closed")
+        self.assertEqual(strn["trading"], Decimal("-0.1326"))
+        self.assertEqual(strn["fees"], Decimal("0.030029"))
+        self.assertEqual(strn["total"], Decimal("-0.162629"))
+        summary = PERP_RUN_SUMMARIES["perp-xemm-gate_io-okx-strn-1"]["net_pnl_usd"]
+        self.assertEqual(strn["total"].quantize(Decimal("0.0001")), Decimal(str(summary)))
+        self.assertEqual(strn["left"], [])
+
+    def test_bnb_runs_leave_nothing_open_and_each_close_counts_once(self):
+        def bnb_runs():
+            book = self.book()
+            return book, self.trade(book, "BNB", 1), self.trade(book, "BNB", 2)
+
+        for copied in (False, True):
+            with self.subTest(close_fills_also_in_the_verify_files=copied):
+                if copied:
+                    for venue in ("grvt", "lighter"):
+                        self.write_trades(
+                            "hb1", f"conf_perp_close_verify_{venue}.sqlite",
+                            PERP_TRADE_FILES["hb1"][f"conf_perp_close_both_{venue}.sqlite"],
+                        )
+                book, first, second = bnb_runs()
+                self.assertEqual(book["open"], [])
+                self.assertEqual(book["unmatched"], 0)
+                # Run 1's hedge was closed by the close-out files at 4 PM Manila, run 2 by its own fills.
+                self.assertEqual((first["status"], second["status"]), ("Closed later", "Closed"))
+                self.assertEqual(first["total"], Decimal(str(HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter"]["net_pnl_usd"])))
+                self.assertEqual(
+                    first["funding"], Decimal(str(HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter"]["funding_usd"]))
+                )
+                self.assertEqual(
+                    second["total"], Decimal(str(HB1_RUN_SUMMARIES["perp-xemm-bnb-grvt-lighter-2"]["net_pnl_usd"]))
+                )
+                self.assertEqual([run["run"] for run in book["idle"] if run["container"] == "hb1"], [3, 4])
+
+    def test_early_sol_files_without_a_run_summary_are_left_out(self):
+        for name, fills in EARLY_SOL_FILES.items():
+            self.write_trades("hummingbot", name, fills)
+        # The main bot's own run summaries are Spot XEMM runs.
+        for folder_name, body in SPOT_RUN_SUMMARIES.items():
+            self.write_summary(folder_name, body)
+        book = self.book()
+        self.assertEqual(book["runs"], 7)
+        self.assertEqual([trade["coin"] for trade in book["trades"]], ["STRN", "JELLYJELLY", "BNB", "BNB"])
+        self.assertEqual(book["open"], [])
+        text = visible_text(server.perp_positions_page(book))
+        self.assertIn(
+            "Tracking covers recorded perp runs only: trade files with no run summary, such as early tests, "
+            "are left out.",
+            text,
+        )
+        self.assertIn("Nothing is open.", text)
+
+    def test_after_each_trade_lists_every_trade_newest_first(self):
+        columns, rows = perp_table(self.page(), "pp-trades")
+        self.assertEqual(columns, PERP_TRADE_COLUMNS)
+        self.assertEqual(
+            rows,
+            [
+                ["Dec 23 | 12:51 AM", "Run 3 | hb4", "STRN", "Gate → OKX", "390", "390", "under 1 s", "Nothing",
+                 "−$0.1326", "−$0.0300", "None recorded", "None", "−$0.1626", "Closed"],
+                ["Dec 22 | 4:39 PM", "Run 2 | hb4", "JELLYJELLY", "Binance → OKX", "720", "700", "under 1 s",
+                 "720 short on Binance, $17.63 | Unhedged", "−$0.0220", "−$0.0296",
+                 "None recorded | none on file after the run ended", "−$0.3815", "−$0.4331", "Closed later"],
+                ["Dec 13 | 9:35 PM", "Run 2 | hb1", "BNB", "GRVT → Lighter", "0.04", "0.04", "2 s", "Nothing",
+                 "−$0.0232", "−$0.0081", "None recorded", "None", "−$0.0313", "Closed"],
+                ["Dec 13 | 12:42 PM", "Run 1 | hb1", "BNB", "GRVT → Lighter", "0.04", "0.04", "1 s",
+                 "0.04 short on GRVT, $18.15 | 0.04 long on Lighter, $18.15 | Hedged", "$0.0000", "−$0.0082",
+                 "−$0.0004", "−$0.0207", "−$0.0293", "Closed later"],
+            ],
+        )
+        text = visible_text(self.page())
+        self.assertIn("Recorded runs with no fills: hb1 run 3 (BNB), hb1 run 4 (BNB), hb4 run 1 (DOS).", text)
+        # Only the tracking sentence says left out: no fill, close or funding row was set aside.
+        self.assertEqual(text.count("left out"), 1)
+
+    def test_tiles_result_by_coin_and_chart_add_up_the_closed_trades(self):
+        page = self.page()
+        # Trading after fees: STRN -0.162629, JELLYJELLY -0.042593, BNB run 2 -0.031279, run 1 +0.000018.
+        # Leftover after fees: JELLYJELLY -0.390533, BNB run 1 -0.028883. Funding: BNB run 1 -0.000436.
+        self.assertEqual(
+            [section_text(page, label) for label in (
+                "Trading profit after fees", "Funding", "Leftover positions P&amp;L", "Real total", "Unhedged now $"
+            )],
+            [
+                "Trading profit after fees −$0.2365 Maker and hedge fills, after their fees",
+                "Funding −$0.0004 Recorded by the bots while their runs were going",
+                "Leftover positions P&L −$0.4194 Closing what was left open, after its fees",
+                "Real total −$0.6563 The number to judge by",
+                "Unhedged now $ $0.0000 Nothing open in the trade records; not confirmed on the exchange",
+            ],
+        )
+        self.assertIn("The tiles count 4 closed trades from 7 recorded runs.", visible_text(page))
+        self.assertEqual(
+            section_text(page, "Open positions"),
+            "Open positions Nothing is open. Every position from the recorded perp runs is closed in the trade "
+            "records; this is not confirmed on the exchange.",
+        )
+        self.assertTrue(
+            section_text(page, "Result by coin").endswith("BNB −$0.0606 STRN −$0.1626 JELLYJELLY −$0.4331")
+        )
+        chart = section_text(page, "Real total over time")
+        self.assertIn("Now −$0.6563 after 4 closed trades", chart)
+        dots = [html.unescape(title) for title in re.findall(r'class="pp-dot"[^>]*title="([^"]*)"', page)]
+        self.assertEqual(
+            dots,
+            [
+                "Dec 13, 4:01 PM · BNB Run 1 · hb1 · −$0.0293, total −$0.0293",
+                "Dec 13, 9:35 PM · BNB Run 2 · hb1 · −$0.0313, total −$0.0606",
+                "Dec 22, 6:29 PM · JELLYJELLY Run 2 · hb4 · −$0.4331, total −$0.4937",
+                "Dec 23, 12:51 AM · STRN Run 3 · hb4 · −$0.1626, total −$0.6563",
+            ],
+        )
+        self.assertEqual(
+            self.strip_text(),
+            "Profit and positions · real total −$0.6563 over 4 closed trades · nothing open in the trade records "
+            "Profit and positions ›",
+        )
+
+    def test_without_its_close_file_the_jellyjelly_short_shows_open_from_trade_records_only(self):
+        (self.roots["hb4"] / "data" / "conf_perp_close_binance_jellyjelly_once.sqlite").unlink()
+        page = self.page()
+        columns, rows = perp_table(page, "pp-open")
+        self.assertEqual(columns, PERP_OPEN_COLUMNS)
+        # Open since the Binance fill on Dec 22 at 08:39:30 UTC, 68 h 25 min before PERP_BOOK_NOW.
+        self.assertEqual(
+            rows,
+            [
+                ["JELLYJELLY", "Run 2 | hb4", "Binance", "Short", "720", "$0.02448", "not available",
+                 "$17.63 | at entry price", "not available", "not available",
+                 "None recorded | none on file after the run ended", "not available", "not available", "2 d 20 h",
+                 "Unhedged", "not available"],
+                ["JELLYJELLY net", "Run 2 | hb4", "", "Short", "720", "", "", "$17.63 | not hedged, at entry price",
+                 "", "", "", "", "", "", "Unhedged", ""],
+            ],
+        )
+        text = visible_text(page)
+        self.assertIn(
+            "From trade records, not confirmed on the exchange. Price now, Leverage, Distance to liquidation and "
+            "Last checked on exchange show not available until the page has a live reading from the exchange.",
+            text,
+        )
+        _columns, trades = perp_table(page, "pp-trades")
+        self.assertEqual(
+            trades[1][7:],
+            ["720 short on Binance, $17.63 | Unhedged", "−$0.0220", "−$0.0206",
+             "None recorded | none on file after the run ended", "still open", "not available | until it closes",
+             "Still open"],
+        )
+        self.assertEqual(
+            section_text(page, "Unhedged now $"),
+            "Unhedged now $ $17.63 From trade records, not confirmed on the exchange",
+        )
+        self.assertIn("The tiles count 3 closed trades from 7 recorded runs. 1 still open is left out until it closes.", text)
+        self.assertEqual(
+            self.strip_text(),
+            "Profit and positions · real total −$0.2232 over 3 closed trades · 1 coin open in the trade records, "
+            "$17.63 unhedged Profit and positions ›",
+        )
+
+    def test_a_bot_whose_trade_file_cannot_be_read_is_named_and_left_out(self):
+        (self.roots["hb1"] / "data" / "conf_perp_xemm_bnb_grvt_lighter.sqlite").write_bytes(b"not a database")
+        with self.assertLogs("bot-page", "WARNING") as logs:
+            book = self.book()
+        self.assertEqual(logs.output, ["WARNING:bot-page:perp trade files not read for hb1: DatabaseError"])
+        self.assertEqual([trade["coin"] for trade in book["trades"]], ["STRN", "JELLYJELLY"])
+        text = visible_text(server.perp_positions_page(book))
+        self.assertIn("The trade files of hb1 could not be read, so their runs are left out.", text)
+
+    def test_page_is_display_only_and_names_no_folder_or_file(self):
+        page = self.page()
+        for marker in ("<button", "<form", "<input", 'method="post"'):
+            self.assertNotIn(marker, page)
+        for name in (str(self.base), ".sqlite", "conf_perp", "/var/lib", "run-summary", "06-review"):
+            self.assertNotIn(name, page)
+
+    def test_route_serves_the_page_under_the_perps_xemm_tab(self):
+        sent = []
+        direct_handler(server.PERP_POSITIONS_PATH, sent.append).do_GET()
+        page = sent[0].decode()
+        self.assertIn("<title>Profit and positions · Hummingbot</title>", page)
+        self.assertIn("<h1>Profit and positions</h1>", page)
+        self.assertIn('<a href="/perps-xemm" aria-label="Perps XEMM" aria-current="page">', page)
+        self.assertIn('<a href="/perps-xemm">&lsaquo; Back to Perps XEMM</a>', page)
+        self.assertIn('<meta http-equiv="refresh" content="600">', page)
 
 
 class DashboardAndTypePagesTest(unittest.TestCase):

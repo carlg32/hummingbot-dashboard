@@ -303,6 +303,21 @@ SPOT_SCANNER_FILE = Path("/home/hummingbot/carlito/openbot/OpenBot/Shared/spot-s
 SPOT_SCANNER_MAX_BYTES = 2 * 1024 * 1024  # the file is about 60 KB
 SPOT_SCANNER_STALE_S = 10 * 60
 SPOT_SCANNER_REFRESH_S = 120  # the page reloads as often as the scanner writes
+# The Perps XEMM scanner rewrites its own corridors.json after each scan, about every 2 minutes; the
+# README in its folder explains each value. Read only, never written, and never its csv or sqlite.
+PERP_SCANNER_PATH = "/perps-xemm/scanner"
+PERP_SCANNER_NAME = "Perps XEMM Scanner"
+PERP_SCANNER_FILE = Path("/home/hummingbot/carlito/openbot/OpenBot/Shared/perp-scanner-v3/corridors.json")
+PERP_SCANNER_MAX_BYTES = 4 * 1024 * 1024  # the file is about 350 KB
+PERP_SCANNER_STALE_S = 10 * 60
+PERP_SCANNER_REFRESH_S = 120
+# Profit and positions reads the perp runs' summaries and the bots' own trade files, read only.
+PERP_POSITIONS_PATH = "/perps-xemm/positions"
+PERP_POSITIONS_NAME = "Profit and positions"
+# A leftover is often closed by a separate close script, which keeps its own trade file named
+# conf_perp_close_<...>.sqlite in the same container's data folder.
+PERP_CLOSE_FILE_RE = re.compile(r"^conf_perp_close_[A-Za-z0-9_.-]*\.sqlite$")
+PERP_TRADE_CACHE: dict[str, tuple[int, int, dict]] = {}
 LEFTOVER_VENUE_NAMES = {"okx": "OKX", "mexc": "MEXC"}
 SETTINGS_STEM_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 QUOTE_NOTE = "USDT and USDC counted as $1"
@@ -4285,6 +4300,8 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .leftover-link { flex-wrap: wrap; margin: 0; }
 .sx-link { flex-wrap: wrap; margin: 0 0 22px; }
 .runs-link { flex-wrap: wrap; margin: 10px 0 24px; }
+.px-link { flex-wrap: wrap; margin: 0 0 10px; }
+.pp-link { flex-wrap: wrap; margin: 0 0 24px; }
 .unlabeled-strip:hover { color: var(--ink); border-color: var(--muted); }
 .unlabeled-strip .open { white-space: nowrap; color: var(--muted); }
 .type-summary { margin-top: 4px; font-size: 14px; color: var(--soft); }
@@ -6526,7 +6543,7 @@ def holdings_table(holdings: list[dict], now: datetime) -> str:
     )
 
 
-def bar_rows(rows: list[tuple]) -> str:
+def bar_rows(rows: list[tuple], amount=lambda value: cents(value, signed=True)) -> str:
     """Rows of (label, [(from, to, colour)], result) drawn on one shared dollar scale."""
     ends = [end for _label, spans, _result in rows for start, stop, _colour in spans for end in (start, stop)]
     low, high = min([Decimal(0), *ends]), max([Decimal(0), *ends])
@@ -6542,7 +6559,7 @@ def bar_rows(rows: list[tuple]) -> str:
         )
         parts.append(
             f'<div class="lo-bar"><span>{html.escape(label)}</span><div class="lo-track">{zero}{bars}</div>'
-            f'<span class="lo-val {tone_of(result)}">{html.escape(cents(result, signed=True))}</span></div>'
+            f'<span class="lo-val {tone_of(result)}">{html.escape(amount(result))}</span></div>'
         )
     return "".join(parts)
 
@@ -6827,24 +6844,32 @@ def parse_spot_scanner(body: object) -> dict | None:
     }
 
 
-def load_spot_scanner() -> dict:
-    """The scanner's latest corridors.json, or {"state": <why not>} for the page to say in words."""
+def read_corridors(path: Path, limit: int, name: str) -> dict:
+    """A scanner's corridors.json as {"state": "read", "body": ...}, or {"state": <why not>}."""
     try:
-        with open(SPOT_SCANNER_FILE, "rb") as handle:
-            raw = handle.read(SPOT_SCANNER_MAX_BYTES + 1)
+        with open(path, "rb") as handle:
+            raw = handle.read(limit + 1)
     except FileNotFoundError:
         return {"state": "missing"}
     except OSError as exc:
-        logger.warning("spot scanner file not read: %s", type(exc).__name__)
+        logger.warning("%s file not read: %s", name, type(exc).__name__)
         return {"state": "failed"}
-    if len(raw) > SPOT_SCANNER_MAX_BYTES:
+    if len(raw) > limit:
         return {"state": "too-large"}
     try:
         body = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
         # Most likely read while the scanner was rewriting it; the next read gets the whole file.
         return {"state": "partial"}
-    return parse_spot_scanner(body) or {"state": "shape"}
+    return {"state": "read", "body": body}
+
+
+def load_spot_scanner() -> dict:
+    """The scanner's latest corridors.json, or {"state": <why not>} for the page to say in words."""
+    read = read_corridors(SPOT_SCANNER_FILE, SPOT_SCANNER_MAX_BYTES, "spot scanner")
+    if read["state"] != "read":
+        return read
+    return parse_spot_scanner(read["body"]) or {"state": "shape"}
 
 
 def spot_scanner_summary(scan: dict, now: datetime) -> dict:
@@ -6918,11 +6943,16 @@ def spot_scanner_reason(blocker: str, route: dict) -> str:
     if not match:
         return spot_scanner_words(blocker)
     name, value, unit = match.groups()
-    number = float(value)
-    amount = f"{number:,.0f}" if number == int(number) else value
-    limit = f"${amount}" if unit == "usd" else f"{amount} bp"
+    limit = scanner_limit(value, unit)
     template = SPOT_SCANNER_LIMITS.get(name)
     return template.format(limit) if template else f"{spot_scanner_words(name)} under {limit}"
+
+
+def scanner_limit(value: str, unit: str) -> str:
+    """A limit as a blocker writes it, such as 24 and usd, in words: $24 or 5 bp."""
+    number = float(value)
+    amount = f"{number:,.0f}" if number == int(number) else value
+    return f"${amount}" if unit == "usd" else f"{amount} bp"
 
 
 def spot_scanner_link(scan: dict, now: datetime | None = None) -> str:
@@ -7165,6 +7195,1169 @@ tr[data-clears="no"] .sx-gap span:last-child { color: var(--soft); }
   .sx-table td::before { content: attr(data-label); display: block; margin-bottom: 2px; font: 600 10.5px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
   .sx-table td.sx-route, .sx-table td.sx-gap, .sx-table td.sx-vc { grid-column: span 2; }
   .sx-table td.sx-wide { grid-column: 1 / -1; }
+}
+"""
+
+
+PERP_SCANNER_PROBLEMS = {
+    **SPOT_SCANNER_PROBLEMS,
+    "too-large": (
+        f"The scanner's file is larger than the {PERP_SCANNER_MAX_BYTES // 2**20} MB this page reads, "
+        "so it was not read."
+    ),
+    "shape": "The scanner's file has no scan time, required edge or list of routes, so nothing is shown.",
+}
+PERP_SCANNER_LATE = "Scanner stopped or late"
+PERP_SCANNER_FUNDING = "Funding is shown but not subtracted from the edge."
+PERP_SCANNER_LINE = f"These are price gaps after fees at the time of the scan, not trades or profit. {PERP_SCANNER_FUNDING}"
+# Hyperliquid has no public feed of recent trades, so its volume check reads na.
+PERP_SCANNER_VOLUME_CHECKS = {**SPOT_SCANNER_VOLUME_CHECKS, "na": ("Not available", "none")}
+PERP_SCANNER_LIMITS = {**SPOT_SCANNER_LIMITS, "maker_vol": "Maker exchange traded under {} in 24 h"}
+PERP_SCANNER_FLAGS = {
+    "volume_unknown": "The maker exchange gives no 24 h volume",
+    "thin_hedge_book": "The hedge exchange's order book is too thin for the order",
+}
+PERP_SCANNER_WORDS = {
+    "maker_vol_unknown": "The maker exchange gives no 24 h volume",
+    "thin_hedge_book": "The hedge exchange's order book is too thin for the order",
+    "not_measured": "Not measured against the order books",
+}
+PERP_SCANNER_COLUMNS = (
+    ("Coin", ""),
+    ("Side", "sx-side"),
+    ("Maker → hedge", "sx-route"),
+    ("Edge after fees", "num"),
+    ("Above the required edge", "sx-gap"),
+    ("Largest order", "num"),
+    ("Maker spread", "num"),
+    ("24 h volume, maker and hedge", "num"),
+    ("Funding per 8\u00a0h", "sx-fund"),  # keeps 8 h on one line
+    ("Hours in profit, of 24", "num"),
+    ("Volume check", "sx-vc"),
+)
+
+
+def perp_scanner_venue(connector: str) -> str:
+    """binance_perp reads Binance, gate_io_perp Gate and okx_perpetual OKX, as on the Runs page."""
+    name = connector
+    for suffix in ("_perpetual", "_perp"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    return run_venue_name(name)
+
+
+def perp_scanner_route(item: object) -> dict | None:
+    """One corridor as the page shows it: the Spot reading plus the hedge volume and funding."""
+    route = spot_scanner_route(item)
+    if route is None:
+        return None
+    route["maker"] = perp_scanner_venue(spot_scanner_text(item.get("maker")))
+    route["hedge"] = perp_scanner_venue(spot_scanner_text(item.get("taker")))
+    route["hedge_volume"] = spot_scanner_number(item.get("taker_vol_usd"))
+    # Positive carry is what holding the hedged pair through one 8 h of funding costs.
+    route["carry"] = spot_scanner_number(item.get("funding_carry_bps_8h"))
+    route["top_only"] = item.get("top_only_book") is True
+    return route
+
+
+def scanner_names(value: object) -> set[str]:
+    items = value if isinstance(value, (list, dict)) else []
+    return {text for text in (spot_scanner_text(item) for item in items) if text}
+
+
+def parse_perp_scanner(body: object) -> dict | None:
+    """corridors.json's scan time, required edge, counts and routes; None without the scan
+    time, the required edge or the list of routes."""
+    if not isinstance(body, dict):
+        return None
+    settings = body.get("settings") if isinstance(body.get("settings"), dict) else {}
+    stats = body.get("stats") if isinstance(body.get("stats"), dict) else {}
+    asof = spot_scanner_time(body.get("asof"))
+    required = spot_scanner_number(settings.get("required_edge_bps"))
+    corridors = body.get("corridors")
+    if asof is None or required is None or not isinstance(corridors, list):
+        return None
+    routes = [route for route in map(perp_scanner_route, corridors) if route is not None]
+    for route in routes:
+        # The file's own strategy_ready uses the same rule; the page applies the settings value
+        # it shows, so the table and the stated requirement always agree.
+        route["clears"] = route["edge"] is not None and route["edge"] >= required
+    # venues_ok also lists exchanges whose quote feed refused anonymous reads (auth_blocked).
+    answered = scanner_names(stats.get("venues_ok"))
+    blocked = scanner_names(stats.get("venues_auth_blocked"))
+    listed = answered | scanner_names(stats.get("venues_failed"))
+    return {
+        "state": "ok",
+        "asof": asof,
+        "required": required,
+        "clip": spot_scanner_number(settings.get("clip_usd")),
+        "coins": spot_scanner_count(stats.get("assets_on_2plus_venues")),
+        "screened": spot_scanner_count(stats.get("corridors_screened")),
+        "measured": spot_scanner_count(stats.get("measured")),
+        "exchanges": len(answered - blocked) if answered else None,
+        "listed": len(listed) if listed else None,
+        "routes": routes,
+    }
+
+
+def load_perp_scanner() -> dict:
+    """The perp scanner's latest corridors.json, or {"state": <why not>} for the page to say in words."""
+    read = read_corridors(PERP_SCANNER_FILE, PERP_SCANNER_MAX_BYTES, "perp scanner")
+    if read["state"] != "read":
+        return read
+    return parse_perp_scanner(read["body"]) or {"state": "shape"}
+
+
+def perp_scanner_summary(scan: dict, now: datetime) -> dict:
+    age = (now - scan["asof"]).total_seconds()
+    leads = [route for route in scan["routes"] if route["lead"]]
+    return {
+        "late": age > PERP_SCANNER_STALE_S,
+        "age": format_age(age),
+        "when": manila_time(int(scan["asof"].timestamp() * 1000)),
+        "leads": leads,
+        "clearing": sum(1 for route in leads if route["clears"]),
+    }
+
+
+def perp_scanner_link(scan: dict, now: datetime | None = None) -> str:
+    """The first strip on Perps XEMM: the scanner's state and the way to its page."""
+    opening = f'<a class="unlabeled-strip px-link" href="{PERP_SCANNER_PATH}">'
+    link = '<span class="open">Scanner &rsaquo;</span></a>'
+    if scan.get("state") != "ok":
+        return f"{opening}<span>Perps XEMM scanner &middot; not available</span>{link}"
+    summary = perp_scanner_summary(scan, now or spot_scanner_clock())
+    passing, clearing = len(summary["leads"]), summary["clearing"]
+    routes = "1 route" if passing == 1 else f"{passing} routes"
+    if summary["late"]:
+        state, tail = PERP_SCANNER_LATE, f"{routes} passed every rule then"
+    else:
+        verb, clears = ("passes" if passing == 1 else "pass"), ("clears" if clearing == 1 else "clear")
+        state = "Running"
+        tail = f"{routes} {verb} every rule, {clearing} {clears} the {scan['required']:g} bp required edge"
+    text = f"Perps XEMM scanner · {state} · last scan {summary['when']}, {summary['age']} · {tail}"
+    return f"{opening}<span>{html.escape(text)}</span>{link}"
+
+
+def perp_scanner_status(scan: dict, summary: dict) -> str:
+    late = summary["late"]
+    state = f'<dd class="bad">{PERP_SCANNER_LATE}</dd>' if late else '<dd class="ok">Running</dd>'
+    day, _sep, clock = summary["when"].partition(", ")
+    listed = f"of {scan['listed']} gave prices" if scan["listed"] else "gave prices"
+    tiles = (
+        ("State", state),
+        ("Last scan", f"<dd>{html.escape(clock)}<small>{html.escape(day)}, {html.escape(summary['age'])}</small></dd>"),
+        ("Coins", f"<dd>{spot_count(scan['coins'])}<small>on two or more exchanges</small></dd>"),
+        ("Exchanges", f"<dd>{spot_count(scan['exchanges'])}<small>{html.escape(listed)}</small></dd>"),
+        ("Routes screened", f"<dd>{spot_count(scan['screened'])}<small>on price alone</small></dd>"),
+        ("Pass every rule", f"<dd>{len(summary['leads'])}</dd>"),
+        ("Clear the required edge", f"<dd>{summary['clearing']}<small>and pass every rule</small></dd>"),
+    )
+    stats = "".join(f"<div><dt>{label}</dt>{value}</div>" for label, value in tiles)
+    message = ""
+    if late:
+        message = (
+            f'<p class="sx-msg">{PERP_SCANNER_LATE}: the last scan was at {html.escape(summary["when"])} Manila '
+            f"time, {html.escape(summary['age'])}, more than {PERP_SCANNER_STALE_S // 60} minutes. The scanner "
+            "writes about every 2 minutes. Everything below is from that scan.</p>"
+        )
+    clip = f" for a {money(Decimal(str(scan['clip'])))} order" if scan["clip"] else ""
+    return (
+        '<section class="sx-part" aria-label="Scanner status"><h2>Status</h2>'
+        f'<dl class="sx-stats">{stats}</dl>{message}'
+        '<p class="sx-key">Edges are in bp (basis points): 100 bp = 1%. The required edge, '
+        f"{html.escape(spot_required(scan['required']))}, comes from the scanner's own settings. A route is "
+        "one coin's perpetual contract sold or bought on a maker exchange and hedged on another; edge after "
+        f"fees is the price gap left after both exchanges' fees{html.escape(clip)}. "
+        f"{PERP_SCANNER_FUNDING}</p></section>"
+    )
+
+
+def perp_scanner_head(columns: tuple) -> str:
+    cells = []
+    for label, css in columns:
+        numeric = ' class="num"' if "num" in css.split() else ""
+        cells.append(f'<th scope="col"{numeric}>{html.escape(label)}</th>')
+    return "".join(cells)
+
+
+def perp_funding_cell(carry: float | None) -> str:
+    """Funding carry per 8 h: positive means the hedged pair pays, negative that it receives."""
+    if carry is None:
+        return "Not in the feed"
+    if carry == 0:
+        return "0 bp<small>nothing either way</small>"
+    places = 2 if abs(carry) < 1 else 1
+    return f"{abs(carry):,.{places}f} bp<small>{'you pay' if carry > 0 else 'you receive'}</small>"
+
+
+def perp_scanner_lead_row(route: dict, required: float) -> str:
+    if route["clears"]:
+        mark, clears = '<span class="sx-mark yes">Clears</span>', "yes"
+    else:
+        mark, clears = '<span class="sx-mark no">Does not clear</span>', "no"
+    gap = "—"
+    if route["edge"] is not None:
+        distance = route["edge"] - required
+        gap = f"{abs(distance):,.1f} bp {'above' if distance >= 0 else 'below'}"
+    capacity = "—"
+    if route["capacity"] is not None:
+        capacity = (
+            f"${route['capacity']:,.0f}{'+' if route['capacity_open'] else ''}{'^' if route['top_only'] else ''}"
+        )
+    hours = "—"
+    if route["hours_profit"] is not None:
+        hours = html.escape(f"{route['hours_profit']} of 24")
+        covered = route["hours_covered"]
+        if covered is not None and covered < 24:
+            hours += f"<small>{24 - covered} h not scanned</small>"
+    check, tone = PERP_SCANNER_VOLUME_CHECKS.get(
+        route["volume_check"], (spot_scanner_words(route["volume_check"]) or "—", "none")
+    )
+    bodies = (
+        html.escape(SPOT_SCANNER_SIDES.get(route["side"], "—")),
+        html.escape(f"{route['maker']} → {route['hedge']}"),
+        html.escape(spot_bp(route["edge"])),
+        f"{mark} <span>{html.escape(gap)}</span>",
+        html.escape(capacity),
+        html.escape(spot_bp(route["spread"])),
+        f"{html.escape(spot_usd(route['volume']))}<small>hedge {html.escape(spot_usd(route['hedge_volume']))}</small>",
+        perp_funding_cell(route["carry"]),
+        hours,
+        html.escape(check),
+    )
+    out = [f'<tr data-clears="{clears}"><th scope="row" class="sx-coin">{html.escape(route["coin"])}</th>']
+    for (label, css), body in zip(PERP_SCANNER_COLUMNS[1:], bodies):
+        if css == "sx-vc":
+            css = f"sx-vc {tone}"
+        out.append(f'<td class="{css}" data-label="{html.escape(label)}">{body}</td>')
+    return "".join(out) + "</tr>"
+
+
+def perp_scanner_reason(blocker: str, route: dict, clip: float | None) -> str:
+    """One blocker in plain words; the scanner's own limits come from the blocker or its settings."""
+    if blocker == "flag:below_min":
+        size = f" the {money(Decimal(str(clip)))}" if clip else " the"
+        return f"An exchange's smallest order is larger than{size} order the scanner tests"
+    if blocker.startswith("flag:") and blocker[5:] in PERP_SCANNER_FLAGS:
+        return PERP_SCANNER_FLAGS[blocker[5:]]
+    if blocker in PERP_SCANNER_WORDS:
+        return PERP_SCANNER_WORDS[blocker]
+    if blocker == "spread_too_wide":
+        return spot_scanner_reason("flag:spread_too_wide", route)
+    match = SPOT_SCANNER_LIMIT_RE.match(blocker)
+    if match and match.group(1) in PERP_SCANNER_LIMITS:
+        name, value, unit = match.groups()
+        return PERP_SCANNER_LIMITS[name].format(scanner_limit(value, unit))
+    return spot_scanner_reason(blocker, route)
+
+
+def perp_scanner_failed_row(route: dict, clip: float | None) -> str:
+    reasons = [perp_scanner_reason(blocker, route, clip) for blocker in route["blockers"]]
+    reasons = list(dict.fromkeys(reasons)) or ["The scanner's file gives no reason"]
+    bodies = (
+        html.escape(SPOT_SCANNER_SIDES.get(route["side"], "—")),
+        html.escape(f"{route['maker']} → {route['hedge']}"),
+        html.escape(spot_bp(route["edge"])),
+        '<ul class="sx-why">' + "".join(f"<li>{html.escape(reason)}</li>" for reason in reasons) + "</ul>",
+    )
+    out = [f'<tr><th scope="row" class="sx-coin">{html.escape(route["coin"])}</th>']
+    for (label, css), body in zip(SPOT_SCANNER_FAILED_COLUMNS[1:], bodies):
+        out.append(f'<td class="{css}" data-label="{html.escape(label)}">{body}</td>')
+    return "".join(out) + "</tr>"
+
+
+PERP_SCANNER_NOTES = (
+    "Side is the order resting on the maker exchange; when it fills, the opposite order goes to the "
+    "hedge exchange.",
+    "Largest order: the biggest order that still keeps an edge of 0 bp or more; + means the order "
+    "book the scanner fetched ran out first, ^ that the exchange gave only its best price level.",
+    "Maker spread: the gap between the best buy and sell prices on the maker exchange.",
+    "24 h volume: traded on the maker exchange, then on the hedge exchange.",
+    "Funding per 8 h: what holding both sides through funding would cost (you pay) or earn (you "
+    f"receive). {PERP_SCANNER_FUNDING} Not in the feed: an exchange's bulk prices carry no funding rate.",
+    "Hours in profit: of the last 24 hours, the hours in which the route was positive in at least half "
+    "the scans. Hours the scanner did not run are named.",
+    "Volume check: whether recent trades on the maker exchange were at its best prices (OK) or mostly "
+    "elsewhere (Suspect).",
+)
+
+
+def perp_scanner_body(scan: dict, now: datetime | None = None) -> str:
+    """Status, the routes that pass every rule, the measured routes that did not, and why."""
+    head = (
+        f'<header class="head"><div><h1>{PERP_SCANNER_NAME}</h1>'
+        "<p>Read only. The Perps XEMM scanner's latest scan of price gaps for the same coin's perpetual "
+        f"contract on two exchanges. This page cannot trade. It refreshes every {PERP_SCANNER_REFRESH_S // 60} "
+        'minutes.</p><p class="acct"><a href="/perps-xemm">&lsaquo; Back to Perps XEMM</a></p></div></header>'
+    )
+    if scan.get("state") != "ok":
+        return head + f'<p class="empty-type">{html.escape(PERP_SCANNER_PROBLEMS[scan["state"]])}</p>'
+    summary = perp_scanner_summary(scan, now or spot_scanner_clock())
+    leads = spot_scanner_by_edge(summary["leads"])
+    failed = spot_scanner_by_edge([route for route in scan["routes"] if not route["lead"]])
+    if leads:
+        rows = "".join(perp_scanner_lead_row(route, scan["required"]) for route in leads)
+        notes = (
+            f"Above the required edge: Clears means the edge after fees reaches "
+            f"{spot_required(scan['required'])}, the scanner's own setting.",
+            *PERP_SCANNER_NOTES,
+        )
+        table = (
+            '<div class="sx-scroll" tabindex="0" role="region" aria-label="Table of routes that pass every rule">'
+            f'<table class="sx-table sx-leads"><thead><tr>{perp_scanner_head(PERP_SCANNER_COLUMNS)}</tr></thead>'
+            f"<tbody>{rows}</tbody></table></div>"
+            '<ul class="sx-notes">' + "".join(f"<li>{html.escape(note)}</li>" for note in notes) + "</ul>"
+        )
+    else:
+        table = '<p class="sx-key">No route passes every rule at this scan.</p>'
+    noun = "route" if len(leads) == 1 else "routes"
+    lead_part = (
+        '<section class="sx-part" aria-label="Routes that pass every rule">'
+        '<div class="sx-top"><h2>Routes that pass every rule</h2>'
+        f"<p>{len(leads)} {noun}, best edge after fees first</p></div>{table}</section>"
+    )
+    failed_part = ""
+    if failed:
+        rows = "".join(perp_scanner_failed_row(route, scan["clip"]) for route in failed)
+        failed_part = (
+            '<section class="sx-part" aria-label="Routes that failed"><details class="sx-failed">'
+            f"<summary>Routes that failed: {len(failed)}</summary>"
+            '<p class="sx-key">The scanner measured these routes against the order books, and each failed '
+            "at least one rule.</p>"
+            f'<table class="sx-table sx-fails"><thead><tr>{perp_scanner_head(SPOT_SCANNER_FAILED_COLUMNS)}</tr>'
+            f"</thead><tbody>{rows}</tbody></table></details></section>"
+        )
+    return (
+        head + perp_scanner_status(scan, summary) + lead_part + failed_part
+        + f'<p class="sx-foot">{html.escape(PERP_SCANNER_LINE)}</p>'
+    )
+
+
+def perp_scanner_page(scan: dict, now: datetime | None = None) -> bytes:
+    return document(
+        f"{PERP_SCANNER_NAME} · Hummingbot",
+        "bots",
+        perp_scanner_body(scan, now),
+        tabs=type_tabs("perps-xemm"),
+        extra_css=SPOT_SCANNER_CSS + PERP_SCANNER_CSS,
+        refresh_s=PERP_SCANNER_REFRESH_S,
+    )
+
+
+PERP_SCANNER_CSS = """
+.sx-table td small { display: block; margin-top: 2px; font-size: 12px; color: var(--muted); }
+.sx-leads td.sx-vc { white-space: normal; min-width: 84px; }
+@media (max-width: 720px) {
+  .sx-table td.sx-fund { grid-column: span 2; }
+}
+"""
+
+
+# Profit and positions: every recorded perp run's trades, judged with whatever they left open.
+PERP_NOT_AVAILABLE = "not available"
+PERP_ON_RECORD = "From trade records, not confirmed on the exchange"
+PERP_LIVE_FIELDS = "Price now, Leverage, Distance to liquidation and Last checked on exchange"
+PERP_OPEN_COLUMNS = (
+    ("Coin", ""),
+    ("Run", "pp-keep"),
+    ("Exchange", ""),
+    ("Long/Short", ""),
+    ("Size", "num"),
+    ("Entry price", "num"),
+    ("Price now", "num pp-na"),
+    ("Value $", "num"),
+    ("P&L $", "num pp-na"),
+    ("P&L %", "num pp-na"),
+    ("Funding so far", "num"),
+    ("Leverage", "num pp-na"),
+    ("Distance to liquidation", "num pp-na"),
+    ("Open for", "num pp-keep"),
+    ("Hedge status", "pp-wide"),
+    ("Last checked on exchange", "pp-na pp-wide"),
+)
+PERP_TRADE_COLUMNS = (
+    ("Time", ""),
+    ("Run", ""),
+    ("Coin", "sx-coin"),
+    ("Maker → hedge", ""),
+    ("Maker filled", "num"),
+    ("Hedge filled", "num"),
+    ("Seconds to hedge", "num"),
+    ("Left over", "pp-wide pp-left"),
+    ("Trading P&L", "num"),
+    ("Fees", "num"),
+    ("Funding", "num"),
+    ("Leftover P&L", "num"),
+    ("Real total", "num pp-total"),
+    ("Status", "pp-status"),
+)
+
+
+def read_perp_trade_file(path: Path) -> dict:
+    """One perp trade file's fills with their order ids and its funding rows with their pair.
+
+    Read-only like read_trade_file: query_only, a 1 s wait for a writing bot, closed in finally.
+    """
+    connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+    try:
+        connection.execute("PRAGMA query_only = 1")
+        fills = connection.execute(
+            "SELECT timestamp, market, symbol, base_asset, quote_asset, trade_type, order_type, price,"
+            " amount, COALESCE(trade_fee_in_quote, 0), order_id, exchange_trade_id FROM TradeFill"
+            " ORDER BY timestamp"
+        ).fetchall()
+        funding = connection.execute("SELECT timestamp, market, symbol, amount FROM FundingPayment").fetchall()
+    finally:
+        connection.close()
+    return {"fills": fills, "funding": funding}
+
+
+def cached_perp_trade_file(path: Path) -> dict | None:
+    """A file's reading, reused until its size or modified time changes."""
+    if not path.is_file():
+        return None
+    stat = path.stat()
+    cached = PERP_TRADE_CACHE.get(str(path))
+    if cached is not None and cached[0] == stat.st_size and cached[1] == stat.st_mtime_ns:
+        return cached[2]
+    data = read_perp_trade_file(path)
+    PERP_TRADE_CACHE[str(path)] = (stat.st_size, stat.st_mtime_ns, data)
+    return data
+
+
+def perp_fill(row: tuple) -> dict | None:
+    """One TradeFill row in coins and dollars, or None for a row with no side, time or size."""
+    timestamp, market, symbol, base, quote, side, order_type, price, amount, fee, order_id, trade_id = row
+    side = (side or "").upper()
+    if timestamp is None or not market or side not in {"BUY", "SELL"} or price is None or amount is None:
+        return None
+    size = Decimal(str(amount)) / SCALE
+    if size <= 0:
+        return None
+    base = normalize_asset(base or "")
+    quote = (quote or "").strip().upper()
+    # A fill keeps its exchange trade id, so the same fill read from two files counts once.
+    key = (market, str(order_id or ""), str(trade_id)) if trade_id else (market, timestamp, side, price, amount)
+    return {
+        "ts": int(timestamp),
+        "connector": str(market),
+        "pair": str(symbol or f"{base}-{quote}"),
+        "coin": base,
+        "quote": quote,
+        "sign": 1 if side == "BUY" else -1,
+        "maker": "LIMIT" in (order_type or "").upper(),
+        "price": Decimal(str(price)) / SCALE,
+        "size": size,
+        "fee": Decimal(str(fee or 0)) / SCALE,
+        "key": key,
+    }
+
+
+def perp_apply(leg: dict, fill: dict, size: Decimal) -> Decimal:
+    """Moves one leg by `size` of a fill and returns the price result it realized, before fees.
+
+    The entry is the size-weighted average of what opened the position. Reducing it realizes
+    (price - entry) x size for a long and the reverse for a short; a fill larger than the position
+    opens the rest the other way at the fill's price.
+    """
+    held, signed = leg["qty"], fill["sign"] * size
+    if held == 0 or (held > 0) == (signed > 0):
+        amount = abs(held)
+        leg["entry"] = (amount * (leg["entry"] or 0) + size * fill["price"]) / (amount + size)
+        if held == 0:
+            leg["since"], leg["funding"], leg["funding_rows"] = fill["ts"], Decimal(0), 0
+        leg["qty"] = held + signed
+        return Decimal(0)
+    closing = min(abs(held), size)
+    realized = closing * (fill["price"] - leg["entry"]) * (1 if held > 0 else -1)
+    leg["qty"] = held + signed
+    if leg["qty"] == 0:
+        leg["entry"], leg["since"] = None, None
+    elif (leg["qty"] > 0) != (held > 0):
+        leg["entry"], leg["since"] = fill["price"], fill["ts"]
+        leg["funding"], leg["funding_rows"] = Decimal(0), 0
+    return realized
+
+
+def perp_run_bounds(run: dict) -> tuple[int, float] | None:
+    """A run's fills fall from start_utc up to the end of end_utc's second, which the review
+    writes to the second; a run with no start cannot be placed."""
+    if run["start"] is None:
+        return None
+    return run["start"], math.inf if run["end"] is None else (run["end"] // 1000 + 1) * 1000
+
+
+def perp_events(runs: list[dict], readings: dict[str, dict], closes: list[dict], book: dict) -> list[tuple]:
+    """The container's run fills, close fills and funding rows in time order.
+
+    Run fills count only inside a recorded run. Close-script fills keep every time, and a fill or
+    funding row already read from another file is passed over.
+    """
+    seen, events = set(), []
+    funding_seen = set()
+
+    def add_funding(reading: dict) -> None:
+        for timestamp, market, symbol, amount in reading["funding"]:
+            moment = funding_time_ms(timestamp)
+            if moment is None or not market or amount is None:
+                continue
+            key = (market, symbol, moment, str(amount))
+            if key in funding_seen:
+                continue
+            funding_seen.add(key)
+            row = {"connector": str(market), "pair": str(symbol or ""), "amount": Decimal(str(amount))}
+            events.append((int(moment), 2, len(events), "funding", row, None))
+
+    for settings in sorted(readings):
+        windows = [(run, perp_run_bounds(run)) for run in runs if run["settings"] == settings]
+        for row in readings[settings]["fills"]:
+            fill = perp_fill(row)
+            if fill is None or fill["key"] in seen:
+                continue
+            seen.add(fill["key"])
+            if fill["quote"] not in PAR_QUOTES:
+                book["excluded"] += 1
+                continue
+            run = next((run for run, bounds in windows if bounds and bounds[0] <= fill["ts"] < bounds[1]), None)
+            if run is None:
+                book["outside"] += 1
+                continue
+            events.append((fill["ts"], 0, len(events), "run", fill, run))
+        add_funding(readings[settings])
+    for reading in closes:
+        for row in reading["fills"]:
+            fill = perp_fill(row)
+            if fill is None or fill["key"] in seen:
+                continue
+            seen.add(fill["key"])
+            if fill["quote"] not in PAR_QUOTES:
+                book["excluded"] += 1
+                continue
+            events.append((fill["ts"], 1, len(events), "close", fill, None))
+        add_funding(reading)
+    events.sort(key=lambda event: event[:3])
+    return events
+
+
+def perp_container_trades(container: str, events: list[tuple], book: dict) -> tuple[list[dict], dict]:
+    """Nets the container's fills by exchange and pair, in time order, into trades.
+
+    A trade starts with a run fill while every leg of its coin is flat and ends when they are all
+    flat again. Close-script fills only reduce a position a trade left open, never open one, and
+    funding goes to the trade holding that exchange and pair at the time.
+    """
+    legs: dict[tuple[str, str], dict] = {}
+    open_trades: dict[str, dict] = {}
+    trades: list[dict] = []
+
+    def coin_legs(coin: str) -> list[dict]:
+        return [leg for leg in legs.values() if leg["coin"] == coin]
+
+    def flat(coin: str) -> bool:
+        return all(leg["qty"] == 0 for leg in coin_legs(coin))
+
+    for moment, _rank, _seq, kind, item, run in events:
+        if kind == "funding":
+            leg = legs.get((item["connector"], item["pair"]))
+            trade = open_trades.get(leg["coin"]) if leg is not None and leg["qty"] != 0 else None
+            if trade is None:
+                book["unassigned_funding"] += 1
+                continue
+            trade["funding"] += item["amount"]
+            trade["funding_rows"] += 1
+            leg["funding"] += item["amount"]
+            leg["funding_rows"] += 1
+            continue
+        key = (item["connector"], item["pair"])
+        leg = legs.get(key)
+        if kind == "close":
+            trade = open_trades.get(item["coin"])
+            if trade is None or leg is None or leg["qty"] == 0 or (leg["qty"] > 0) == (item["sign"] > 0):
+                book["unmatched"] += 1
+                continue
+            used = min(abs(leg["qty"]), item["size"])
+            if used < item["size"]:
+                book["unmatched"] += 1
+            trade["leftover_pnl"] += perp_apply(leg, item, used)
+            trade["close_fees"] += item["fee"] * used / item["size"]
+            trade["closed_later"] = True
+        else:
+            if leg is None:
+                leg = {"connector": item["connector"], "pair": item["pair"], "coin": item["coin"],
+                       "qty": Decimal(0), "entry": None, "since": None,
+                       "funding": Decimal(0), "funding_rows": 0}
+                legs[key] = leg
+            trade = open_trades.get(item["coin"])
+            if trade is None:
+                trade = {
+                    "container": container, "coin": item["coin"], "runs": [], "start": moment, "end": None,
+                    "own": [], "trading": Decimal(0), "trade_fees": Decimal(0), "leftover_pnl": Decimal(0),
+                    "close_fees": Decimal(0), "funding": Decimal(0), "funding_rows": 0,
+                    "closed_later": False, "left": [], "bound": perp_run_bounds(run)[1],
+                }
+                open_trades[item["coin"]] = trade
+                trades.append(trade)
+            if run not in trade["runs"]:
+                trade["runs"].append(run)
+                trade["bound"] = max(trade["bound"], perp_run_bounds(run)[1])
+            trade["trading"] += perp_apply(leg, item, item["size"])
+            trade["trade_fees"] += item["fee"]
+            trade["own"].append(item)
+            # What this trade's own fills left open, as each later close-script fill will see it.
+            trade["left"] = [
+                {"connector": other["connector"], "qty": other["qty"], "entry": other["entry"]}
+                for other in coin_legs(item["coin"]) if other["qty"] != 0
+            ]
+            if len(trade["runs"]) > 1:
+                trade["closed_later"] = True
+        if flat(item["coin"]):
+            trade["end"] = moment
+            open_trades.pop(item["coin"], None)
+    held = {key: leg for key, leg in legs.items() if leg["qty"] != 0}
+    return trades, {"legs": held, "trades": open_trades}
+
+
+def perp_trade_numbers(trade: dict, now_ms: int) -> dict:
+    """The table's numbers for one trade. Real total is None while any of its legs is open."""
+    own = trade["own"]
+    maker = next((fill for fill in own if fill["maker"]), own[0])
+    hedge = next((fill for fill in own if fill["connector"] != maker["connector"]), None)
+    maker_filled = sum(
+        (fill["size"] for fill in own if fill["connector"] == maker["connector"] and fill["sign"] == maker["sign"]),
+        Decimal(0),
+    )
+    hedge_filled = None
+    if hedge is not None:
+        hedge_filled = sum(
+            (fill["size"] for fill in own if fill["connector"] == hedge["connector"] and fill["sign"] == hedge["sign"]),
+            Decimal(0),
+        )
+    trading = trade["trading"] - trade["trade_fees"]
+    leftover = trade["leftover_pnl"] - trade["close_fees"]
+    closed = trade["end"] is not None
+    return {
+        "maker": maker,
+        "hedge": hedge,
+        "maker_filled": maker_filled,
+        "hedge_filled": hedge_filled,
+        "fees": trade["trade_fees"] + trade["close_fees"],
+        "trading_after_fees": trading,
+        "leftover_after_fees": leftover,
+        "total": trading + leftover + trade["funding"] if closed else None,
+        # The bot records funding only while its run is going, so a leftover kept open past the
+        # run's end may have paid or received funding that no trade file holds.
+        "funding_gap": (trade["end"] if closed else now_ms) > trade["bound"],
+        "status": "Still open" if not closed else "Closed later" if trade["closed_later"] else "Closed",
+    }
+
+
+def load_perp_book(now: datetime | None = None) -> dict:
+    """Every recorded Perps XEMM run's trades and what is still open, from the runs' summaries and
+    the bots' own trade files, opened read only. Runs without a summary are not tracked."""
+    now_ms = int((now or datetime.now(timezone.utc)).timestamp() * 1000)
+    try:
+        paths = sorted(RUNS_ROOT.glob(RUN_SUMMARY_GLOB)) if RUNS_ROOT.is_dir() else []
+    except OSError as exc:
+        logger.warning("run summaries unavailable: %s", type(exc).__name__)
+        return {"state": "failed"}
+    newest: dict[tuple, tuple[int, dict]] = {}
+    for path in paths:
+        summary, modified = cached_run_summary(path)
+        if summary is None or strategy_kind(summary["settings"]) != "perps-xemm":
+            continue
+        key = (summary["container"], summary["settings"], summary["run"])
+        if key not in newest or modified > newest[key][0]:
+            newest[key] = (modified, summary)
+    by_container: dict[str, list[dict]] = {}
+    for _modified, summary in newest.values():
+        by_container.setdefault(summary["container"], []).append(summary)
+    book = {
+        "state": "ok", "now": now_ms, "runs": len(newest), "trades": [], "open": [], "unread": [],
+        "idle": [], "undated": 0, "outside": 0, "unmatched": 0, "unassigned_funding": 0, "excluded": 0,
+    }
+    for container in sorted(by_container):
+        runs = sorted(by_container[container], key=lambda run: (run["settings"], run["run"]))
+        book["undated"] += sum(1 for run in runs if perp_run_bounds(run) is None)
+        counts = {key: book[key] for key in ("outside", "unmatched", "unassigned_funding", "excluded")}
+        try:
+            root = instance_root(container)
+            data = root / "data" if root is not None else None
+            if data is None or not data.is_dir():
+                raise FileNotFoundError("data folder")
+            readings = {}
+            for settings in sorted({run["settings"] for run in runs}):
+                path = sqlite_path(root, settings)
+                reading = cached_perp_trade_file(path) if path is not None else None
+                if reading is not None:
+                    readings[settings] = reading
+            closes = [
+                cached_perp_trade_file(path)
+                for path in sorted(data.glob("conf_perp_close_*.sqlite"))
+                if PERP_CLOSE_FILE_RE.fullmatch(path.name)
+            ]
+            events = perp_events(runs, readings, [reading for reading in closes if reading], book)
+            trades, still = perp_container_trades(container, events, book)
+        except Exception as exc:  # one bot's unreadable files cost its own runs, never the page
+            logger.warning("perp trade files not read for %s: %s", container, type(exc).__name__)
+            book.update(counts)
+            book["unread"].append(container)
+            continue
+        traded = {id(run) for trade in trades for run in trade["runs"]}
+        book["idle"] += [run for run in runs if id(run) not in traded]
+        for trade in trades:
+            trade.update(perp_trade_numbers(trade, now_ms))
+        book["trades"] += trades
+        for coin, trade in sorted(still["trades"].items()):
+            legs = [leg for leg in still["legs"].values() if leg["coin"] == coin]
+            book["open"].append({"container": container, "coin": coin, "trade": trade, "legs": legs})
+    book["trades"].sort(key=lambda trade: trade["start"], reverse=True)
+    return book
+
+
+def perp_size(value: Decimal) -> str:
+    """A coin amount as the exchange filled it: 720, 0.04, 1,250.5."""
+    return f"{abs(value).normalize():,f}"
+
+
+def perp_venue(connector: str) -> str:
+    return perp_scanner_venue(connector.split(".", 1)[0])
+
+
+def perp_run_numbers(trade: dict) -> str:
+    numbers = sorted(run["run"] for run in trade["runs"])
+    return f"Run {numbers[0]}" if len(numbers) == 1 else "Runs " + ", ".join(str(number) for number in numbers)
+
+
+def perp_runs_label(trade: dict) -> str:
+    return f"{perp_run_numbers(trade)} · {trade['container']}"
+
+
+def perp_duration(milliseconds: float) -> str:
+    minutes = max(0, int(milliseconds // 60000))
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 48:
+        return f"{hours} h {minutes} min" if minutes else f"{hours} h"
+    days, hours = divmod(hours, 24)
+    return f"{days} d {hours} h" if hours else f"{days} d"
+
+
+def perp_hedge_status(legs: list[dict]) -> str:
+    longs = sum((leg["qty"] for leg in legs if leg["qty"] > 0), Decimal(0))
+    shorts = sum((-leg["qty"] for leg in legs if leg["qty"] < 0), Decimal(0))
+    if longs and shorts:
+        return "Hedged" if longs == shorts else "Part hedged"
+    return "Unhedged"
+
+
+def perp_unhedged(legs: list[dict]) -> Decimal:
+    """The size no other leg covers, valued at the entry price of the side it is on."""
+    net = sum((leg["qty"] for leg in legs), Decimal(0))
+    side = [leg for leg in legs if leg["qty"] and (leg["qty"] > 0) == (net > 0)]
+    held = sum((abs(leg["qty"]) for leg in side), Decimal(0))
+    if not net or not held:
+        return Decimal(0)
+    return abs(net) * sum((abs(leg["qty"]) * leg["entry"] for leg in side), Decimal(0)) / held
+
+
+def perp_cell(label: str, css: str, body: str) -> str:
+    classes = f' class="{css}"' if css else ""
+    return f'<td{classes} data-label="{html.escape(label)}">{body}</td>'
+
+
+def perp_money_cell(value: Decimal | None, missing: str = PERP_NOT_AVAILABLE) -> str:
+    if value is None:
+        return f'<span class="pp-none">{html.escape(missing)}</span>'
+    tone = tone_of(value)
+    return f'<span class="{tone}">{html.escape(money(value, signed=True))}</span>' if tone else html.escape(
+        money(value, signed=True)
+    )
+
+
+def perp_leg_funding(leg: dict, trade: dict, now_ms: int) -> str:
+    text = perp_money_cell(leg["funding"]) if leg["funding_rows"] else '<span class="pp-none">None recorded</span>'
+    if now_ms > trade["bound"]:
+        text += "<small>none on file after the run ended</small>"
+    return text
+
+
+def perp_open_table(groups: list[dict], now_ms: int) -> str:
+    bodies = []
+    for group in groups:
+        trade, legs = group["trade"], sorted(group["legs"], key=lambda leg: leg["connector"])
+        status = perp_hedge_status(legs)
+        run = perp_run_cell(trade)
+        rows = []
+        for leg in legs:
+            value = abs(leg["qty"]) * leg["entry"]
+            cells = (
+                run,
+                html.escape(perp_venue(leg["connector"])),
+                "Long" if leg["qty"] > 0 else "Short",
+                html.escape(perp_size(leg["qty"])),
+                html.escape("$" + coin_price(leg["entry"])),
+                PERP_NOT_AVAILABLE,
+                html.escape(money(value)) + "<small>at entry price</small>",
+                PERP_NOT_AVAILABLE,
+                PERP_NOT_AVAILABLE,
+                perp_leg_funding(leg, trade, now_ms),
+                PERP_NOT_AVAILABLE,
+                PERP_NOT_AVAILABLE,
+                html.escape(perp_duration(now_ms - leg["since"])),
+                html.escape(status),
+                PERP_NOT_AVAILABLE,
+            )
+            rows.append(
+                f'<tr><th scope="row" class="sx-coin">{html.escape(group["coin"])}</th>'
+                + "".join(perp_cell(label, css, body) for (label, css), body in zip(PERP_OPEN_COLUMNS[1:], cells))
+                + "</tr>"
+            )
+        net = sum((leg["qty"] for leg in legs), Decimal(0))
+        side = "Flat" if not net else "Long" if net > 0 else "Short"
+        unhedged = perp_unhedged(legs)
+        net_cells = {
+            "Run": run,
+            "Long/Short": side,
+            "Size": html.escape(perp_size(net)),
+            "Value $": html.escape(money(unhedged)) + "<small>not hedged, at entry price</small>",
+            "Hedge status": html.escape(status),
+        }
+        rows.append(
+            f'<tr class="pp-net"><th scope="row" class="sx-coin">{html.escape(group["coin"])} net</th>'
+            + "".join(
+                perp_cell(label, css, net_cells.get(label, ""))
+                for label, css in PERP_OPEN_COLUMNS[1:]
+            )
+            + "</tr>"
+        )
+        bodies.append(f'<tbody class="pp-pair">{"".join(rows)}</tbody>')
+    return (
+        '<div class="sx-scroll" tabindex="0" role="region" aria-label="Open positions">'
+        f'<table class="sx-table pp-open"><thead><tr>{perp_scanner_head(PERP_OPEN_COLUMNS)}</tr></thead>'
+        f'{"".join(bodies)}</table></div>'
+    )
+
+
+def perp_left_text(trade: dict) -> str:
+    left = trade["left"]
+    if not left:
+        return '<span class="pp-none">Nothing</span>'
+    parts = []
+    for leg in sorted(left, key=lambda leg: leg["connector"]):
+        side = "long" if leg["qty"] > 0 else "short"
+        value = abs(leg["qty"]) * leg["entry"]
+        parts.append(
+            f"<li>{html.escape(perp_size(leg['qty']))} {side} on {html.escape(perp_venue(leg['connector']))}, "
+            f"{html.escape(money(value))}</li>"
+        )
+    hedge = perp_hedge_status([{"qty": leg["qty"]} for leg in left])
+    return f'<ul class="pp-left">{"".join(parts)}</ul><small>{html.escape(hedge)}</small>'
+
+
+def perp_run_cell(trade: dict) -> str:
+    """Run 3 over hb4, so both tables stay narrow enough for a laptop screen."""
+    return f"{html.escape(perp_run_numbers(trade))}<small>{html.escape(trade['container'])}</small>"
+
+
+def perp_trade_row(trade: dict) -> str:
+    day, _sep, clock = manila_time(trade["start"]).partition(", ")
+    maker, hedge = trade["maker"], trade["hedge"]
+    route = perp_venue(maker["connector"]) + " → " + (perp_venue(hedge["connector"]) if hedge else "no hedge fill")
+    seconds = "—"
+    if hedge is not None:
+        gap = max(0, hedge["ts"] - maker["ts"]) // 1000
+        seconds = "under 1 s" if gap == 0 else f"{gap} s"
+    if trade["funding_rows"]:
+        funding = perp_money_cell(trade["funding"])
+    else:
+        funding = '<span class="pp-none">None recorded</span>'
+    if trade["funding_gap"]:
+        funding += "<small>none on file after the run ended</small>"
+    if trade["left"] and trade["closed_later"]:
+        leftover = perp_money_cell(trade["leftover_pnl"])
+    elif trade["left"]:
+        leftover = '<span class="pp-none">still open</span>'
+    else:
+        leftover = '<span class="pp-none">None</span>'
+    total = perp_money_cell(trade["total"])
+    if trade["total"] is None:
+        total += "<small>until it closes</small>"
+    tone = {"Closed": "ok", "Closed later": "late", "Still open": "bad"}[trade["status"]]
+    cells = (
+        perp_run_cell(trade),
+        html.escape(trade["coin"]),
+        html.escape(route),
+        html.escape(perp_size(trade["maker_filled"])),
+        html.escape(perp_size(trade["hedge_filled"])) if trade["hedge_filled"] is not None else "—",
+        html.escape(seconds),
+        perp_left_text(trade),
+        perp_money_cell(trade["trading"]),
+        perp_money_cell(-trade["fees"]),
+        funding,
+        leftover,
+        total,
+        f'<span class="pp-mark {tone}">{html.escape(trade["status"])}</span>',
+    )
+    return (
+        f'<tr><th scope="row">{html.escape(day)}<small>{html.escape(clock)}</small></th>'
+        + "".join(perp_cell(label, css, body) for (label, css), body in zip(PERP_TRADE_COLUMNS[1:], cells))
+        + "</tr>"
+    )
+
+
+def perp_tiles(closed: list[dict], unhedged: Decimal, open_count: int) -> str:
+    trading = sum((trade["trading_after_fees"] for trade in closed), Decimal(0))
+    funding = sum((trade["funding"] for trade in closed), Decimal(0))
+    leftover = sum((trade["leftover_after_fees"] for trade in closed), Decimal(0))
+    tiles = []
+    for label, value, note in (
+        ("Trading profit after fees", trading, "Maker and hedge fills, after their fees"),
+        ("Funding", funding, "Recorded by the bots while their runs were going"),
+        ("Leftover positions P&amp;L", leftover, "Closing what was left open, after its fees"),
+        ("Real total", trading + funding + leftover, "The number to judge by"),
+    ):
+        tone = tone_of(value)
+        tiles.append(
+            f'<section class="dash-tile" aria-label="{label}"><p class="tb-label">{label}</p>'
+            f'<p class="tb-value{" " + tone if tone else ""}">{html.escape(money(value, signed=True))}</p>'
+            f'<p class="tb-split">{note}</p></section>'
+        )
+    note = PERP_ON_RECORD if open_count else "Nothing open in the trade records; not confirmed on the exchange"
+    tiles.append(
+        '<section class="dash-tile" aria-label="Unhedged now $"><p class="tb-label">Unhedged now $</p>'
+        f'<p class="tb-value">{html.escape(money(unhedged))}</p><p class="tb-split">{html.escape(note)}</p></section>'
+    )
+    return f'<div class="dash-cards lo-tiles pp-tiles">{"".join(tiles)}</div>'
+
+
+def perp_total_chart(closed: list[dict]) -> str:
+    """Real total added up trade by trade, one step at each trade's close, times in Manila."""
+    closed = sorted(closed, key=lambda trade: trade["end"])
+    if len(closed) < 2:
+        return '<p class="empty-type">The chart needs two closed trades.</p>'
+    points, running = [], Decimal(0)
+    for trade in closed:
+        running += trade["total"]
+        points.append((trade["end"], running, trade))
+    ticks = chart_ticks(min([Decimal(0), *(point[1] for point in points)]), max([Decimal(0), *(point[1] for point in points)]))
+    low, high = ticks[0], ticks[-1]
+    start, end = closed[0]["start"], points[-1][0]
+    span = (end - start) or 1
+
+    def x(moment: int) -> float:
+        return (moment - start) / span * 1000
+
+    def y(value: Decimal) -> float:
+        return float((high - value) / (high - low) * 1000)
+
+    line, previous = [f"{x(start):.1f},{y(Decimal(0)):.1f}"], Decimal(0)
+    dots = []
+    for moment, value, trade in points:
+        line += [f"{x(moment):.1f},{y(previous):.1f}", f"{x(moment):.1f},{y(value):.1f}"]
+        previous = value
+        label = (
+            f"{manila_time(moment)} · {trade['coin']} {perp_runs_label(trade)} · "
+            f"{money(trade['total'], signed=True)}, total {money(value, signed=True)}"
+        )
+        dots.append(
+            f'<i class="pp-dot" style="left:{x(moment) / 10:.2f}%;top:{y(value) / 10:.2f}%" '
+            f'title="{html.escape(label)}"></i>'
+        )
+    grid = "".join(
+        f'<div class="lo-tick{" zero" if not tick else ""}" style="top:{(high - tick) / (high - low) * 100:.2f}%">'
+        f"<span>{html.escape(axis_dollars(tick))}</span></div>"
+        for tick in ticks
+    )
+    times = "".join(f"<span>{html.escape(manila_time(moment))}</span>" for moment in (start, end))
+    return (
+        f'<div class="lo-key"><span>Now {html.escape(money(running, signed=True))} after '
+        f"{len(points)} closed trades</span></div>"
+        '<div class="lo-plot" role="img" aria-label="Real total in dollars after each closed trade">'
+        f'{grid}<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">'
+        f'<polyline class="s-total" points="{" ".join(line)}"/></svg>{"".join(dots)}</div>'
+        f'<div class="lo-times">{times}</div>'
+    )
+
+
+def perp_by_coin(closed: list[dict]) -> str:
+    coins: dict[str, list[Decimal]] = {}
+    for trade in closed:
+        sums = coins.setdefault(trade["coin"], [Decimal(0), Decimal(0), Decimal(0)])
+        sums[0] += trade["trading_after_fees"]
+        sums[1] += trade["leftover_after_fees"]
+        sums[2] += trade["total"]
+    if not coins:
+        return '<p class="empty-type">No closed trade yet.</p>'
+    rows = [
+        (coin, [(Decimal(0), sums[0], "c-trading"), (Decimal(0), sums[1], "c-leftover")], sums[2])
+        for coin, sums in sorted(coins.items(), key=lambda item: item[1][2], reverse=True)
+    ]
+    return (
+        '<div class="lo-key"><span><i class="c-trading"></i>Trading after fees</span>'
+        '<span><i class="c-leftover"></i>Leftover after fees</span></div>'
+        + bar_rows(rows, amount=lambda value: money(value, signed=True))
+    )
+
+
+def perp_run_name(run: dict) -> str:
+    return f"{run['container']} run {run['run']}" + (f" ({pair_label(run['pair'])})" if run.get("pair") else "")
+
+
+def perp_positions_body(book: dict, now: datetime | None = None) -> str:
+    head = (
+        f'<header class="head"><div><h1>{PERP_POSITIONS_NAME}</h1>'
+        "<p>Read only. Each Perps XEMM trade judged by its real total, including whatever position was "
+        "left open after it. This page cannot trade, close, start or stop anything. It refreshes every "
+        "10 minutes.</p>"
+        '<p class="acct"><a href="/perps-xemm">&lsaquo; Back to Perps XEMM</a></p>'
+        '<p class="acct">Tracking covers recorded perp runs only: trade files with no run summary, such as '
+        "early tests, are left out.</p>"
+    )
+    if book.get("state") != "ok":
+        return (
+            f"{head}</div></header>"
+            '<p class="empty-type">The run summaries could not be read, so no numbers are shown.</p>'
+        )
+    now_ms = book["now"] if now is None else int(now.timestamp() * 1000)
+    trades = book["trades"]
+    closed = [trade for trade in trades if trade["total"] is not None]
+    open_count = len(trades) - len(closed)
+    unhedged = sum((perp_unhedged(group["legs"]) for group in book["open"]), Decimal(0))
+    tiles = perp_tiles(closed, unhedged, open_count)
+    counted = (
+        f"The tiles count {len(closed)} closed trades from {book['runs']} recorded runs."
+        + (f" {open_count} still open {'is' if open_count == 1 else 'are'} left out until it closes." if open_count else "")
+    )
+    if book["open"]:
+        positions = (
+            f'<p class="pp-flag">{PERP_ON_RECORD}. {PERP_LIVE_FIELDS} show not available until the page has '
+            "a live reading from the exchange.</p>" + perp_open_table(book["open"], now_ms)
+        )
+    else:
+        positions = (
+            '<p class="pp-plain">Nothing is open. Every position from the recorded perp runs is closed in the '
+            "trade records; this is not confirmed on the exchange.</p>"
+        )
+    if trades:
+        rows = "".join(perp_trade_row(trade) for trade in trades)
+        after = (
+            '<div class="sx-scroll" tabindex="0" role="region" aria-label="After each trade">'
+            f'<table class="sx-table pp-trades"><thead><tr>{perp_scanner_head(PERP_TRADE_COLUMNS)}</tr></thead>'
+            f"<tbody>{rows}</tbody></table></div>"
+        )
+    else:
+        after = '<p class="empty-type">No recorded perp run has a fill yet.</p>'
+    notes = [
+        "A trade runs from its first fill until every position it opened is closed again. Left over is "
+        "what its own fills left open; a separate close script often closes it later.",
+        "Trading P&L and Leftover P&L are price results before fees. Fees are every fee of the trade, "
+        "closing the leftover included. Real total = Trading P&L + Fees + Funding + Leftover P&L.",
+        "Closed: the run closed everything itself. Closed later: something stayed open after the trade "
+        "and was closed afterwards. Still open: the trade records show a position open now.",
+        "Funding is recorded by the bot only while its run is going. A leftover kept open after the run "
+        "ended may have paid or received funding that no file holds; such trades are marked.",
+    ]
+    if book["idle"]:
+        names = ", ".join(perp_run_name(run) for run in book["idle"])
+        notes.append(f"Recorded runs with no fills: {names}.")
+    for key, text in (
+        ("outside", "fills in these trade files fall outside every recorded run and are left out"),
+        ("unmatched", "close-script fills match nothing a recorded run left open and are left out"),
+        ("unassigned_funding", "funding rows fall while nothing was open and are left out"),
+        ("excluded", "fills priced in a coin other than a dollar coin are left out"),
+        ("undated", "recorded runs have no start time and are left out"),
+    ):
+        if book[key]:
+            notes.append(f"{book[key]} {text}.")
+    if book["unread"]:
+        notes.append(
+            "The trade files of " + ", ".join(book["unread"]) + " could not be read, so their runs are left out."
+        )
+    return (
+        f"{head}</div></header>{tiles}<p class=\"pp-count\">{html.escape(counted)}</p>"
+        f'<section class="lo-card" aria-label="Open positions"><h2>Open positions</h2>{positions}</section>'
+        '<section class="lo-card" aria-label="After each trade"><h2>After each trade</h2>'
+        f"<p>Newest first. Times in Manila, dollar coins counted as $1.</p>{after}"
+        '<ul class="sx-notes">' + "".join(f"<li>{html.escape(note)}</li>" for note in notes) + "</ul></section>"
+        '<div class="lo-two"><section class="lo-card" aria-label="Result by coin"><h2>Result by coin</h2>'
+        f"<p>Closed trades, best first. The result includes funding.</p>{perp_by_coin(closed)}</section>"
+        '<section class="lo-card" aria-label="Real total over time"><h2>Real total over time</h2>'
+        f"<p>Added up at each trade's close. Hover a dot for the trade.</p>{perp_total_chart(closed)}</section></div>"
+        f'<p class="sx-foot">{html.escape(PERP_LIVE_FIELDS)} need a live reading from the exchange, which this '
+        "page does not have yet, so they show not available rather than a guess.</p>"
+    )
+
+
+def perp_positions_page(book: dict, now: datetime | None = None) -> bytes:
+    """Perps XEMM's trades with their leftovers, and what the trade records show open now."""
+    return document(
+        f"{PERP_POSITIONS_NAME} · Hummingbot",
+        "bots",
+        perp_positions_body(book, now),
+        tabs=type_tabs("perps-xemm"),
+        extra_css=SPOT_SCANNER_CSS + LEFTOVERS_CSS + PERP_SCANNER_CSS + PERP_POSITIONS_CSS,
+    )
+
+
+def perp_positions_link(book: dict) -> str:
+    """The strip under the scanner strip on Perps XEMM: the real total and what is open."""
+    opening = f'<a class="unlabeled-strip pp-link" href="{PERP_POSITIONS_PATH}">'
+    link = '<span class="open">Profit and positions &rsaquo;</span></a>'
+    if book.get("state") != "ok":
+        return f"{opening}<span>Profit and positions &middot; not available</span>{link}"
+    closed = [trade for trade in book["trades"] if trade["total"] is not None]
+    total = sum((trade["total"] for trade in closed), Decimal(0))
+    noun = "trade" if len(closed) == 1 else "trades"
+    if book["open"]:
+        unhedged = sum((perp_unhedged(group["legs"]) for group in book["open"]), Decimal(0))
+        count = len(book["open"])
+        held = f"{count} {'coin' if count == 1 else 'coins'} open in the trade records, {money(unhedged)} unhedged"
+    else:
+        held = "nothing open in the trade records"
+    text = (
+        f"Profit and positions · real total {money(total, signed=True)} over {len(closed)} closed {noun} · {held}"
+    )
+    return f"{opening}<span>{html.escape(text)}</span>{link}"
+
+
+PERP_POSITIONS_CSS = """
+.pp-tiles { grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); margin-bottom: 8px; }
+/* The subgrid keeps the values of one row level when a label wraps to two lines. */
+.pp-tiles .dash-tile { display: grid; grid-row: span 3; grid-template-rows: subgrid; row-gap: 0; align-content: start; }
+.pp-trades th small { display: block; margin-top: 2px; font-size: 12px; font-weight: 500; color: var(--muted); }
+.sx-table td small, .pp-trades td.pp-left { white-space: normal; }
+/* Sixteen columns fit a laptop only when cells may wrap; the notes keep a width so they do not stack word by word. */
+@media (min-width: 721px) {
+  .pp-trades th, .pp-trades td { padding-left: 10px; }
+  .pp-trades td.pp-left { min-width: 150px; }
+  .pp-open th, .pp-open td { padding-left: 8px; white-space: normal; }
+  .pp-open td.num small { min-width: 6.5em; }
+  .pp-open .pp-keep { white-space: nowrap; }
+}
+.pp-count { margin: 0 0 18px; font-size: 13px; color: var(--muted); }
+.pp-plain { margin: 6px 0 0; font-size: 14.5px; color: var(--ink); }
+.pp-flag { margin: 4px 0 12px; padding: 8px 12px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--line)); font-size: 13.5px; color: var(--ink); }
+.sx-table .pos { color: var(--ok); }
+.sx-table .neg { color: var(--bad); }
+.pp-none, td.pp-na { color: var(--muted); }
+.pp-left { margin: 0; padding: 0; list-style: none; }
+.pp-pair { border-top: 2px solid var(--line); }
+.pp-net th, .pp-net td { font-weight: 650; }
+.pp-mark { display: inline-block; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; font: 600 11.5px/1.4 system-ui, sans-serif; }
+.pp-mark.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 55%, var(--line)); }
+.pp-mark.late { color: var(--soft); }
+.pp-mark.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); }
+.pp-dot { position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px; border-radius: 50%; background: radial-gradient(circle, var(--ink) 0 4px, var(--card) 4.5px 6px, transparent 6.5px); cursor: default; }
+@media (max-width: 720px) {
+  .sx-table tbody.pp-pair { border-top: 2px solid var(--line); }
+  .sx-table td.pp-wide { grid-column: span 2; }
+  .pp-open .pp-net td:empty { display: none; }
+}
+@media (max-width: 520px) {
+  .pp-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 """
 
@@ -10633,6 +11826,8 @@ def serve_type(slug: str) -> bytes:
     top = ""
     if slug == "spot-xemm":
         top = spot_scanner_link(load_spot_scanner()) + leftover_summary(load_inventory()) + runs_link()
+    elif slug == "perps-xemm":
+        top = perp_scanner_link(load_perp_scanner()) + perp_positions_link(load_perp_book())
     return type_page(slug, rows or [], problem, built_at=built_at, top=top)
 
 
@@ -10776,6 +11971,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == SPOT_SCANNER_PATH:
             self._send_html(spot_scanner_page(load_spot_scanner()))
+            return
+        if path == PERP_SCANNER_PATH:
+            self._send_html(perp_scanner_page(load_perp_scanner()))
+            return
+        if path == PERP_POSITIONS_PATH:
+            self._send_html(perp_positions_page(load_perp_book()))
             return
         if path in TYPE_PATHS:
             self._send_html(serve_type(TYPE_PATHS[path]))
