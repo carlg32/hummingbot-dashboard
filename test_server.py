@@ -156,6 +156,15 @@ Intents:
   started yet with the layout and one line per part, and never sample data; missing, partial or
   old files show a plain message. It reads status.json and signals.jsonl from
   home/team/hummingbot/scanner/data/dry_run/scanner/v1/ the same read-only way as the paper runs.
+- Dashboard rows captain's ask: below P&L by bot type the Dashboard gains a Dry Runs row marked
+  as paper money, one tile per paper run (state, paper P&L after costs, closed trades of 30,
+  open position, time left of its 7 days when it reads safely) opening its tab, with the heading
+  opening Dry Runs and none of it counted in Total Balance, Accounts, P&L by bot type or the bot
+  counts; and a server stats row (memory available, CPU busy and load of 12 cores, disk
+  free, the practice box's memory of its limit and disk free, containers running and unhealthy
+  or restarting, uptime and a restart needed note) with OK, Watch and Act words at limits kept
+  in one place, read in the background about once a minute, refreshed without reloading the
+  page with its last read time, and not available for a failed or old reading.
 """
 
 import http.client
@@ -5849,7 +5858,7 @@ class DashboardAndTypePagesTest(unittest.TestCase):
             expected_tabs("arbitrage"),
         )
 
-    def test_dashboard_visit_schedules_both_refreshes_and_shows_loading(self):
+    def test_dashboard_visit_schedules_its_three_refreshes_and_shows_loading(self):
         seen = []
         handler = direct_handler("/", lambda payload: seen.append(payload.decode()))
         server.PAGE_STATE["dashboard"]["rows"] = DASHBOARD_ROWS
@@ -5860,11 +5869,13 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         server.PAGE_STATE["accounts"]["built_at"] = None
         with mock.patch.object(server, "schedule_page_refresh") as schedule, \
                 mock.patch.object(server, "build_rows", side_effect=AssertionError("sync")), \
-                mock.patch.object(server, "build_accounts", side_effect=AssertionError("sync")):
+                mock.patch.object(server, "build_accounts", side_effect=AssertionError("sync")), \
+                mock.patch.object(server, "build_dry_runs", side_effect=AssertionError("sync")):
             handler.do_GET()
+        # The Dashboard rows captain's ask reuses the Dry Runs snapshot for its paper row.
         self.assertEqual(
             sorted(call.args[0] for call in schedule.call_args_list),
-            ["accounts", "dashboard"],
+            ["accounts", "dashboard", "dryruns"],
         )
         dash = parse_dashboard(seen[-1])
         self.assertEqual(dash.cards, 0)
@@ -7537,6 +7548,452 @@ class ScannerTest(unittest.TestCase):
         self.assertEqual(len(rows), 50)
         self.assertEqual(len(notes), 1)
         self.assertTrue(notes[0].endswith(" signals · newest first, Manila time · latest 50 shown"), notes[0])
+
+
+# Dashboard rows captain's ask: real readings from the host at 11:55:41 AM Manila on Dec 25,
+# as the server gave them. In the same moment free -b said 58815348736 bytes available of
+# 67426013184, df -B1 said 872433446912 available on / (28% used), uptime said "up 253 days,
+# 12:09" with load 4.83, 6.35, 6.80, incus info said Memory (current) 13.86GiB of the 24GiB
+# limit, and the practice box's own df said 145326145536 available (7% used).
+SERVER_READ_AT = 1798170941.918652915
+SERVER_MEMINFO = (
+    "MemTotal:       65845716 kB\n"
+    "MemFree:        18599976 kB\n"
+    "MemAvailable:   57436864 kB\n"
+    "Buffers:         1954732 kB\n"
+    "Cached:         33579540 kB\n"
+)
+# /proc/stat's first line twice, 1.03 seconds apart.
+SERVER_STAT_BEFORE = "cpu  371359998 11681371 95506138 25509831192 10096361 0 19618207 0 0 0\n"
+SERVER_STAT_AFTER = "cpu  371360102 11681423 95506224 25509832145 10096361 0 19618212 0 0 0\n"
+SERVER_LOADAVG = "4.83 6.35 6.80 2/1714 606752\n"
+SERVER_STATVFS = (4096, 309609021, 228728998, 212996447)  # f_frsize, f_blocks, f_bfree, f_bavail of /
+SERVER_UPTIME = "21902950.19 255098312.47\n"
+SERVER_REBOOT_REQUIRED_AT = 1796882863  # the file's time: Dec 10, 2:07 PM Manila
+# The memory part of `incus query /1.0/instances/openrig-sandbox/state`; the rest of the answer
+# (network addresses and so on) is not read.
+BOX_STATE = (
+    '{"memory": {"swap_usage": 0, "swap_usage_peak": 0, "total": 25769803776, '
+    '"usage": 14880133120, "usage_peak": 0}, "status": "Running"}'
+)
+BOX_DF = (
+    "Filesystem         1-blocks        Used    Available Capacity Mounted on\n"
+    "/dev/loop0     157396975616 10443440128 145326145536       7% /\n"
+)
+HOST_IDS = (
+    "a9e4cac90506b6a2c8938c11f874f4e9c3505b772f3b7ade3922d6c0af858436\n"
+    "722694e80233b5797763db38ec0f4a192d12b98c1e570f53282df3169efd6ccc\n"
+    "443ae90ed84e028c3e4e207370f5a307852cd640c1e0ebfc507d827bae4eaf4f\n"
+    "aa02c1fb0236f96394eabd3267b1dceab520143c436efb2bf573fcb0ab19975b\n"
+    "da1b2c76c72b1e1384d2d97dd9910912c5ab9760f1d6428d65723ba9bac038f1\n"
+    "07c73a61b385ab329dda652df5a2ca8e984c966c1c3e7277c2bdf0ae9c749a04\n"
+    "c96e341c395fe40a1d61d8da20aeae438275e31c4a379699b63dd4d93ad82037\n"
+    "bb954c6ca60932a048d71343245e4d55e661ed91fe902be2777cb7ec951a7eba\n"
+    "2283d6f153a753bc17e320aac3908545f6842ee37a4f0a71f3f7771ef93036f2\n"
+    "9a4ae37b5e138c24e1c87d4fc2997cce99a75993381723c789b961ea9def2624\n"
+)
+# hummingbot-postgres was restarted once by Docker, on Dec 15: long before this reading.
+HOST_INSPECT_LINES = (
+    "/hummingbot\trunning\t0\t2026-12-23T14:00:21.493405615Z\t",
+    "/hb4\trunning\t0\t2026-12-23T14:00:19.968502007Z\t",
+    "/hb5\trunning\t0\t2026-12-23T14:00:19.585499104Z\t",
+    "/hb6\trunning\t0\t2026-12-23T13:08:57.937256649Z\t",
+    "/hb3\trunning\t0\t2026-12-21T18:38:14.965946614Z\t",
+    "/hb1\trunning\t0\t2026-12-21T18:38:03.359370397Z\t",
+    "/hb2\trunning\t0\t2026-12-21T17:42:48.779441539Z\t",
+    "/hummingbot-api\trunning\t0\t2026-12-15T17:05:32.767443565Z\t",
+    "/hummingbot-postgres\trunning\t1\t2026-12-15T17:04:55.320395999Z\thealthy",
+    "/hummingbot-broker\trunning\t0\t2026-12-15T17:04:52.137373144Z\thealthy",
+)
+BOX_IDS = (
+    "63c068349685f38a5e2ebc4b2b785260c06968ee363b4ecbc20c43c9eaef7740\n"
+    "cb25da128ddfbd57675d6e2228408f067787ab39bfe9b82b13511d668b195b10\n"
+    "739a7daa1b8b0d37d36c9e224bfdc2a8266c0ddeff0fcb3f45610163a08a13e7\n"
+    "89dc77aee4d087db1be852c301bdb91a532c59ffb8b575e679acb5c4a61dae69\n"
+    "72531bf6183caa7798bd11606aff6abc05ddc3283e2a21b1e9c8ed0a39bbd3ac\n"
+)
+BOX_INSPECT_LINES = (
+    "/hb-kalman-supertrend\trunning\t0\t2026-12-24T18:33:45.608676573Z\t",
+    "/hb-adaptive-volatility-trend\trunning\t0\t2026-12-24T18:32:48.666072606Z\t",
+    "/hb-amd-po3\trunning\t0\t2026-12-24T18:31:20.873230288Z\t",
+    "/hb-session-breakout\trunning\t0\t2026-12-24T09:35:08.872475608Z\t",
+    "/hb-squeeze-breakout\trunning\t0\t2026-12-24T16:37:45.757748302Z\t",
+)
+SERVER_READINGS = (
+    "memory", "cpu", "disk", "containers", "uptime", "box_memory", "box_disk", "box_containers",
+)
+# The row as the server's own readings above give it.
+SERVER_ROW_TILES = {
+    "memory": "Memory available OK 54.8 GB 87% of 62.8 GB total",
+    "cpu": "CPU OK 21% busy Over the last few seconds Load 6.35 of 12, 5-min average 15-min average 6.80",
+    "disk": "Disk free OK 812.5 GB 72% free on the main drive",
+    "containers": "Bots OK 10 of 10 running 0 unhealthy · 0 restarting",
+    "uptime": "Uptime 253 days, 12 h Restart needed since Dec 10",
+    "box_memory": "Memory used OK 13.9 of 24.0 GB 58% of its limit",
+    "box_disk": "Disk free OK 135.3 GB 93% free on its own drive",
+    "box_containers": "Bots OK 5 of 5 running 0 unhealthy · 0 restarting",
+}
+# Dry Runs third captain's ask's readings (Session Breakout's closed trade, Squeeze Breakout
+# waiting for its first), read 11 seconds after Session Breakout's newest tick: 9:33:40 AM Manila.
+DRY_ROW_READ_AT = 1798162420.0
+
+
+class FakeServer:
+    """Stands in for the host's docker and the practice box's incus, answering the way they
+    answered at SERVER_READ_AT; a command named in fail answers with an error."""
+
+    def __init__(self, host_lines=HOST_INSPECT_LINES, box_lines=BOX_INSPECT_LINES, fail=()):
+        self.host_lines = host_lines
+        self.box_lines = box_lines
+        self.fail = set(fail)
+        self.calls = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(list(argv))
+        args = list(argv)
+        if args[0] == server.DOCKER:
+            where, rest, lines, ids = "host", args[1:], self.host_lines, HOST_IDS
+        elif server.INCUS in args:
+            rest = args[args.index(server.INCUS) + 1:]
+            if rest[0] == "query":
+                return self.answer(argv, "box query", BOX_STATE)
+            if rest[0] != "exec" or rest[1] != server.DRY_RUN_INSTANCE:
+                raise AssertionError(f"unexpected incus call {argv}")
+            rest = rest[rest.index("--") + 1:]
+            if rest[0] == "df":
+                return self.answer(argv, "box df", BOX_DF)
+            where, rest, lines, ids = "box", rest[1:], self.box_lines, BOX_IDS
+        else:
+            raise AssertionError(f"unexpected command {argv}")
+        if rest[0] == "ps":
+            return self.answer(argv, f"{where} ps", ids)
+        if rest[0] == "inspect":
+            return self.answer(argv, f"{where} inspect", "".join(line + "\n" for line in lines))
+        raise AssertionError(f"unexpected command {argv}")
+
+    def answer(self, argv, name, out):
+        if name in self.fail:
+            return subprocess.CompletedProcess(argv, 1, "", "Error: failed\n")
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+
+def server_tiles(markup):
+    """Each server tile's visible text and level, by its reading."""
+    markup = markup.decode() if isinstance(markup, bytes) else markup
+    tiles = {}
+    for chunk in markup.split('<div class="srv-tile"')[1:]:
+        reading, level = re.match(r' data-reading="(\w+)" data-level="(\w+)"', chunk).groups()
+        tile = chunk.split('<h3 class="srv-group">')[0].split("</section>")[0]
+        tiles[reading] = (visible_text("<div" + tile), level)
+    return tiles
+
+
+class DashboardRowsTest(unittest.TestCase):
+    """Dashboard rows captain's ask: below P&L by bot type, a Dry Runs row clearly labelled paper
+    money, one tile per paper run in the P&L tiles' style (name and state of running, stopped,
+    not started or data too old; paper profit or loss after costs; closed trades out of 30; open
+    position long, short or none; time left of its 7 days only when it reads safely), each
+    opening its strategy's tab and the heading opening Dry Runs, counted in no other figure; and
+    a server stats row (memory available, CPU busy and 5-minute load of 12 cores, disk
+    free, the practice box's memory of its limit and disk free, containers running and
+    unhealthy or restarting for each, uptime and a restart needed note) with OK, Watch or Act
+    words at the captain's limits kept in one place, read in the background about once a
+    minute, refreshed without reloading the page, and not available for a failed or old
+    reading, never 0 or an old number."""
+
+    def setUp(self):
+        server.reset_page_cache()
+        server.reset_dry_run_candles_cache()
+        server.reset_server_stats()
+        self.addCleanup(server.reset_page_cache)
+        self.addCleanup(server.reset_dry_run_candles_cache)
+        self.addCleanup(server.reset_server_stats)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.proc = Path(folder.name) / "proc"
+        self.proc.mkdir()
+        for name, text in (
+            ("meminfo", SERVER_MEMINFO), ("stat", SERVER_STAT_AFTER),
+            ("loadavg", SERVER_LOADAVG), ("uptime", SERVER_UPTIME),
+        ):
+            (self.proc / name).write_text(text)
+        self.reboot = Path(folder.name) / "reboot-required"
+        self.reboot.write_text("")
+        os.utime(self.reboot, (SERVER_REBOOT_REQUIRED_AT, SERVER_REBOOT_REQUIRED_AT))
+
+    def take_readings(self, fake=None, cpu_before=SERVER_STAT_BEFORE):
+        fake = fake or FakeServer()
+        statvfs = mock.Mock(
+            return_value=mock.Mock(**dict(zip(("f_frsize", "f_blocks", "f_bfree", "f_bavail"), SERVER_STATVFS)))
+        )
+        before = None
+        if cpu_before is not None:
+            before = (time.monotonic() - 1.03, server.parse_cpu_times(cpu_before))
+        with mock.patch.object(server, "PROC_ROOT", self.proc), \
+                mock.patch.object(server, "REBOOT_REQUIRED_PATH", self.reboot), \
+                mock.patch.object(server.os, "statvfs", statvfs, create=True), \
+                mock.patch.object(server.os, "cpu_count", return_value=12), \
+                mock.patch.object(server.subprocess, "run", side_effect=fake), \
+                mock.patch.object(server.time, "time", return_value=SERVER_READ_AT):
+            server.refresh_server_stats(before)
+        return fake
+
+    def row(self, seconds_later=5):
+        return server.server_stats_row(server.server_stats_snapshot(), now_ms=int(SERVER_READ_AT * 1000) + seconds_later * 1000)
+
+    def dry_snapshot(self, box=None, read_at=DRY_ROW_READ_AT):
+        box = box or FakePracticeBox(files={
+            "session-breakout": {
+                "state.json": SESSION_CLOSED_STATE, "events.jsonl": SESSION_CLOSED_EVENTS,
+                "trades.jsonl": SESSION_TRADES,
+            },
+            "squeeze-breakout": {"state.json": SQUEEZE_STATE, "events.jsonl": SQUEEZE_EVENTS},
+        })
+        with mock.patch.object(server.subprocess, "run", side_effect=box), \
+                mock.patch.object(server.urllib.request, "urlopen", side_effect=FakeKlines()), \
+                mock.patch.object(server.time, "time", return_value=read_at):
+            return server.build_dry_runs()
+
+    def dry_tiles(self, snapshot, now=DRY_ROW_READ_AT):
+        markup = server.dry_runs_row(snapshot, built_at=time.monotonic(), now_ms=int(now * 1000))
+        tiles = re.findall(r'<a class="dry-tile" href="([^"]+)" data-run="[^"]+">(.*?)</a>', markup)
+        return markup, [(href, visible_text(inner)) for href, inner in tiles]
+
+    def test_server_row_shows_each_reading_as_the_server_reported_it(self):
+        self.take_readings()
+        row = self.row()
+        self.assertEqual({key: text for key, (text, _level) in server_tiles(row).items()}, SERVER_ROW_TILES)
+        self.assertEqual(
+            {key: level for key, (_text, level) in server_tiles(row).items()},
+            {**{key: "ok" for key in SERVER_READINGS}, "uptime": "none"},
+        )
+        # Nothing else is on the row: no address, user name, folder, key or command.
+        self.assertEqual(
+            visible_text(row),
+            "Server stats Last read 11:55:41 AM, Manila time · refreshes every minute "
+            "Main server " + " ".join(SERVER_ROW_TILES[key] for key in SERVER_READINGS[:5])
+            + " Practice box · openrig-sandbox " + " ".join(SERVER_ROW_TILES[key] for key in SERVER_READINGS[5:]),
+        )
+
+    def test_each_level_starts_at_the_captains_limit_and_the_limits_live_in_one_table(self):
+        cases = {
+            "memory_available_gb": ((10, "ok"), (9.99, "watch"), (5, "watch"), (4.99, "act")),
+            "load_15m": ((12, "ok"), (12.01, "watch"), (18, "watch"), (18.01, "act")),
+            "disk_free_pct": ((20, "ok"), (19.9, "watch"), (10, "watch"), (9.9, "act")),
+            "box_memory_pct": ((80, "ok"), (80.1, "watch"), (90, "watch"), (90.1, "act")),
+            "containers_failing": ((0, "ok"), (1, "act")),
+        }
+        for kind, pairs in cases.items():
+            for value, level in pairs:
+                with self.subTest(kind=kind, value=value):
+                    self.assertEqual(server.server_level(kind, value), level)
+        self.take_readings()
+        # 54.8 GB available is OK at the captain's 10 GB; raising Watch to 60 GB in the table alone
+        # turns the tile to Watch, word and colour together.
+        with mock.patch.dict(server.SERVER_STATS_LIMITS, {"memory_available_gb": {"watch_under": 60, "act_under": 5}}):
+            text, level = server_tiles(self.row())["memory"]
+        self.assertEqual((text, level), ("Memory available Watch 54.8 GB 87% of 62.8 GB total", "watch"))
+
+    def test_an_unhealthy_or_restarting_container_is_act_and_named(self):
+        lines = list(HOST_INSPECT_LINES)
+        lines[1] = "/hb4\trestarting\t5\t2026-12-25T03:55:20.000000000Z\t"
+        # Docker restarted hb6 on its own three minutes before the reading.
+        lines[3] = "/hb6\trunning\t2\t2026-12-25T03:52:41.000000000Z\t"
+        lines[9] = "/hummingbot-broker\trunning\t0\t2026-12-15T17:04:52.137373144Z\tunhealthy"
+        self.take_readings(FakeServer(host_lines=lines))
+        text, level = server_tiles(self.row())["containers"]
+        self.assertEqual(
+            text,
+            "Bots Act 9 of 10 running 1 unhealthy · 2 restarting Unhealthy: hummingbot-broker Restarting: hb4, hb6",
+        )
+        self.assertEqual(level, "act")
+        self.assertEqual(server_tiles(self.row())["box_containers"][1], "ok")
+
+    def test_a_failed_reading_says_not_available_alone_and_never_zero(self):
+        (self.proc / "meminfo").unlink()
+        self.take_readings(FakeServer(fail={"box query", "host inspect"}), cpu_before=None)
+        tiles = server_tiles(self.row())
+        self.assertEqual(tiles["memory"], ("Memory available not available", "none"))
+        self.assertEqual(tiles["box_memory"], ("Memory used not available", "none"))
+        self.assertEqual(tiles["containers"], ("Bots not available", "none"))
+        # Load still read while the busy share had no earlier sample to start from.
+        self.assertEqual(
+            tiles["cpu"],
+            ("CPU OK Busy not available Load 6.35 of 12, 5-min average 15-min average 6.80", "ok"),
+        )
+        for key in ("disk", "uptime", "box_disk", "box_containers"):
+            self.assertEqual(tiles[key][0], SERVER_ROW_TILES[key])
+
+    def test_an_old_reading_or_none_yet_shows_not_available_with_the_time_it_was_read(self):
+        self.take_readings()
+        self.assertEqual({key: text for key, (text, _level) in server_tiles(self.row(179)).items()}, SERVER_ROW_TILES)
+        old = self.row(181)
+        self.assertIn("Last read 11:55:41 AM, Manila time, too long ago to show.", visible_text(old))
+        self.assertEqual(
+            {key: text for key, (text, _level) in server_tiles(old).items()},
+            {
+                "memory": "Memory available not available", "cpu": "CPU not available",
+                "disk": "Disk free not available", "containers": "Bots not available",
+                "uptime": "Uptime not available", "box_memory": "Memory used not available",
+                "box_disk": "Disk free not available", "box_containers": "Bots not available",
+            },
+        )
+        server.reset_server_stats()
+        fresh = self.row()
+        self.assertIn("Not read yet. The first reading starts with the page service.", visible_text(fresh))
+        self.assertEqual({level for _text, level in server_tiles(fresh).values()}, {"none"})
+        self.assertNotIn("0 of", visible_text(fresh))
+
+    def test_the_background_loop_reads_once_a_minute_from_two_cpu_samples(self):
+        sleeps = []
+
+        class Stop(Exception):
+            pass
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 1:
+                # The CPU moves on while the first window passes.
+                (self.proc / "stat").write_text(SERVER_STAT_AFTER)
+                return
+            raise Stop
+
+        (self.proc / "stat").write_text(SERVER_STAT_BEFORE)
+        statvfs = mock.Mock(
+            return_value=mock.Mock(**dict(zip(("f_frsize", "f_blocks", "f_bfree", "f_bavail"), SERVER_STATVFS)))
+        )
+        with mock.patch.object(server, "PROC_ROOT", self.proc), \
+                mock.patch.object(server, "REBOOT_REQUIRED_PATH", self.reboot), \
+                mock.patch.object(server.os, "statvfs", statvfs, create=True), \
+                mock.patch.object(server.os, "cpu_count", return_value=12), \
+                mock.patch.object(server.subprocess, "run", side_effect=FakeServer()), \
+                mock.patch.object(server.time, "time", return_value=SERVER_READ_AT), \
+                mock.patch.object(server.time, "sleep", side_effect=sleep):
+            with self.assertRaises(Stop):
+                server.server_stats_loop(60)
+        self.assertEqual(sleeps, [2.0, 60])
+        self.assertEqual({key: text for key, (text, _level) in server_tiles(self.row()).items()}, SERVER_ROW_TILES)
+
+    def test_the_page_and_its_server_row_never_wait_for_a_reading(self):
+        self.take_readings()
+        server.PAGE_STATE["dashboard"].update(rows=DASHBOARD_ROWS, problem="", built_at=time.monotonic())
+        seen = []
+        no_work = AssertionError("a request read the server")
+        with mock.patch.object(server, "schedule_page_refresh"), \
+                mock.patch.object(server.subprocess, "run", side_effect=no_work), \
+                mock.patch.object(server, "PROC_ROOT", Path(self.proc, "absent")), \
+                mock.patch.object(server.time, "time", return_value=SERVER_READ_AT + 5):
+            direct_handler("/", lambda payload: seen.append(payload.decode())).do_GET()
+            direct_handler(server.SERVER_STATS_PATH, lambda payload: seen.append(payload.decode())).do_GET()
+        page, fragment = seen
+        self.assertTrue(fragment.startswith('<section class="srv-row" id="server-stats"'))
+        self.assertIn(fragment, page)
+        self.assertEqual({key: text for key, (text, _level) in server_tiles(fragment).items()}, SERVER_ROW_TILES)
+
+    def test_dry_runs_row_shows_each_paper_run_from_its_own_files(self):
+        markup, tiles = self.dry_tiles(self.dry_snapshot())
+        self.assertIn(
+            '<h2 class="pnl-heading"><a href="/dry-runs/scanner">Dry runs &middot; paper money</a></h2>', markup
+        )
+        self.assertIn(
+            "Paper money in the practice box. Not counted in Total Balance, Accounts, P&L by bot type or "
+            "the bot counts. Updated just now.",
+            visible_text(markup),
+        )
+        not_started = "Not started — Paper P&L after costs 0 of 30 trades Position: none"
+        self.assertEqual(
+            tiles,
+            [
+                # Paper balance $99.769 less Start capital $100; the deadline is 6 days 8 hours away.
+                ("/dry-runs/session-breakout",
+                 "Session Breakout Running −$0.23 Paper P&L after costs 1 of 30 trades Position: none "
+                 "6d 8h left of 7 days"),
+                # Its newest tick, 5:21 PM Manila on Dec 24, is seven and a half hours before the read.
+                ("/dry-runs/squeeze-breakout",
+                 "Squeeze Breakout Data too old No closed trade yet Paper P&L after costs 0 of 30 trades "
+                 "Position: none 6d 15h left of 7 days"),
+                ("/dry-runs/amd-po3", f"AMD Po3 {not_started}"),
+                ("/dry-runs/adaptive-volatility-trend", f"Adaptive Volatility Trend {not_started}"),
+                ("/dry-runs/kalman-supertrend", f"Kalman SuperTrend Sentinel {not_started}"),
+            ],
+        )
+
+    def test_dry_run_tiles_show_an_open_position_and_a_stopped_or_ended_run(self):
+        open_long = self.dry_snapshot(
+            FakePracticeBox(files={"session-breakout": {"state.json": DRY_RUN_STATE, "events.jsonl": DRY_RUN_EVENTS}}),
+            read_at=1798123600.0,
+        )
+        tiles = dict(self.dry_tiles(open_long, now=1798123600.0)[1])
+        self.assertEqual(
+            tiles["/dry-runs/session-breakout"],
+            "Session Breakout Running No closed trade yet Paper P&L after costs 0 of 30 trades Position: long "
+            "6d 18h left of 7 days",
+        )
+        short_state = DRY_RUN_STATE.replace(b'"qty": "0.3313452617627567925778661365", "side": "BUY"',
+                                            b'"qty": "0.3313452617627567925778661365", "side": "SELL"')
+        self.assertNotEqual(short_state, DRY_RUN_STATE)
+        open_short = self.dry_snapshot(
+            FakePracticeBox(files={"session-breakout": {"state.json": short_state, "events.jsonl": DRY_RUN_EVENTS}}),
+            read_at=1798123600.0,
+        )
+        self.assertIn("Position: short", dict(self.dry_tiles(open_short, now=1798123600.0)[1])["/dry-runs/session-breakout"])
+
+        stopped = self.dry_snapshot(FakePracticeBox(
+            files={"session-breakout": {
+                "state.json": SESSION_CLOSED_STATE, "events.jsonl": SESSION_CLOSED_EVENTS, "trades.jsonl": SESSION_TRADES,
+            }},
+            containers={"hb-session-breakout": (NEW_RUN_INSPECT, "")},
+        ))
+        # One minute after its deadline, Jan 1, 5:15 AM Manila.
+        tiles = dict(self.dry_tiles(stopped, now=1798709708.0 + 60)[1])
+        self.assertEqual(
+            tiles["/dry-runs/session-breakout"],
+            "Session Breakout Stopped −$0.23 Paper P&L after costs 1 of 30 trades Position: none 7 days ended",
+        )
+
+    def test_time_left_is_left_out_unless_the_deadline_reads_as_a_7_day_runs(self):
+        now = int(DRY_ROW_READ_AT * 1000)
+        day = 86400 * 1000
+        self.assertEqual(server.dry_run_time_left(None, now), "")
+        self.assertEqual(server.dry_run_time_left(now + 7 * day + 2 * 3600 * 1000, now), "")
+        self.assertEqual(server.dry_run_time_left(now + 7 * day, now), "7d 0h left of 7 days")
+        self.assertEqual(server.dry_run_time_left(now + 5 * 3600 * 1000 + 20 * 60 * 1000, now), "5h 20m left of 7 days")
+        no_deadline = SESSION_CLOSED_STATE.replace(b'"deadline": 1798709708.0, ', b"")
+        self.assertNotEqual(no_deadline, SESSION_CLOSED_STATE)
+        snapshot = self.dry_snapshot(FakePracticeBox(files={"session-breakout": {
+            "state.json": no_deadline, "events.jsonl": SESSION_CLOSED_EVENTS, "trades.jsonl": SESSION_TRADES,
+        }}))
+        self.assertEqual(
+            dict(self.dry_tiles(snapshot)[1])["/dry-runs/session-breakout"],
+            "Session Breakout Running −$0.23 Paper P&L after costs 1 of 30 trades Position: none",
+        )
+
+    def test_paper_money_changes_no_other_figure_and_both_rows_sit_below_pnl_by_bot_type(self):
+        accounts = dashboard_accounts()
+        self.take_readings()
+        with mock.patch.object(server.time, "time", return_value=SERVER_READ_AT):
+            without = server.page(DASHBOARD_ROWS, accounts, built_at=time.monotonic()).decode()
+            with_rows = server.page(
+                DASHBOARD_ROWS, accounts, built_at=time.monotonic(),
+                dry_runs=self.dry_snapshot(), dry_built_at=time.monotonic(),
+                server_stats=server.server_stats_snapshot(),
+            ).decode()
+        plain, both = parse_dashboard(without), parse_dashboard(with_rows)
+        self.assertEqual(both.stats, {"Running": "5", "With data": "4", "On standby": "1"})
+        self.assertEqual(
+            [(tile["aria"], clean(tile["value"])) for tile in both.dash_tiles],
+            [("Total balance", "$6,322.17"), ("Accounts", "3")],
+        )
+        self.assertEqual(
+            [clean(tile["value"]) for tile in both.tiles],
+            ["$0.0000", "+$0.4846", "—", "—", "—", "—"],
+        )
+        self.assertEqual(
+            (both.stats, both.dash_tiles, both.tiles, both.strip),
+            (plain.stats, plain.dash_tiles, plain.tiles, plain.strip),
+        )
+        order = [with_rows.index(f'aria-label="{label}"') for label in ("P&amp;L by bot type", "Dry runs", "Server stats")]
+        self.assertEqual(order, sorted(order))
 
 
 if __name__ == "__main__":
