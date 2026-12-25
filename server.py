@@ -8891,6 +8891,12 @@ def dry_run_chart_svg(
         width, height = 744.0, 318.0
         pad_left, pad_right, pad_top, pad_bottom = 8.0, 66.0, 14.0, 26.0
         max_ticks = 4
+    # SVG text is sized in the drawing's own units, and a monospace glyph is about 0.62 of its
+    # font size wide (11 units, 10 on the narrow chart). A coin under 1 USDT writes a longer
+    # price than SOL's, so the right-hand column widens until the price tag holds its text.
+    font = 10.0 if compact else 11.0
+    if price is not None:
+        pad_right = max(pad_right, len(chart_price(float(price))) * font * 0.62 + 12)
     plot_w = width - pad_left - pad_right
     plot_h = height - pad_top - pad_bottom
     count = len(candles)
