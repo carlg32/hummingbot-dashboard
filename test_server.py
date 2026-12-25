@@ -7496,6 +7496,27 @@ SQUEEZE_TOP = (
     "/home/hummingbot/data/dry_run/squeeze-breakout/v1/code/run_dry.py --strategy squeeze-breakout "
     "--version v1 --deadline 1798735065\n"
 )
+# Squeeze Breakout's v1 run after the paper buy above closes: the trades.jsonl row Paper._close
+# appends, priced with dry_run_engine.trade_result at bid 60.12, ask 60.13, and its balance.
+SQUEEZE_CLOSED_TRADE = {
+    "entry_price": "60.80", "exit_price": "60.12", "quantity": "0.3289", "notional_usdt": "19.997120",
+    "gross_pnl_usdt": "-0.223652", "fees_usdt": "0.01988529400",
+    "slippage_usdt": "0.00009150148714741388316517850211", "funding_usdt": "0",
+    "net_pnl_usdt": "-0.2436287954871474138831651785", "net_pnl_bps": "-121.8319415431559213942633632",
+    "strategy": "squeeze-breakout", "version": "v1", "coin": "SOL", "pair": "SOL-USDT",
+    "venue": "binance_perpetual_public", "side": "BUY", "leverage": 1,
+    "entry_ts_utc": "2026-12-24T18:30:00+00:00", "exit_ts_utc": "2026-12-24T21:10:00+00:00",
+    "ts_utc": "2026-12-24T21:10:00+00:00", "close_reason": "stop", "gap_close": False,
+    "levels": {"entry": 60.8, "stop": 59.6, "tp1": 62.0, "tp3": 64.4, "width": 1.2},
+    "stop_distance_pct": 1.9736842105263157,
+    "funding_settlements": [], "funding_missing": False, "funding_rate_bps": "1.000000",
+    "virtual_balance_after_usdt": "99.75637120451285258611683482",
+}
+SQUEEZE_CLOSED_FILES = {
+    "state.json": json.dumps({**json.loads(SQUEEZE_STATE), "virtual_balance_usdt": "99.75637120451285258611683482"}).encode(),
+    "events.jsonl": SQUEEZE_EVENTS,
+    "trades.jsonl": (json.dumps(SQUEEZE_CLOSED_TRADE) + "\n").encode(),
+}
 NEW_RUN_INSPECT = (
     '{"Status":"exited","Running":false,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,'
     '"Pid":0,"ExitCode":143,"Error":"","StartedAt":"2026-12-24T18:05:54.086303984Z",'
@@ -7557,8 +7578,15 @@ DRY_RUN_TABS = (
     ("session-breakout", "Session Breakout"),
     ("squeeze-breakout", "Squeeze Breakout"),
 ) + NEW_RUNS
-# The one folder each paper run is read from, as the captain named it.
-DRY_RUN_PULL_RE = re.compile(r"openrig-sandbox/home/team/hummingbot/([a-z0-9-]+)/data/dry_run/\1/v1/([a-z.]+)")
+# The folders each paper run is read from: v1 as the captain named it, and a later version
+# beside it in the same strategy folder, which the page finds by listing that folder.
+DRY_RUN_PULL_RE = re.compile(
+    r"openrig-sandbox/home/team/hummingbot/([a-z0-9-]+)/data/dry_run/\1/(v[0-9]+)/([a-z.]+)"
+)
+DRY_RUN_LIST_PATHS = {
+    f"/1.0/instances/openrig-sandbox/files?path=/home/team/hummingbot/{slug}/data/dry_run/{slug}": slug
+    for slug, _name in DRY_RUN_TABS
+}
 
 # The Scanner's two files in the format the Scanner captain's ask proposed. The scanner is not
 # built yet, so this is sample data, kept to tests: 20 Binance USDT perps, Squeeze Breakout and
@@ -7886,6 +7914,38 @@ def scanner_live_files(
     return {name: raw for name, raw in files.items() if raw is not None}
 
 
+# Follow-up captain's ask: a v2 follower run trades whichever coin the scanner signals. None
+# runs yet and its code is not written, so its records are taken to be a v1 runner's files with
+# the pair each record is for. This one holds the scanner v1's own Squeeze Breakout trades of
+# Dec 25 as a follower that took both signals would write them: the SKYAI trade it closed
+# (SCANNER_SKYAI_TRADE, whole) and its open 1000PEPE buy (SCANNER_LIVE_STATE's
+# squeeze-breakout:1000PEPE, whose shape is a v1 run's state.json), at the balance the close left.
+FOLLOWER_PAIR = "1000PEPE-USDT"
+_follower_state = json.loads(SCANNER_LIVE_STATE)["pairs"]["squeeze-breakout:1000PEPE"]
+_follower_state["open_position"]["pair"] = FOLLOWER_PAIR
+_follower_state["virtual_balance_usdt"] = json.loads(SCANNER_SKYAI_TRADE)["virtual_balance_after_usdt"]
+FOLLOWER_STATE = json.dumps(_follower_state).encode()
+# A v1 runner's start line, and the entry line it writes as it opens each position.
+FOLLOWER_EVENTS = (
+    b'{"bar_ts": 1798180828.5121179, "kind": "start"}\n'
+    b'{"bar_ts": 1798185618.505877, "kind": "entry", "pair": "SKYAI-USDT", "price": "0.0732100", "side": "SELL"}\n'
+    b'{"bar_ts": 1798196408.5398066, "kind": "entry", "pair": "1000PEPE-USDT", "price": "0.0040612", "side": "BUY"}\n'
+)
+FOLLOWER_FILES = {"state.json": FOLLOWER_STATE, "events.jsonl": FOLLOWER_EVENTS, "trades.jsonl": SCANNER_SKYAI_TRADE}
+# Its container, hb-squeeze-breakout-v2 as the captain named it: v1's Docker answers, with the
+# runner started from the v2 folder the way every runner in the box is started from its own.
+FOLLOWER_TOP = SQUEEZE_TOP.replace("/v1/", "/v2/").replace("--version v1", "--version v2")
+# Binance's public 1000PEPEUSDT perps daily klines for Dec 23 to 25, read at 8:52 PM Manila on Dec 25.
+PEPE_KLINES = json.dumps([
+    [1797984000000, "0.0040133", "0.0040147", "0.0038064", "0.0038858", "34637787311", 1798070399999,
+     "134476033.4052346", 1050362, "16666226086", "64699548.6360535", "0"],
+    [1798070400000, "0.0038857", "0.0039812", "0.0038410", "0.0039117", "35846536957", 1798156799999,
+     "140220916.5923478", 1128205, "17541246566", "68637129.3694313", "0"],
+    [1798156800000, "0.0039118", "0.0040740", "0.0038658", "0.0039848", "20203319786", 1798243199999,
+     "80161230.1134246", 570979, "9766325691", "38702170.7564129", "0"],
+]).encode()
+
+
 def scanner_edit(raw, change):
     """A copy of a JSON record with change applied to its parsed body."""
     body = json.loads(raw)
@@ -7894,10 +7954,10 @@ def scanner_edit(raw, change):
 
 
 class FakePracticeBox:
-    """Stands in for incus: answers file pulls from each paper run's folder, by run, and from
-    each scanner version's folder (files["scanner"] is v1, files["scanner/v2"] is v2), lists the
-    scanner's version folders, and answers the practice box's docker inspect and top, by
-    container, the way the box answers them."""
+    """Stands in for incus: answers file pulls from each version folder of each paper run and of
+    the scanner (files["kalman-supertrend"] is that run's v1, files["kalman-supertrend/v2"] its
+    v2; files["scanner"] is the scanner's v1), lists each one's version folders, and answers the
+    practice box's docker inspect and top, by container, the way the box answers them."""
 
     def __init__(self, files=None, fail_pulls=False, containers=None):
         if files is None:
@@ -7921,12 +7981,15 @@ class FakePracticeBox:
     def listed(self):
         return [call[call.index("query") + 1] for call in self.calls if "query" in call]
 
-    def scanner_folders(self):
+    def version_folders(self, name):
         return {
-            ("v1" if key == "scanner" else key.split("/", 1)[1]): folder
+            ("v1" if key == name else key.split("/", 1)[1]): folder
             for key, folder in self.files.items()
-            if key == "scanner" or key.startswith("scanner/")
+            if key == name or key.startswith(f"{name}/")
         }
+
+    def scanner_folders(self):
+        return self.version_folders("scanner")
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
@@ -7939,11 +8002,12 @@ class FakePracticeBox:
 
         if "query" in argv:
             path = argv[argv.index("query") + 1]
-            if path != SCANNER_LIST_PATH:
-                raise AssertionError(f"listing outside the scanner's records: {path}")
+            if path != SCANNER_LIST_PATH and path not in DRY_RUN_LIST_PATHS:
+                raise AssertionError(f"listing outside the paper runs' records: {path}")
             if self.fail_pulls:
                 return answer(1, err=b"Error: permission denied")
-            versions = sorted(self.scanner_folders())
+            name = "scanner" if path == SCANNER_LIST_PATH else DRY_RUN_LIST_PATHS[path]
+            versions = sorted(self.version_folders(name))
             if not versions:
                 return answer(1, err=b"Error: Not Found")
             return answer(0, json.dumps(versions).encode() + b"\n")
@@ -7956,11 +8020,11 @@ class FakePracticeBox:
             if self.fail_pulls:
                 return answer(1, err=b"Error: permission denied")
             if scanner:
-                folder = self.scanner_folders().get(scanner.group(1), {})
+                folder, name = self.scanner_folders().get(scanner.group(1), {}), scanner.group(2)
             else:
-                folder = self.files.get(match.group(1), {})
-            if match.group(2) in folder:
-                return answer(0, folder[match.group(2)])
+                folder, name = self.version_folders(match.group(1)).get(match.group(2), {}), match.group(3)
+            if name in folder:
+                return answer(0, folder[name])
             # Incus gives the same answer for a missing file and a missing folder.
             return answer(1, err=b"Error: Not Found")
         if "inspect" in argv:
@@ -7974,17 +8038,22 @@ class FakePracticeBox:
 
 
 class FakeKlines:
-    """Stands in for urlopen against Binance's public klines."""
+    """Stands in for urlopen against Binance's public klines: SOLUSDT's, and 1000PEPEUSDT's."""
+
+    BODIES = {"SOLUSDT": SOL_KLINES, "1000PEPEUSDT": PEPE_KLINES}
 
     def __init__(self, fail=False):
         self.fail = fail
         self.requests = []
 
+    def symbols(self):
+        return [re.search(r"symbol=([A-Z0-9]+)&", request.full_url).group(1) for request in self.requests]
+
     def __call__(self, request, timeout=None):
         self.requests.append(request)
         if self.fail:
             raise urllib.error.URLError("unreachable")
-        body = SOL_KLINES
+        body = self.BODIES[re.search(r"symbol=([A-Z0-9]+)&", request.full_url).group(1)]
 
         class Response:
             def __enter__(self):
@@ -8379,26 +8448,7 @@ class DryRunsTest(unittest.TestCase):
         )
         self.assertIn('class="mark mark-buy"', page.decode())
 
-        trade = {
-            "entry_price": "60.80", "exit_price": "60.12", "quantity": "0.3289", "notional_usdt": "19.997120",
-            "gross_pnl_usdt": "-0.223652", "fees_usdt": "0.01988529400",
-            "slippage_usdt": "0.00009150148714741388316517850211", "funding_usdt": "0",
-            "net_pnl_usdt": "-0.2436287954871474138831651785", "net_pnl_bps": "-121.8319415431559213942633632",
-            "strategy": "squeeze-breakout", "version": "v1", "coin": "SOL", "pair": "SOL-USDT",
-            "venue": "binance_perpetual_public", "side": "BUY", "leverage": 1,
-            "entry_ts_utc": "2026-12-24T18:30:00+00:00", "exit_ts_utc": "2026-12-24T21:10:00+00:00",
-            "ts_utc": "2026-12-24T21:10:00+00:00", "close_reason": "stop", "gap_close": False,
-            "levels": opened["open_position"]["levels"], "stop_distance_pct": 1.9736842105263157,
-            "funding_settlements": [], "funding_missing": False, "funding_rate_bps": "1.000000",
-            "virtual_balance_after_usdt": "99.75637120451285258611683482",
-        }
-        closed = json.loads(SQUEEZE_STATE)
-        closed["virtual_balance_usdt"] = "99.75637120451285258611683482"
-        files["squeeze-breakout"] = {
-            "state.json": json.dumps(closed).encode(),
-            "events.jsonl": SQUEEZE_EVENTS,
-            "trades.jsonl": (json.dumps(trade) + "\n").encode(),
-        }
+        files["squeeze-breakout"] = SQUEEZE_CLOSED_FILES
         page = server.dry_run_page("squeeze-breakout", self.snapshot(box=FakePracticeBox(files=files)))
         # The balance moved only by the trade's net P&L, so the start is $100.00 again.
         self.assertEqual(
@@ -8428,8 +8478,10 @@ class DryRunsTest(unittest.TestCase):
                     self.assertEqual(argv[-1], "-")
                     self.assertTrue(argv[incus + 3].startswith("openrig-sandbox/home/team/hummingbot/"))
                 elif verb[0] == "query":
-                    # The scanner's folder list: with no --request, incus query sends a GET.
-                    self.assertEqual(argv[incus + 1:], ["query", SCANNER_LIST_PATH])
+                    # A records folder's list: with no --request, incus query sends a GET.
+                    self.assertEqual(argv[incus + 1], "query")
+                    self.assertIn(argv[incus + 2], {SCANNER_LIST_PATH, *DRY_RUN_LIST_PATHS})
+                    self.assertEqual(len(argv), incus + 3)
                 else:
                     self.assertEqual(verb, ["exec", "openrig-sandbox"])
                     docker = argv[argv.index("--") + 1:]
@@ -8732,7 +8784,7 @@ class ScannerTest(unittest.TestCase):
             text,
         )
         # It listed the agreed folder for version folders, found none, and pulled nothing.
-        self.assertEqual(self.box.listed(), [SCANNER_LIST_PATH])
+        self.assertEqual([path for path in self.box.listed() if "/scanner/" in path], [SCANNER_LIST_PATH])
         self.assertEqual([path for path in self.box.pulled() if "/scanner/" in path], [])
 
         # The scanner writes its files: the next snapshot shows them with no change to the page.
@@ -9308,6 +9360,160 @@ SERVER_ROW_TILES = {
 # Dry Runs third captain's ask's readings (Session Breakout's closed trade, Squeeze Breakout
 # waiting for its first), read 11 seconds after Session Breakout's newest tick: 9:33:40 AM Manila.
 DRY_ROW_READ_AT = 1798162420.0
+
+
+class DryRunVersionsTest(unittest.TestCase):
+    """Follow-up captain's ask: the Dry Runs pages read version 2 once it runs and keep v1's
+    history visible. Follower runs live in containers hb-<strategy>-v2 with records in
+    data/dry_run/<strategy>/v2/, and each trades whichever coin the scanner signals, so its
+    strategy tab shows that coin. Until a v2 run exists, the tab shows v1 as before."""
+
+    def setUp(self):
+        server.reset_dry_run_candles_cache()
+        self.addCleanup(server.reset_dry_run_candles_cache)
+
+    def box(self, v1=None, **later):
+        files = dict(FakePracticeBox().files)
+        if v1 is not None:
+            files["squeeze-breakout"] = v1
+        files.update({f"{slug.replace('_', '-')}/v2": folder for slug, folder in later.items()})
+        containers = {
+            "hb-session-breakout": (SESSION_INSPECT, SESSION_TOP),
+            "hb-squeeze-breakout": (SQUEEZE_INSPECT, SQUEEZE_TOP),
+            "hb-squeeze-breakout-v2": (SQUEEZE_INSPECT, FOLLOWER_TOP),
+        }
+        return FakePracticeBox(files=files, containers=containers)
+
+    def snapshot(self, box, klines=None):
+        self.klines = klines or FakeKlines()
+        with mock.patch.object(server.subprocess, "run", side_effect=box), \
+                mock.patch.object(server.urllib.request, "urlopen", side_effect=self.klines), \
+                mock.patch.object(server.time, "time", return_value=SCANNER_LIVE_READ_AT):
+            return server.build_dry_runs()
+
+    def own_cards(self, page):
+        markup = page.decode() if isinstance(page, bytes) else page
+        return re.findall(r'<article class="card btc-card dry-card".*?</article>', markup, re.S)
+
+    def test_a_follower_tab_shows_its_v2_run_and_coin_first_and_keeps_v1_below(self):
+        box = self.box(squeeze_breakout=FOLLOWER_FILES)
+        page = server.dry_run_page("squeeze-breakout", self.snapshot(box))
+        v2, v1 = self.own_cards(page)
+        self.assertIn('data-run="squeeze-breakout" data-version="v2">', v2)
+        self.assertIn("Container hb-squeeze-breakout-v2", visible_text(v2))
+        self.assertIn(
+            "Records /home/team/hummingbot/squeeze-breakout/data/dry_run/squeeze-breakout/v2", visible_text(v2)
+        )
+        self.assertIn("Script run_dry.py config_squeeze-breakout_v1.yml Container hb-squeeze-breakout", visible_text(v1))
+        # Both cards say which run they are; v1 keeps its SOL chart and figures.
+        self.assertEqual(btc_text(parse_btc(v2), "span", cls="chip", anc_cls="tags"), ["Paper", "v2"])
+        self.assertEqual(btc_text(parse_btc(v1), "span", cls="chip", anc_cls="tags"), ["Paper", "v1"])
+        self.assertEqual(btc_text(parse_btc(v1), "span", cls="pair"), ["SOL-USDT"])
+        self.assertEqual(section_text(v1, "Position"), "Position · paper No open position")
+
+        # The coin is the open position's, from the run's records, with its own daily candles.
+        self.assertEqual(btc_text(parse_btc(v2), "span", cls="pair"), [FOLLOWER_PAIR])
+        self.assertEqual(sorted(self.klines.symbols()), ["1000PEPEUSDT", "SOLUSDT"])
+        self.assertIn('aria-label="1000PEPE-USDT daily chart"', v2)
+        # Dec 25's candle opened at 0.0039118 and was at 0.0039848 when read: up 1.866%.
+        self.assertEqual(
+            visible_text(re.search(r'<div class="btc-price">.*?</div>', v2).group(0)),
+            "1000PEPE price now $0.0039848 ▲ 1.87% since the 8:00 AM Manila daily open",
+        )
+        # Opened Dec 25, 11:00 UTC; $20.00 is the executor's filled amount.
+        self.assertEqual(
+            section_text(v2, "Position"),
+            "Position · paper Side Buy (long) Size 4924.7134 1000PEPE · $20.00 "
+            "Entry 0.0040612 · bid 0.0040611 ask 0.0040612 Opened Dec 25, 7:00 PM Funding $0.00 · 0 payments",
+        )
+        # The SKYAI close moved $100 to $96.514…; 4924.7134 x (0.0039848 - 0.0040612) = −$0.376.
+        self.assertEqual(
+            section_text(v2, "P&amp;L"),
+            "P&L −$3.49 1 closed trade · Paper balance minus Start capital Unrealized −$0.38 "
+            "Entry 0.0040612 · price used 0.0039848 · before fees and funding",
+        )
+        # Two coins traded, so each size names its coin; USDT is size times price.
+        tx = parse_btc(v2)
+        self.assertEqual(
+            btc_text(tx, "th", anc_cls="dry-tx"), ["Time", "Side", "Price", "Size", "USDT", "Fee", "Total value"]
+        )
+        self.assertEqual(
+            [clean(cell) for cell in btc_text(tx, "td", anc_cls="dry-tx")],
+            [
+                "Dec 25, 8:23 PM", "BUY", "$0.08587", "273.1681 SKYAI", "$23.46", "$0.02", "$96.51",
+                "Dec 25, 7:00 PM", "BUY", "$0.0040612", "4924.7134 1000PEPE", "$20.00", "—", "$100.00",
+                "Dec 25, 4:00 PM", "SELL", "$0.07321", "273.1681 SKYAI", "$20.00", "—", "$100.00",
+            ],
+        )
+        # The v1 card is the one the tab shows with no v2 run, but for its version chip.
+        alone = server.dry_run_page("squeeze-breakout", self.snapshot(self.box()))
+        (only,) = self.own_cards(alone)
+        self.assertEqual(v1.replace('<span class="chip">v1</span>', ""), only)
+
+    def test_until_a_v2_run_writes_its_state_every_tab_shows_v1_alone(self):
+        # A v2 folder with no state.json yet: its code copied in, its runner not started.
+        cases = {
+            "no v2 folder": self.box(),
+            "v2 folder before its first state": self.box(
+                squeeze_breakout={}, kalman_supertrend={}, session_breakout={}
+            ),
+        }
+        for case, box in cases.items():
+            server.reset_dry_run_candles_cache()
+            snapshot = self.snapshot(box)
+            for slug, _name in DRY_RUN_TABS:
+                with self.subTest(case=case, slug=slug):
+                    (card,) = self.own_cards(server.dry_run_page(slug, snapshot))
+                    self.assertNotIn("data-version", card)
+                    self.assertNotIn('<span class="chip">v1</span>', card)
+            inspected = [argv[argv.index("container") + 1] for argv in box.calls if "inspect" in argv]
+            self.assertFalse([name for name in inspected if name.endswith("-v2")], case)
+            self.assertEqual(self.klines.symbols(), ["SOLUSDT"])
+
+    def test_a_v2_run_whose_records_name_no_coin_yet_says_so(self):
+        waiting = scanner_edit(FOLLOWER_STATE, lambda body: body.update(open_position=None))
+        page = server.dry_run_page(
+            "squeeze-breakout", self.snapshot(self.box(squeeze_breakout={"state.json": waiting}))
+        )
+        v2 = self.own_cards(page)[0]
+        self.assertEqual(btc_text(parse_btc(v2), "span", cls="pair"), ["No coin yet"])
+        self.assertIn("Price now — Price unavailable right now", visible_text(v2))
+        self.assertIn("No chart until the run names a coin", visible_text(v2))
+        self.assertNotIn("SOL", visible_text(v2))
+        self.assertEqual(self.klines.symbols(), ["SOLUSDT"])
+
+    def test_the_dashboard_tile_shows_the_newest_run_on_its_own(self):
+        snapshot = self.snapshot(self.box(v1=SQUEEZE_CLOSED_FILES, squeeze_breakout=FOLLOWER_FILES))
+        now_ms = int(SCANNER_LIVE_READ_AT * 1000)
+        tiles = dict(
+            (href, visible_text(inner))
+            for href, inner in re.findall(
+                r'<a class="dry-tile" href="([^"]+)" data-run="[^"]+">(.*?)</a>',
+                server.dry_runs_row(snapshot, now_ms=now_ms),
+            )
+        )
+        # v2's own −$3.49 and one trade: v1's −$0.24 and its trade are not added in.
+        self.assertEqual(
+            tiles["/dry-runs/squeeze-breakout"],
+            "Squeeze Breakout Running −$3.49 Paper P&L after costs Run v2 · 1000PEPE-USDT 1 of 30 trades "
+            "Position: long",
+        )
+        page = server.dry_run_page("squeeze-breakout", snapshot)
+        v1 = self.own_cards(page)[1]
+        self.assertEqual(
+            section_text(v1, "P&amp;L"), "P&L −$0.24 1 closed trade · Paper balance minus Start capital"
+        )
+        # The other tiles read as they do with no v2 run.
+        alone = server.dry_runs_row(self.snapshot(self.box(v1=SQUEEZE_CLOSED_FILES)), now_ms=now_ms)
+        self.assertNotIn("Run v2", alone)
+        for slug, _name in DRY_RUN_TABS:
+            if slug != "squeeze-breakout":
+                with self.subTest(slug=slug):
+                    pattern = rf'<a class="dry-tile" href="/dry-runs/{slug}".*?</a>'
+                    self.assertEqual(
+                        re.search(pattern, server.dry_runs_row(snapshot, now_ms=now_ms)).group(0),
+                        re.search(pattern, alone).group(0),
+                    )
 
 
 class FakeServer:
