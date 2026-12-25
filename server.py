@@ -182,6 +182,8 @@ SCANNER_FIELDS = {
     "controller_trade": "trade",
     "trade_stop": "stop",
     "trade_at_entry": "breakeven",
+    "controller_position": "position",
+    "position_stop": "stop_level",
     "last_quote": "last_quote",
     "last_tick": "last_tick_ts",
     "results": "results",
@@ -3696,8 +3698,9 @@ def parse_scanner_state(raw: bytes) -> dict | None:
     """The open paper trades and each strategy's results in state.json; None unless its schema.
 
     A trade's stop-loss is the controller's stop now, which the strategy moves to the entry price
-    once the trade reaches its first target (its "breakeven" flag); the level saved at entry is
-    used only when the controller's is not in the file.
+    once the trade reaches its first target (its "breakeven" flag); Session Breakout's controller
+    holds it in its position's stop_level instead. The level saved at entry is used only when the
+    controller has neither in the file.
     """
     fields = SCANNER_FIELDS
     try:
@@ -3720,6 +3723,9 @@ def parse_scanner_state(raw: bytes) -> dict | None:
         trade = table(table(pair, "controller"), "controller_trade")
         stop = scanner_positive(dry_run_decimal(trade.get(fields["trade_stop"])))
         at_entry = stop is not None and trade.get(fields["trade_at_entry"]) is True
+        if stop is None:
+            controller_position = table(table(pair, "controller"), "controller_position")
+            stop = scanner_positive(dry_run_decimal(controller_position.get(fields["position_stop"])))
         if stop is None:
             stop = scanner_positive(dry_run_decimal(table(held, "position_levels").get(fields["level_stop"])))
         quote = pair.get(fields["last_quote"])
