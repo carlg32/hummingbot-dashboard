@@ -294,6 +294,15 @@ INVENTORY_STALE_SECONDS = 45 * 60  # three missed cycles
 LEFTOVER_CAP_USD = Decimal("60")
 LEFTOVERS_PATH = "/spot-xemm/leftovers"
 RUNS_PATH = "/spot-xemm/runs"
+# The Spot XEMM scanner rewrites corridors.json after each check, about every 2 minutes; its
+# README in the same folder explains each value. Read only, never written. It is a different
+# scanner from the Dry Runs one (SCANNER_*), with its own file, functions and styles.
+SPOT_SCANNER_PATH = "/spot-xemm/scanner"
+SPOT_SCANNER_NAME = "Spot XEMM Scanner"
+SPOT_SCANNER_FILE = Path("/home/hummingbot/carlito/openbot/OpenBot/Shared/spot-scanner-v3/corridors.json")
+SPOT_SCANNER_MAX_BYTES = 2 * 1024 * 1024  # the file is about 60 KB
+SPOT_SCANNER_STALE_S = 10 * 60
+SPOT_SCANNER_REFRESH_S = 120  # the page reloads as often as the scanner writes
 LEFTOVER_VENUE_NAMES = {"okx": "OKX", "mexc": "MEXC"}
 SETTINGS_STEM_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 QUOTE_NOTE = "USDT and USDC counted as $1"
@@ -4274,6 +4283,7 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
   border-radius: 12px; color: var(--soft); text-decoration: none; font-size: 13.5px;
 }
 .leftover-link { flex-wrap: wrap; margin: 0; }
+.sx-link { flex-wrap: wrap; margin: 0 0 22px; }
 .runs-link { flex-wrap: wrap; margin: 10px 0 24px; }
 .unlabeled-strip:hover { color: var(--ink); border-color: var(--muted); }
 .unlabeled-strip .open { white-space: nowrap; color: var(--muted); }
@@ -5577,8 +5587,9 @@ def document(
     refresh: bool = True,
     extra_css: str = "",
     extra_body: str = "",
+    refresh_s: int = 600,
 ) -> bytes:
-    meta_refresh = '<meta http-equiv="refresh" content="600">\n' if refresh else ""
+    meta_refresh = f'<meta http-equiv="refresh" content="{refresh_s}">\n' if refresh else ""
     tail = ("\n" + extra_body) if extra_body else ""
     page = f"""<!doctype html>
 <html lang="en">
@@ -6660,6 +6671,502 @@ def leftovers_page(inventory: dict | None, now: datetime | None = None) -> bytes
         tabs=type_tabs("spot-xemm"),
         extra_css=LEFTOVERS_CSS,
     )
+
+
+SPOT_SCANNER_PROBLEMS = {
+    "missing": "The scanner's file is not there, so there is nothing to show yet.",
+    "failed": "The page could not open the scanner's file.",
+    "partial": (
+        "The scanner's file was half-written or damaged when the page read it. The scanner writes "
+        "a new one about every 2 minutes, and this page reloads by itself."
+    ),
+    "too-large": (
+        f"The scanner's file is larger than the {SPOT_SCANNER_MAX_BYTES // 2**20} MB this page reads, "
+        "so it was not read."
+    ),
+    "shape": "The scanner's file has no check time, required edge or list of routes, so nothing is shown.",
+}
+SPOT_SCANNER_LINE = "These are price gaps after fees at the time of the check, not trades or profit."
+SPOT_SCANNER_SIDES = {"buy": "Buy", "sell": "Sell"}
+# volume_check value: words and colour class.
+SPOT_SCANNER_VOLUME_CHECKS = {
+    "ok": ("OK", "ok"),
+    "suspect": ("Suspect", "bad"),
+    "no_prints": ("No trades in the sample", "none"),
+    "not_checked": ("Not checked", "none"),
+    "n/a": ("Not available", "none"),
+}
+# A blocker such as net<5bp or hedge_top<24usd names what fell short and the scanner's own limit,
+# so the limit is read from the blocker, never typed here.
+SPOT_SCANNER_LIMIT_RE = re.compile(r"^([a-z_]+)<([0-9]+(?:\.[0-9]+)?)(bp|usd)$")
+SPOT_SCANNER_LIMITS = {
+    "net": "Edge after fees under {}",
+    "maker_top": "Maker exchange has under {} at its best price",
+    "hedge_top": "Hedge exchange has under {} at its best price",
+}
+SPOT_SCANNER_FLAGS = {
+    "wide_gap": "Prices on the two exchanges are too far apart to trust",
+    "stale_book": "An order book was too old when measured",
+    "suspect_volume": "Under half of recent trading on the maker exchange was at its best prices",
+}
+SPOT_SCANNER_COLUMNS = (
+    ("Coin", ""),
+    ("Side", "sx-side"),
+    ("Maker → hedge", "sx-route"),
+    ("Edge after fees", "num"),
+    ("Vs required edge", "sx-gap"),
+    ("Largest order", "num"),
+    ("Maker spread", "num"),
+    ("24 h volume", "num"),
+    ("Hours in profit", "num"),
+    ("Volume check", "sx-vc"),
+)
+SPOT_SCANNER_FAILED_COLUMNS = (
+    ("Coin", ""),
+    ("Side", "sx-side"),
+    ("Maker → hedge", "sx-route"),
+    ("Edge after fees", "num"),
+    ("Why it did not pass", "sx-wide"),
+)
+
+
+def spot_scanner_clock() -> datetime:
+    """The moment a check's age is judged against; tests set it to a fixed time."""
+    return datetime.now(timezone.utc)
+
+
+def spot_scanner_text(value: object, limit: int = 40) -> str:
+    return value.strip()[:limit] if isinstance(value, str) else ""
+
+
+def spot_scanner_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def spot_scanner_count(value: object) -> int | None:
+    number = spot_scanner_number(value)
+    if number is None or number < 0 or number != int(number):
+        return None
+    return int(number)
+
+
+def spot_scanner_time(value: object) -> datetime | None:
+    """asof, ISO 8601 such as 2026-12-25T04:32:59Z; a time without a zone is not trusted."""
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else None
+
+
+def spot_scanner_venue(connector: str) -> str:
+    """binance_spot reads Binance, okx_spot OKX and gate_io_spot Gate, as on the Runs page."""
+    name = connector[:-5] if connector.endswith("_spot") else connector
+    return run_venue_name(name)
+
+
+def spot_scanner_route(item: object) -> dict | None:
+    """One corridor as the page shows it; None when it lacks its coin or either exchange."""
+    if not isinstance(item, dict):
+        return None
+    coin = spot_scanner_text(item.get("base"))
+    maker = spot_scanner_text(item.get("maker"))
+    hedge = spot_scanner_text(item.get("taker"))
+    if not (coin and maker and hedge):
+        return None
+    persist = item.get("persist") if isinstance(item.get("persist"), dict) else {}
+    blockers = item.get("blockers") if isinstance(item.get("blockers"), list) else []
+    side = spot_scanner_text(item.get("side")).lower()
+    return {
+        "coin": coin,
+        "side": side if side in SPOT_SCANNER_SIDES else "",
+        "maker": spot_scanner_venue(maker),
+        "hedge": spot_scanner_venue(hedge),
+        "maker_quote": spot_scanner_text(item.get("maker_quote")),
+        "hedge_quote": spot_scanner_text(item.get("taker_quote")),
+        "edge": spot_scanner_number(item.get("net_at_clip_bps")),
+        "capacity": spot_scanner_number(item.get("capacity_usd")),
+        "capacity_open": item.get("capacity_open") is True,
+        "spread": spot_scanner_number(item.get("maker_spread_bps")),
+        "spread_cap": spot_scanner_number(item.get("spread_cap_bps")),
+        "volume": spot_scanner_number(item.get("maker_vol_usd")),
+        "hours_profit": spot_scanner_count(persist.get("hours_in_profit")),
+        "hours_covered": spot_scanner_count(persist.get("coverage_hours")),
+        "volume_check": spot_scanner_text(item.get("volume_check")).lower(),
+        "lead": item.get("lead") is True,
+        "clears": item.get("strategy_ready") is True,
+        "blockers": [text for text in (spot_scanner_text(value, 80) for value in blockers) if text],
+    }
+
+
+def parse_spot_scanner(body: object) -> dict | None:
+    """corridors.json's check time, required edge, counts and routes; None without the check
+    time, the required edge or the list of routes."""
+    if not isinstance(body, dict):
+        return None
+    settings = body.get("settings") if isinstance(body.get("settings"), dict) else {}
+    stats = body.get("stats") if isinstance(body.get("stats"), dict) else {}
+    asof = spot_scanner_time(body.get("asof"))
+    required = spot_scanner_number(settings.get("required_edge_bps"))
+    corridors = body.get("corridors")
+    if asof is None or required is None or not isinstance(corridors, list):
+        return None
+    return {
+        "state": "ok",
+        "asof": asof,
+        "required": required,
+        "clip": spot_scanner_number(settings.get("clip_usd")),
+        "coins": spot_scanner_count(stats.get("assets_on_2plus_venues")),
+        "screened": spot_scanner_count(stats.get("corridors_screened")),
+        "measured": spot_scanner_count(stats.get("measured")),
+        "routes": [route for route in map(spot_scanner_route, corridors) if route is not None],
+    }
+
+
+def load_spot_scanner() -> dict:
+    """The scanner's latest corridors.json, or {"state": <why not>} for the page to say in words."""
+    try:
+        with open(SPOT_SCANNER_FILE, "rb") as handle:
+            raw = handle.read(SPOT_SCANNER_MAX_BYTES + 1)
+    except FileNotFoundError:
+        return {"state": "missing"}
+    except OSError as exc:
+        logger.warning("spot scanner file not read: %s", type(exc).__name__)
+        return {"state": "failed"}
+    if len(raw) > SPOT_SCANNER_MAX_BYTES:
+        return {"state": "too-large"}
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        # Most likely read while the scanner was rewriting it; the next read gets the whole file.
+        return {"state": "partial"}
+    return parse_spot_scanner(body) or {"state": "shape"}
+
+
+def spot_scanner_summary(scan: dict, now: datetime) -> dict:
+    age = (now - scan["asof"]).total_seconds()
+    leads = [route for route in scan["routes"] if route["lead"]]
+    return {
+        "old": age > SPOT_SCANNER_STALE_S,
+        "age": format_age(age),
+        "when": manila_time(int(scan["asof"].timestamp() * 1000)),
+        "leads": leads,
+        "clearing": sum(1 for route in leads if route["clears"]),
+    }
+
+
+def spot_bp(value: float | None) -> str:
+    if value is None:
+        return "—"
+    rounded = round(value, 1)
+    sign = "−" if rounded < 0 else ""
+    return f"{sign}{abs(rounded):,.1f} bp"
+
+
+def spot_required(value: float) -> str:
+    """The required edge with its percent, such as 120 bp (1.2%)."""
+    return f"{value:g} bp ({value / 100:g}%)"
+
+
+def spot_usd(value: float | None) -> str:
+    """Short dollars for a volume: $6.3M, $806K, $28.5K, $940."""
+    if value is None:
+        return "—"
+    if value >= 999_500_000:
+        return f"${value / 1e9:,.1f}B"
+    if value >= 999_500:
+        return f"${value / 1e6:,.1f}M"
+    if value >= 99_950:
+        return f"${value / 1e3:,.0f}K"
+    if value >= 1_000:
+        return f"${value / 1e3:,.1f}K"
+    return f"${value:,.0f}"
+
+
+def spot_count(value: int | None) -> str:
+    return "—" if value is None else f"{value:,}"
+
+
+def spot_scanner_words(text: str) -> str:
+    return text.replace("_", " ").strip().capitalize()
+
+
+def spot_scanner_reason(blocker: str, route: dict) -> str:
+    """One blocker in plain words, with its limit as the scanner wrote it."""
+    if blocker.startswith("flag:"):
+        flag = blocker[5:]
+        if flag == "cross_quote":
+            if route["maker_quote"] and route["hedge_quote"]:
+                return (
+                    f"Priced in {route['maker_quote']} on {route['maker']} "
+                    f"and {route['hedge_quote']} on {route['hedge']}"
+                )
+            return "Priced in different coins on the two exchanges"
+        if flag == "spread_too_wide":
+            if route["spread"] is not None and route["spread_cap"] is not None:
+                return (
+                    f"Maker spread {spot_bp(route['spread'])} is wider than the "
+                    f"{spot_bp(route['spread_cap'])} the spread rule allows"
+                )
+            return "Maker spread is wider than the spread rule allows"
+        return SPOT_SCANNER_FLAGS.get(flag) or f"Flag: {spot_scanner_words(flag).lower()}"
+    match = SPOT_SCANNER_LIMIT_RE.match(blocker)
+    if not match:
+        return spot_scanner_words(blocker)
+    name, value, unit = match.groups()
+    number = float(value)
+    amount = f"{number:,.0f}" if number == int(number) else value
+    limit = f"${amount}" if unit == "usd" else f"{amount} bp"
+    template = SPOT_SCANNER_LIMITS.get(name)
+    return template.format(limit) if template else f"{spot_scanner_words(name)} under {limit}"
+
+
+def spot_scanner_link(scan: dict, now: datetime | None = None) -> str:
+    """The strip above Profit and leftovers on Spot XEMM: the scanner's state and its page."""
+    opening = f'<a class="unlabeled-strip sx-link" href="{SPOT_SCANNER_PATH}">'
+    link = '<span class="open">Scanner &rsaquo;</span></a>'
+    if scan.get("state") != "ok":
+        return f"{opening}<span>Spot XEMM scanner &middot; not available</span>{link}"
+    summary = spot_scanner_summary(scan, now or spot_scanner_clock())
+    count = summary["clearing"]
+    routes = "1 route" if count == 1 else f"{count} routes"
+    required = f"{scan['required']:g} bp"
+    if summary["old"]:
+        state, clears = "Data too old", f"{routes} cleared the {required} required edge then"
+    else:
+        verb = "clears" if count == 1 else "clear"
+        state, clears = "Running", f"{routes} {verb} the {required} required edge now"
+    text = f"Spot XEMM scanner · {state} · last check {summary['when']}, {summary['age']} · {clears}"
+    return f"{opening}<span>{html.escape(text)}</span>{link}"
+
+
+def spot_scanner_status(scan: dict, summary: dict) -> str:
+    state = '<dd class="bad">Data too old</dd>' if summary["old"] else '<dd class="ok">Running</dd>'
+    day, _sep, clock = summary["when"].partition(", ")
+    tiles = (
+        ("State", state),
+        ("Last check", f"<dd>{html.escape(clock)}<small>{html.escape(day)}, {html.escape(summary['age'])}</small></dd>"),
+        ("Coins compared", f"<dd>{spot_count(scan['coins'])}<small>on two or more exchanges</small></dd>"),
+        ("Routes screened", f"<dd>{spot_count(scan['screened'])}<small>on price alone</small></dd>"),
+        ("Routes measured", f"<dd>{spot_count(scan['measured'])}<small>against the order books</small></dd>"),
+        ("Pass every rule", f"<dd>{len(summary['leads'])}</dd>"),
+        ("Clear the required edge", f"<dd>{summary['clearing']}<small>and pass every rule</small></dd>"),
+    )
+    stats = "".join(f"<div><dt>{label}</dt>{value}</div>" for label, value in tiles)
+    old = ""
+    if summary["old"]:
+        old = (
+            f'<p class="sx-msg">Data too old: the last check was {html.escape(summary["age"])}, more than '
+            f"{SPOT_SCANNER_STALE_S // 60} minutes. The scanner writes about every 2 minutes, so it may "
+            "have stopped. Everything below is from that check.</p>"
+        )
+    clip = f" for a {money(Decimal(str(scan['clip'])))} order" if scan["clip"] else ""
+    return (
+        '<section class="sx-part" aria-label="Scanner status"><h2>Status</h2>'
+        f'<dl class="sx-stats">{stats}</dl>{old}'
+        '<p class="sx-key">Edges are in bp (basis points): 100 bp = 1%. The required edge, '
+        f"{html.escape(spot_required(scan['required']))}, comes from the scanner's own settings. "
+        "A route is one coin bought or sold on a maker exchange and hedged on another; edge after "
+        f"fees is the price gap left after both exchanges' fees{html.escape(clip)}.</p></section>"
+    )
+
+
+def spot_scanner_head(columns: tuple) -> str:
+    cells = []
+    for label, css in columns:
+        numeric = ' class="num"' if css == "num" else ""
+        cells.append(f'<th scope="col"{numeric}>{html.escape(label)}</th>')
+    return "".join(cells)
+
+
+def spot_scanner_lead_row(route: dict, required: float) -> str:
+    if route["clears"]:
+        mark, clears = '<span class="sx-mark yes">Clears</span>', "yes"
+    else:
+        mark, clears = '<span class="sx-mark no">Does not clear</span>', "no"
+    gap = "—"
+    if route["edge"] is not None:
+        distance = route["edge"] - required
+        gap = f"{abs(distance):,.1f} bp {'above' if distance >= 0 else 'below'}"
+    capacity = "—"
+    if route["capacity"] is not None:
+        capacity = f"${route['capacity']:,.0f}{'+' if route['capacity_open'] else ''}"
+    hours = "—"
+    if route["hours_profit"] is not None and route["hours_covered"]:
+        hours = f"{route['hours_profit']} of {route['hours_covered']}"
+    check, tone = SPOT_SCANNER_VOLUME_CHECKS.get(
+        route["volume_check"], (spot_scanner_words(route["volume_check"]) or "—", "none")
+    )
+    texts = (
+        SPOT_SCANNER_SIDES.get(route["side"], "—"),
+        f"{route['maker']} → {route['hedge']}",
+        spot_bp(route["edge"]),
+        None,
+        capacity,
+        spot_bp(route["spread"]),
+        spot_usd(route["volume"]),
+        hours,
+        check,
+    )
+    out = [f'<tr data-clears="{clears}"><th scope="row" class="sx-coin">{html.escape(route["coin"])}</th>']
+    for (label, css), text in zip(SPOT_SCANNER_COLUMNS[1:], texts):
+        if css == "sx-vc":
+            css = f"sx-vc {tone}"
+        body = f"{mark} <span>{html.escape(gap)}</span>" if text is None else html.escape(text)
+        out.append(f'<td class="{css}" data-label="{html.escape(label)}">{body}</td>')
+    return "".join(out) + "</tr>"
+
+
+def spot_scanner_failed_row(route: dict) -> str:
+    reasons = [spot_scanner_reason(blocker, route) for blocker in route["blockers"]]
+    reasons = list(dict.fromkeys(reasons)) or ["The scanner's file gives no reason"]
+    texts = (
+        html.escape(SPOT_SCANNER_SIDES.get(route["side"], "—")),
+        html.escape(f"{route['maker']} → {route['hedge']}"),
+        html.escape(spot_bp(route["edge"])),
+        '<ul class="sx-why">' + "".join(f"<li>{html.escape(reason)}</li>" for reason in reasons) + "</ul>",
+    )
+    out = [f'<tr><th scope="row" class="sx-coin">{html.escape(route["coin"])}</th>']
+    for (label, css), body in zip(SPOT_SCANNER_FAILED_COLUMNS[1:], texts):
+        out.append(f'<td class="{css}" data-label="{html.escape(label)}">{body}</td>')
+    return "".join(out) + "</tr>"
+
+
+def spot_scanner_by_edge(routes: list[dict]) -> list[dict]:
+    """Best edge after fees first; a route whose edge is not in the file goes last."""
+    return sorted(routes, key=lambda route: (route["edge"] is not None, route["edge"] or 0), reverse=True)
+
+
+SPOT_SCANNER_NOTES = (
+    "Side is the order resting on the maker exchange; when it fills, the opposite order goes to the "
+    "hedge exchange.",
+    "Largest order: the biggest order that still keeps an edge of 0 bp or more; + means the order "
+    "book the scanner fetched ran out first.",
+    "Maker spread: the gap between the best buy and sell prices on the maker exchange. 24 h volume: "
+    "traded on the maker exchange.",
+    "Hours in profit: of the last 24 hours the scanner ran, the hours in which the route was positive "
+    "in at least half the checks.",
+    "Volume check: whether recent trades on the maker exchange were at its best prices (OK) or mostly "
+    "elsewhere (Suspect).",
+)
+
+
+def spot_scanner_body(scan: dict, now: datetime | None = None) -> str:
+    """Status, the routes that pass every rule, the measured routes that did not, and why."""
+    head = (
+        f'<header class="head"><div><h1>{SPOT_SCANNER_NAME}</h1>'
+        "<p>Read only. The Spot XEMM scanner's latest check of price gaps for the same coin on two "
+        f"exchanges. This page cannot trade. It refreshes every {SPOT_SCANNER_REFRESH_S // 60} minutes.</p>"
+        '<p class="acct"><a href="/spot-xemm">&lsaquo; Back to Spot XEMM</a></p></div></header>'
+    )
+    if scan.get("state") != "ok":
+        return head + f'<p class="empty-type">{html.escape(SPOT_SCANNER_PROBLEMS[scan["state"]])}</p>'
+    summary = spot_scanner_summary(scan, now or spot_scanner_clock())
+    leads = spot_scanner_by_edge(summary["leads"])
+    failed = spot_scanner_by_edge([route for route in scan["routes"] if not route["lead"]])
+    if leads:
+        rows = "".join(spot_scanner_lead_row(route, scan["required"]) for route in leads)
+        notes = (
+            f"Vs required edge: Clears means the edge after fees reaches {spot_required(scan['required'])}.",
+            *SPOT_SCANNER_NOTES,
+        )
+        table = (
+            '<div class="sx-scroll" tabindex="0" role="region" aria-label="Table of routes that pass every rule">'
+            f'<table class="sx-table sx-leads"><thead><tr>{spot_scanner_head(SPOT_SCANNER_COLUMNS)}</tr></thead>'
+            f"<tbody>{rows}</tbody></table></div>"
+            '<ul class="sx-notes">' + "".join(f"<li>{html.escape(note)}</li>" for note in notes) + "</ul>"
+        )
+    else:
+        table = '<p class="sx-key">No route passes every rule at this check.</p>'
+    noun = "route" if len(leads) == 1 else "routes"
+    lead_part = (
+        '<section class="sx-part" aria-label="Routes that pass every rule">'
+        '<div class="sx-top"><h2>Routes that pass every rule</h2>'
+        f"<p>{len(leads)} {noun}, best edge after fees first</p></div>{table}</section>"
+    )
+    failed_part = ""
+    if failed:
+        rows = "".join(spot_scanner_failed_row(route) for route in failed)
+        failed_part = (
+            '<section class="sx-part" aria-label="Measured but did not pass"><details class="sx-failed">'
+            f"<summary>Measured but did not pass: {len(failed)}</summary>"
+            '<p class="sx-key">The scanner measured these routes against the order books, and each failed '
+            "at least one rule.</p>"
+            f'<table class="sx-table sx-fails"><thead><tr>{spot_scanner_head(SPOT_SCANNER_FAILED_COLUMNS)}</tr>'
+            f"</thead><tbody>{rows}</tbody></table></details></section>"
+        )
+    return (
+        head + spot_scanner_status(scan, summary) + lead_part + failed_part
+        + f'<p class="sx-foot">{html.escape(SPOT_SCANNER_LINE)}</p>'
+    )
+
+
+def spot_scanner_page(scan: dict, now: datetime | None = None) -> bytes:
+    return document(
+        f"{SPOT_SCANNER_NAME} · Hummingbot",
+        "bots",
+        spot_scanner_body(scan, now),
+        tabs=type_tabs("spot-xemm"),
+        extra_css=SPOT_SCANNER_CSS,
+        refresh_s=SPOT_SCANNER_REFRESH_S,
+    )
+
+
+SPOT_SCANNER_CSS = """
+.acct a { color: var(--soft); text-underline-offset: 3px; }
+.sx-part { margin: 0 0 16px; padding: 18px 20px 20px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); min-width: 0; }
+.sx-part h2, .sx-failed summary { margin: 0; font: 20px/1.15 Georgia, serif; color: var(--ink); }
+.sx-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; margin-bottom: 10px; }
+.sx-top p { font-size: 13px; color: var(--muted); }
+.sx-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr)); gap: 10px; margin: 12px 0 0; }
+/* The subgrid keeps the values of one row level when a label wraps to two lines. */
+.sx-stats div { display: grid; grid-row: span 2; grid-template-rows: subgrid; row-gap: 5px; align-content: start; padding: 9px 12px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); min-width: 0; }
+.sx-stats dt { font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.sx-stats dd { margin: 0; font: 650 18px/1.25 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); }
+.sx-stats dd.ok { color: var(--ok); }
+.sx-stats dd.bad { color: var(--bad); }
+.sx-stats small { display: block; margin-top: 2px; font: 500 12px/1.3 system-ui, sans-serif; color: var(--muted); }
+.sx-key { margin: 12px 0 0; font-size: 13px; color: var(--muted); }
+.sx-msg { margin: 12px 0 0; padding: 8px 12px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--line)); color: var(--ink); font-size: 13.5px; }
+.sx-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.sx-table { width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+.sx-table th, .sx-table td { padding: 8px 0 8px 14px; text-align: left; vertical-align: top; border-top: 1px solid var(--line); color: var(--ink); white-space: nowrap; }
+.sx-table th:first-child, .sx-table td:first-child { padding-left: 0; }
+.sx-table thead th { border-top: none; vertical-align: bottom; white-space: normal; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.sx-table .num { text-align: right; }
+.sx-coin { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-weight: 650; }
+.sx-mark { display: inline-block; margin-right: 6px; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; font: 600 11.5px/1.4 system-ui, sans-serif; }
+.sx-mark.yes { color: var(--ok); background: var(--ok-bg); border-color: color-mix(in srgb, var(--ok) 55%, var(--line)); }
+.sx-mark.no { color: var(--muted); border-style: dashed; }
+tr[data-clears="yes"] .sx-gap span:last-child { color: var(--ok); font-weight: 650; }
+tr[data-clears="no"] .sx-gap span:last-child { color: var(--soft); }
+.sx-vc.ok { color: var(--ok); }
+.sx-vc.bad { color: var(--bad); font-weight: 650; }
+.sx-vc.none { color: var(--muted); }
+.sx-notes { margin: 12px 0 0; padding-left: 18px; font-size: 12.5px; color: var(--muted); }
+.sx-notes li + li { margin-top: 3px; }
+.sx-failed summary { cursor: pointer; }
+.sx-failed .sx-table { margin-top: 10px; }
+.sx-why { margin: 0; padding-left: 16px; color: var(--soft); }
+.sx-fails td.sx-wide { white-space: normal; }
+.sx-foot { margin: 4px 0 0; font-size: 13.5px; color: var(--soft); }
+@media (max-width: 720px) {
+  .sx-part { padding: 14px 12px 16px; }
+  .sx-table thead { display: none; }
+  .sx-table, .sx-table tbody { display: block; }
+  .sx-table tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 10px; padding: 12px 0; border-top: 1px solid var(--line); }
+  .sx-table th, .sx-table td { padding: 0; border: 0; white-space: normal; text-align: left; }
+  .sx-table .num { text-align: left; }
+  .sx-table th[scope="row"] { grid-column: 1 / -1; font-size: 15px; }
+  .sx-table td::before { content: attr(data-label); display: block; margin-bottom: 2px; font: 600 10.5px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+  .sx-table td.sx-route, .sx-table td.sx-gap, .sx-table td.sx-vc { grid-column: span 2; }
+  .sx-table td.sx-wide { grid-column: 1 / -1; }
+}
+"""
 
 
 def type_body(
@@ -10125,7 +10632,7 @@ def serve_type(slug: str) -> bytes:
         )
     top = ""
     if slug == "spot-xemm":
-        top = leftover_summary(load_inventory()) + runs_link()
+        top = spot_scanner_link(load_spot_scanner()) + leftover_summary(load_inventory()) + runs_link()
     return type_page(slug, rows or [], problem, built_at=built_at, top=top)
 
 
@@ -10266,6 +10773,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == RUNS_PATH:
             self._send_html(runs_page(load_spot_xemm_runs(), load_inventory()))
+            return
+        if path == SPOT_SCANNER_PATH:
+            self._send_html(spot_scanner_page(load_spot_scanner()))
             return
         if path in TYPE_PATHS:
             self._send_html(serve_type(TYPE_PATHS[path]))
