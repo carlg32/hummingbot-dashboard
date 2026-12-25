@@ -167,6 +167,40 @@ SCANNER_STALE_AFTER_S = 30 * 60
 SCANNER_SIGNALS_SHOWN = 50
 SCANNER_TEXT_MAX = 300  # longest reason kept; coin and strategy names are cut at 40
 
+# The Dashboard's Dry Runs row. Each run's closed trades count toward the same 30 as the
+# Scanner's progress bars, and each run lasts 7 days. Runners write state.json every
+# 15-second tick, so a running runner whose newest tick is 10 minutes behind the moment the
+# file was read has stopped writing: Data too old.
+DRY_RUN_TRADES_TARGET = SCANNER_TRADES_TARGET
+DRY_RUN_DAYS = 7
+DRY_RUN_STALE_AFTER_S = 10 * 60
+
+# The Dashboard's server row. The limits that make a reading OK, Watch or Act sit here alone,
+# so a limit changes in one place; README's Server stats section lists them.
+SERVER_STATS_LIMITS = {
+    # GB of memory available (Linux MemAvailable). The server has no swap, so running out
+    # would kill programs.
+    "memory_available_gb": {"watch_under": 10, "act_under": 5},
+    # 15-minute load average, on 12 cores.
+    "load_15m": {"watch_over": 12, "act_over": 18},
+    # Share of the drive free, for the main server's and the practice box's own drive.
+    "disk_free_pct": {"watch_under": 20, "act_under": 10},
+    # Share of the practice box's memory limit in use.
+    "box_memory_pct": {"watch_over": 80, "act_over": 90},
+    # Containers unhealthy or restarting, counted together.
+    "containers_failing": {"act_over": 0},
+}
+SERVER_STATS_INTERVAL_S = 60
+SERVER_STATS_STALE_S = 180  # readings older than this show not available, never an old number
+SERVER_STATS_TIMEOUT = 15  # seconds for each docker or incus call
+# A container Docker restarted on its own this recently keeps restarting: a crash loop backs
+# off up to a minute between tries, so a once-a-minute look can land between two of them.
+SERVER_RESTART_WINDOW_S = 15 * 60
+SERVER_STATS_PATH = "/dashboard/server-stats"
+PROC_ROOT = Path("/proc")
+REBOOT_REQUIRED_PATH = Path("/var/run/reboot-required")
+GIB = 1024 ** 3  # the GB the row shows is the unit free -h and df -h show
+
 HIDE = {"hummingbot-api", "hummingbot-postgres", "hummingbot-broker"}
 ORDER = ["hb1", "hb2", "hb3", "hb4", "hb5", "hb6", "hummingbot"]
 PHASES = {"Initial Connector Test", "Live Run Test", "Production Run", "Unlabeled"}
@@ -3046,10 +3080,15 @@ def parse_dry_run_state(raw: bytes) -> dict | None:
             "close_price": dry_run_decimal(custom.get("close_price")),
             "average_price": dry_run_decimal(custom.get("current_position_average_price")),
         }
+    # Session Breakout's runner names its newest tick last_processed_ts; the others last_tick_ts.
+    tick = body.get("last_tick_ts")
+    if tick is None:
+        tick = body.get("last_processed_ts")
     return {
         "start": dry_run_decimal(body.get("balance_start_usdt")),
         "balance": dry_run_decimal(body.get("virtual_balance_usdt")),
         "deadline_ms": btc_timestamp_ms(body.get("deadline")),
+        "tick_ms": btc_timestamp_ms(tick),
         "position": position,
         "executor": executor,
     }
@@ -3452,6 +3491,7 @@ def build_dry_runs() -> dict:
         except Exception as exc:
             logger.warning("dry-run container state failed: %s", type(exc).__name__)
             entry.update({"container_state": {"status": "unknown", "since_ms": None}, "bot": "unknown"})
+        entry["read_ms"] = int(time.time() * 1000)
         try:
             entry["paper"] = read_dry_run_files(run["folder"])
         except Exception as exc:
@@ -3464,6 +3504,253 @@ def build_dry_runs() -> dict:
         logger.warning("scanner file read failed: %s", type(exc).__name__)
         scanner = {"status": {"file": "unreadable"}, "signals": {"file": "failed"}}
     return {"runs": runs, "market": load_dry_run_candles(), "scanner": scanner}
+
+
+def parse_meminfo(text: str) -> dict:
+    """MemTotal and MemAvailable from /proc/meminfo, in bytes (its kB is 1024 bytes).
+
+    Available, not free: memory used only as cache counts as available, as free -h shows it.
+    """
+    values = {}
+    for line in text.splitlines():
+        name, _sep, rest = line.partition(":")
+        parts = rest.split()
+        if name in {"MemTotal", "MemAvailable"} and parts and parts[0].isdigit():
+            values[name] = int(parts[0]) * 1024
+    if values.get("MemTotal", 0) <= 0 or "MemAvailable" not in values:
+        raise ValueError("meminfo has no MemTotal or MemAvailable")
+    return {"total": values["MemTotal"], "available": values["MemAvailable"]}
+
+
+def parse_cpu_times(text: str) -> tuple[int, int]:
+    """(busy, total) CPU time from /proc/stat's first line.
+
+    Only the first eight fields count: guest and guest_nice are already inside user and nice.
+    Idle and iowait are time with nothing to run.
+    """
+    first = text.splitlines()[0].split() if text else []
+    if len(first) < 6 or first[0] != "cpu":
+        raise ValueError("no cpu line in /proc/stat")
+    fields = [int(value) for value in first[1:9]]
+    total = sum(fields)
+    return total - fields[3] - fields[4], total
+
+
+def cpu_busy_pct(before: tuple[int, int], after: tuple[int, int]) -> float | None:
+    busy, total = after[0] - before[0], after[1] - before[1]
+    if total <= 0 or busy < 0:
+        return None
+    return 100.0 * busy / total
+
+
+def parse_loadavg(text: str) -> tuple[float, float, float]:
+    parts = text.split()
+    loads = tuple(float(value) for value in parts[:3])
+    if len(loads) != 3 or not all(math.isfinite(value) and value >= 0 for value in loads):
+        raise ValueError("no load averages in /proc/loadavg")
+    return loads
+
+
+def disk_space(block: int, blocks: int, blocks_free: int, blocks_available: int) -> dict:
+    """Free bytes and free share as df counts them: Available over Used plus Available.
+
+    Blocks only root may use are left out of both, so the share is 100 minus df's Use%.
+    """
+    free = blocks_available * block
+    used = (blocks - blocks_free) * block
+    if free < 0 or used < 0 or used + free <= 0:
+        raise ValueError("no disk size")
+    return {"free": free, "free_pct": 100.0 * free / (used + free)}
+
+
+def read_main_disk() -> dict:
+    found = os.statvfs("/")
+    return disk_space(found.f_frsize, found.f_blocks, found.f_bfree, found.f_bavail)
+
+
+def parse_df(text: str) -> dict:
+    """The / line of `df -P -B1 /`. Used and Available are counted from the right, since only
+    the device name could hold a space."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    parts = lines[-1].split() if len(lines) >= 2 else []
+    if len(parts) < 6 or parts[-1] != "/":
+        raise ValueError("no / line in df")
+    used, available = int(parts[-4]), int(parts[-3])
+    return disk_space(1, used + available, available, available)
+
+
+def parse_uptime(text: str) -> float:
+    seconds = float(text.split()[0])
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("no uptime")
+    return seconds
+
+
+def read_restart_needed() -> dict:
+    """Ubuntu writes /var/run/reboot-required when an update needs a restart; its time is when."""
+    try:
+        since = REBOOT_REQUIRED_PATH.stat().st_mtime
+    except FileNotFoundError:
+        return {"needed": False, "since_ms": None}
+    return {"needed": True, "since_ms": int(since * 1000)}
+
+
+def server_command(argv: list[str]) -> str:
+    result = subprocess.run(argv, text=True, capture_output=True, timeout=SERVER_STATS_TIMEOUT)
+    if result.returncode != 0:
+        raise RuntimeError(f"{argv[0].rsplit('/', 1)[-1]} answered {result.returncode}")
+    return result.stdout
+
+
+def parse_box_memory(text: str) -> dict:
+    """Memory in use and its limit from the practice box's Incus state, in bytes.
+
+    Incus gives the instance's memory limit as its total; usage is what `incus info` shows as
+    Memory (current).
+    """
+    body = json.loads(text)
+    memory = body.get("memory") if isinstance(body, dict) else None
+    used = memory.get("usage") if isinstance(memory, dict) else None
+    limit = memory.get("total") if isinstance(memory, dict) else None
+    numbers = all(isinstance(value, int) and not isinstance(value, bool) for value in (used, limit))
+    if not numbers or used < 0 or limit <= 0:
+        raise ValueError("no memory usage or limit")
+    return {"used": used, "limit": limit}
+
+
+# One line per container; health is blank for a container without a health check.
+DOCKER_STATS_FORMAT = (
+    "{{.Name}}\t{{.State.Status}}\t{{.RestartCount}}\t{{.State.StartedAt}}\t"
+    "{{if .State.Health}}{{.State.Health.Status}}{{end}}"
+)
+
+
+def parse_containers(text: str, now_s: float) -> dict:
+    """How many containers there are and run, and which are unhealthy or keep restarting.
+
+    A container keeps restarting while Docker shows it restarting, or when Docker restarted it on
+    its own (RestartCount above 0) and that start is within SERVER_RESTART_WINDOW_S.
+    """
+    total = running = 0
+    unhealthy, restarting = [], []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        parts = line.rstrip("\r").split("\t")
+        if len(parts) != 5:
+            raise ValueError("unexpected docker inspect line")
+        name, status, restarts, started, health = (part.strip() for part in parts)
+        name = name.lstrip("/")
+        total += 1
+        if status == "running":
+            running += 1
+        if health == "unhealthy":
+            unhealthy.append(name)
+        try:
+            started_s = datetime.fromisoformat(started[:19]).replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            started_s = None
+        recent = started_s is not None and 0 <= now_s - started_s <= SERVER_RESTART_WINDOW_S
+        if status == "restarting" or (int(restarts) > 0 and recent):
+            restarting.append(name)
+    return {"total": total, "running": running, "unhealthy": unhealthy, "restarting": restarting}
+
+
+def read_containers(docker: list[str], now_s: float) -> dict:
+    ids = server_command(docker + ["ps", "-aq", "--no-trunc"]).split()
+    if not ids:
+        return {"total": 0, "running": 0, "unhealthy": [], "restarting": []}
+    return parse_containers(server_command(docker + ["inspect", "--format", DOCKER_STATS_FORMAT, *ids]), now_s)
+
+
+def box_argv(*args: str) -> list[str]:
+    return incus_argv("exec", DRY_RUN_INSTANCE, "--mode", "non-interactive", "--", *args)
+
+
+SERVER_STATS_LOCK = threading.Lock()
+SERVER_STATS: dict = {"read_ms": None, "readings": None}
+# The busy share needs two samples. The first reading uses this short window instead of
+# leaving CPU unread for a whole interval after the page service starts.
+SERVER_CPU_FIRST_WINDOW_S = 2.0
+
+
+def read_cpu_sample() -> tuple[float, tuple[int, int]]:
+    return time.monotonic(), parse_cpu_times((PROC_ROOT / "stat").read_text())
+
+
+def collect_server_stats(cpu_before: tuple | None) -> tuple[dict, tuple | None]:
+    """Everything the server row shows, read once. Each reading that fails is None, alone.
+
+    Returns the readings and this CPU sample, which the next reading's busy share starts from.
+    """
+    now_s = time.time()
+    readings: dict = {}
+
+    def take(key: str, read) -> None:
+        try:
+            readings[key] = read()
+        except Exception as exc:
+            logger.warning("server reading %s not taken: %s", key, type(exc).__name__)
+            readings[key] = None
+
+    take("memory", lambda: parse_meminfo((PROC_ROOT / "meminfo").read_text()))
+    cpu_now = None
+    try:
+        cpu_now = read_cpu_sample()
+    except Exception as exc:
+        logger.warning("server reading cpu not taken: %s", type(exc).__name__)
+    busy = cpu_busy_pct(cpu_before[1], cpu_now[1]) if cpu_before and cpu_now else None
+    readings["cpu"] = {"busy_pct": busy, "window_s": cpu_now[0] - cpu_before[0]} if busy is not None else None
+    take("load", lambda: {"loads": parse_loadavg((PROC_ROOT / "loadavg").read_text()), "cores": os.cpu_count()})
+    take("disk", read_main_disk)
+    take("uptime", lambda: parse_uptime((PROC_ROOT / "uptime").read_text()))
+    take("restart", read_restart_needed)
+    take("containers", lambda: read_containers([DOCKER], now_s))
+    take(
+        "box_memory",
+        lambda: parse_box_memory(server_command(incus_argv("query", f"/1.0/instances/{DRY_RUN_INSTANCE}/state"))),
+    )
+    take("box_disk", lambda: parse_df(server_command(box_argv("df", "-P", "-B1", "/"))))
+    take("box_containers", lambda: read_containers(box_argv("docker"), now_s))
+    return readings, cpu_now
+
+
+def refresh_server_stats(cpu_before: tuple | None) -> tuple | None:
+    """Take one reading and keep it with the moment it began; returns the CPU sample."""
+    read_ms = int(time.time() * 1000)
+    readings, cpu_now = collect_server_stats(cpu_before)
+    with SERVER_STATS_LOCK:
+        SERVER_STATS["read_ms"] = read_ms
+        SERVER_STATS["readings"] = readings
+    return cpu_now
+
+
+def server_stats_loop(interval_s: float) -> None:
+    cpu_before = None
+    try:
+        cpu_before = read_cpu_sample()
+    except Exception as exc:
+        logger.warning("server reading cpu not taken: %s", type(exc).__name__)
+    time.sleep(SERVER_CPU_FIRST_WINDOW_S)
+    while True:
+        try:
+            cpu_before = refresh_server_stats(cpu_before)
+        except Exception as exc:
+            # The loop must outlive any one bad reading; the row shows not available meanwhile.
+            logger.warning("server stats reading failed: %s", type(exc).__name__)
+        time.sleep(interval_s)
+
+
+def start_server_stats_thread(interval_s: float = SERVER_STATS_INTERVAL_S) -> threading.Thread:
+    thread = threading.Thread(target=server_stats_loop, args=(interval_s,), daemon=True, name="server-stats")
+    thread.start()
+    return thread
+
+
+def reset_server_stats() -> None:
+    with SERVER_STATS_LOCK:
+        SERVER_STATS["read_ms"] = None
+        SERVER_STATS["readings"] = None
 
 
 def wallet_text() -> str:
@@ -3964,7 +4251,7 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
   text-transform: uppercase; color: var(--muted);
 }
 .pnl-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 12px; }
-.pnl-tile {
+.pnl-tile, .dry-tile {
   --acc: var(--unl); display: flex; flex-direction: column; gap: 6px; min-height: 116px;
   padding: 14px 14px 12px; background: var(--card); border: 1px solid var(--line);
   border-left: 4px solid var(--acc); border-radius: 12px; box-shadow: var(--shadow);
@@ -3974,7 +4261,7 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .pnl-tile[data-type="arbitrage"] { --acc: var(--arb); }
 .pnl-tile[data-type="market-making"] { --acc: var(--mm); }
 .pnl-tile[data-type="perps-directional"], .pnl-tile[data-type="btc-spot-directional"] { --acc: var(--dir); }
-.pnl-tile:hover { border-color: var(--muted); border-left-color: var(--acc); }
+.pnl-tile:hover, .dry-tile:hover { border-color: var(--muted); border-left-color: var(--acc); }
 .pnl-name { font-size: 13.5px; font-weight: 650; color: var(--ink); }
 .pnl-value { font: 600 22px/1.15 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); }
 .pnl-value.pos { color: var(--ok); }
@@ -5339,14 +5626,380 @@ def account_totals(accounts: list[dict]) -> tuple[Decimal, dict, dict]:
     return totals["spot"] + totals["perps"] + totals["vault"], counts, totals
 
 
+def dry_run_time_left(deadline_ms: int | None, now_ms: int) -> str:
+    """Time left of a paper run's 7 days, or "" when its deadline cannot be read as one.
+
+    A deadline more than 7 days and an hour away does not belong to a 7-day run (the hour covers
+    the runner's start-up), so it is left out rather than shown.
+    """
+    if deadline_ms is None:
+        return ""
+    left_s = (deadline_ms - now_ms) / 1000
+    if left_s > DRY_RUN_DAYS * 86400 + 3600:
+        return ""
+    if left_s <= 0:
+        return f"{DRY_RUN_DAYS} days ended"
+    minutes = int(left_s // 60)
+    days, hours, minutes = minutes // 1440, minutes % 1440 // 60, minutes % 60
+    if days:
+        left = f"{days}d {hours}h"
+    elif hours:
+        left = f"{hours}h {minutes}m"
+    else:
+        left = f"{minutes}m" if minutes else "Under a minute"
+    return f"{left} left of {DRY_RUN_DAYS} days"
+
+
+def dry_run_tile(run: dict, entry: dict, now_ms: int) -> dict:
+    """What the Dashboard's tile for one paper run says, from the Dry Runs snapshot's entry.
+
+    State: Not started until state.json exists; Stopped when the practice box's Docker shows the
+    paper runner not running; Data too old when the newest tick in state.json is
+    DRY_RUN_STALE_AFTER_S behind the moment the file was read; otherwise Running.
+    """
+    paper = entry.get("paper") if isinstance(entry.get("paper"), dict) else {"read": False}
+    started = paper.get("started") is not False
+    state = paper.get("state") if started and paper.get("read") is True else None
+    bot = entry.get("bot")
+    tick_ms = state.get("tick_ms") if state else None
+    read_ms = entry.get("read_ms")
+    ticking = tick_ms is not None and isinstance(read_ms, int)
+    if not started:
+        status = ("other", "Not started")
+    elif bot in {"stopped", "not-running"}:
+        status = ("wait", "Stopped")
+    elif ticking and read_ms - tick_ms > DRY_RUN_STALE_AFTER_S * 1000:
+        status = ("bad", "Data too old")
+    elif bot == "running" or ticking:
+        status = ("ok", "Running")
+    else:
+        status = ("other", "State unknown")
+
+    tile = {
+        "slug": run["slug"],
+        "name": run["name"],
+        "state_class": status[0],
+        "state": status[1],
+        "value": "—",
+        "tone": "none",
+        "trades": f"0 of {DRY_RUN_TRADES_TARGET} trades",
+        "position": "Position: none",
+        "time_left": "",
+    }
+    if not started:
+        return tile
+    if state is None:
+        tile.update(trades="Dry-run file not read", position="Position not read")
+        return tile
+    result = dry_run_result(paper)
+    if result["has_closed"] and result["realized"] is not None:
+        realized = result["realized"]
+        tile["value"] = btc_usd(realized, signed=True)
+        tile["tone"] = "" if abs(realized) < Decimal("0.005") else ("pos" if realized > 0 else "neg")
+    elif not result["has_closed"]:
+        tile.update(value="No closed trade yet", tone="quiet")
+    closed = result["closed"]
+    tile["trades"] = f"{closed} of {DRY_RUN_TRADES_TARGET} trades" if closed is not None else "Trades not read"
+    position = dry_run_open_position(state)
+    if position:
+        tile["position"] = "Position: long" if position["side"] == "BUY" else "Position: short"
+    tile["time_left"] = dry_run_time_left(state.get("deadline_ms"), now_ms)
+    return tile
+
+
+DRY_ROW_NOTE = (
+    "Paper money in the practice box. Not counted in Total Balance, Accounts, "
+    "P&L by bot type or the bot counts."
+)
+
+
+def dry_runs_row(snapshot: dict | None, problem: str = "", built_at: float | None = None, now_ms: int | None = None) -> str:
+    """The Dashboard's Dry Runs row: one tile per paper run, in the Dry Runs tab order."""
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    runs = snapshot.get("runs") if isinstance(snapshot, dict) and isinstance(snapshot.get("runs"), dict) else {}
+    note = DRY_ROW_NOTE
+    age = data_age_caption(built_at)
+    if age:
+        note += f" {age}."
+    parts = [
+        '<section class="dry-row" aria-label="Dry runs">'
+        f'<div class="row-head"><h2 class="pnl-heading"><a href="{SCANNER_PATH}">Dry runs &middot; paper money</a></h2>'
+        f'<p class="row-note">{html.escape(note)}</p></div>'
+    ]
+    if problem:
+        parts.append(f"<p class='problem'>{html.escape(problem)}</p>")
+    parts.append('<div class="pnl-grid dry-grid">')
+    for run in DRY_RUNS:
+        slug, name = html.escape(run["slug"]), html.escape(run["name"])
+        if snapshot is None and not problem:
+            parts.append(
+                f'<a class="dry-tile" href="/dry-runs/{slug}" data-run="{slug}">'
+                f'<span class="pnl-name">{name}</span><span class="pnl-meta">Loading the paper run…</span></a>'
+            )
+            continue
+        entry = runs.get(run["slug"]) if isinstance(runs.get(run["slug"]), dict) else {}
+        tile = dry_run_tile(run, entry, now_ms)
+        tone = f' {tile["tone"]}' if tile["tone"] else ""
+        lines = [tile["trades"], tile["position"]] + ([tile["time_left"]] if tile["time_left"] else [])
+        parts.append(
+            f'<a class="dry-tile" href="/dry-runs/{slug}" data-run="{slug}">'
+            f'<span class="pnl-name">{name}</span>'
+            f'<span class="pill {tile["state_class"]} dry-state">{html.escape(tile["state"])}</span>'
+            f'<span class="pnl-value{tone}">{html.escape(tile["value"])}</span>'
+            '<span class="pnl-meta">Paper P&amp;L after costs</span>'
+            + "".join(f'<span class="dry-line">{html.escape(line)}</span>' for line in lines)
+            + "</a>"
+        )
+    parts.append("</div></section>")
+    return "".join(parts)
+
+
+SERVER_LEVEL_WORDS = {"ok": "OK", "watch": "Watch", "act": "Act"}
+NOT_AVAILABLE = "not available"
+
+
+def server_level(kind: str, value: float | None) -> str | None:
+    """OK, Watch or Act for one reading against its SERVER_STATS_LIMITS row; None when unread."""
+    if value is None:
+        return None
+    limits = SERVER_STATS_LIMITS[kind]
+    if "act_under" in limits:
+        if value < limits["act_under"]:
+            return "act"
+        return "watch" if value < limits["watch_under"] else "ok"
+    if value > limits["act_over"]:
+        return "act"
+    return "watch" if "watch_over" in limits and value > limits["watch_over"] else "ok"
+
+
+def gb(value: float) -> str:
+    return f"{value / GIB:,.1f}"
+
+
+def manila_clock(milliseconds: int) -> str:
+    moment = datetime.fromtimestamp(milliseconds / 1000, tz=MANILA)
+    hour = moment.hour % 12 or 12
+    return f"{hour}:{moment.minute:02d}:{moment.second:02d} {'AM' if moment.hour < 12 else 'PM'}"
+
+
+def server_uptime(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    days, hours = minutes // 1440, minutes % 1440 // 60
+    if days:
+        return f"{days} {'day' if days == 1 else 'days'}, {hours} h"
+    return f"{hours} h {minutes % 60} min"
+
+
+def server_tile(key: str, label: str, value: str | None, subs: list[str], level: str | None = None) -> str:
+    """One reading. An unread one says not available, with no colour, word or older number."""
+    if value is None:
+        value_html = f'<p class="srv-value na" data-ss-value>{NOT_AVAILABLE}</p>'
+        subs, level = [], None
+    else:
+        value_html = f'<p class="srv-value" data-ss-value>{html.escape(value)}</p>'
+    badge = f'<span class="srv-level {level}">{SERVER_LEVEL_WORDS[level]}</span>' if level else ""
+    return (
+        f'<div class="srv-tile" data-reading="{key}" data-level="{level or "none"}">'
+        f'<div class="srv-top"><p class="srv-label">{html.escape(label)}</p>{badge}</div>{value_html}'
+        + "".join(f'<p class="srv-sub">{html.escape(sub)}</p>' for sub in subs)
+        + "</div>"
+    )
+
+
+def container_tile(key: str, found: dict | None) -> str:
+    if found is None:
+        return server_tile(key, "Bots", None, [])
+    unhealthy, restarting = found["unhealthy"], found["restarting"]
+    subs = [f"{len(unhealthy)} unhealthy · {len(restarting)} restarting"]
+    if unhealthy:
+        subs.append("Unhealthy: " + ", ".join(unhealthy))
+    if restarting:
+        subs.append("Restarting: " + ", ".join(restarting))
+    failing = len(set(unhealthy) | set(restarting))
+    value = f"{found['running']} of {found['total']} running"
+    return server_tile(key, "Bots", value, subs, server_level("containers_failing", failing))
+
+
+def server_stats_row(stats: dict | None, now_ms: int | None = None) -> str:
+    """The Dashboard's server row from the last background reading, which the page swaps in
+    each minute from SERVER_STATS_PATH."""
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    read_ms = stats.get("read_ms") if isinstance(stats, dict) else None
+    readings = stats.get("readings") if isinstance(stats, dict) else None
+    if read_ms is None or not isinstance(readings, dict):
+        read_line = "Not read yet. The first reading starts with the page service."
+        readings = {}
+    elif now_ms - read_ms > SERVER_STATS_STALE_S * 1000:
+        read_line = f"Last read {manila_clock(read_ms)}, Manila time, too long ago to show."
+        readings = {}
+    else:
+        read_line = f"Last read {manila_clock(read_ms)}, Manila time · refreshes every minute"
+
+    memory = readings.get("memory")
+    if memory:
+        available = memory["available"]
+        memory_tile = server_tile(
+            "memory", "Memory available", f"{gb(available)} GB",
+            [f"{100 * available / memory['total']:.0f}% of {gb(memory['total'])} GB total"],
+            server_level("memory_available_gb", available / GIB),
+        )
+    else:
+        memory_tile = server_tile("memory", "Memory available", None, [])
+
+    cpu, load = readings.get("cpu"), readings.get("load")
+    if cpu or load:
+        subs, level = [], None
+        if load:
+            one, five, fifteen = load["loads"]
+            cores = f" of {load['cores']}" if load.get("cores") else ""
+            subs += [f"Load {five:.2f}{cores}, 5-min average", f"15-min average {fifteen:.2f}"]
+            level = server_level("load_15m", fifteen)
+        else:
+            subs.append(f"Load {NOT_AVAILABLE}")
+        value = f"{cpu['busy_pct']:.0f}% busy" if cpu else f"Busy {NOT_AVAILABLE}"
+        if cpu:
+            subs.insert(0, "Over the last minute" if cpu["window_s"] >= 45 else "Over the last few seconds")
+        cpu_tile = server_tile("cpu", "CPU", value, subs, level)
+    else:
+        cpu_tile = server_tile("cpu", "CPU", None, [])
+
+    def disk_tile(key: str, found: dict | None, where: str) -> str:
+        if not found:
+            return server_tile(key, "Disk free", None, [])
+        return server_tile(
+            key, "Disk free", f"{gb(found['free'])} GB",
+            [f"{found['free_pct']:.0f}% free on {where}"],
+            server_level("disk_free_pct", found["free_pct"]),
+        )
+
+    uptime, restart = readings.get("uptime"), readings.get("restart")
+    if uptime is not None:
+        subs = []
+        if restart is None:
+            subs.append(f"Restart check {NOT_AVAILABLE}")
+        elif restart["needed"]:
+            # A no-break space keeps "Dec 10" on one line in the narrow tile.
+            since = f" since {manila_date(restart['since_ms']).replace(' ', chr(0xA0))}" if restart.get("since_ms") else ""
+            subs.append(f"Restart needed{since}")
+        uptime_tile = server_tile("uptime", "Uptime", server_uptime(uptime), subs)
+    else:
+        uptime_tile = server_tile("uptime", "Uptime", None, [])
+
+    box_memory = readings.get("box_memory")
+    if box_memory:
+        used_pct = 100 * box_memory["used"] / box_memory["limit"]
+        box_memory_tile = server_tile(
+            "box_memory", "Memory used", f"{gb(box_memory['used'])} of {gb(box_memory['limit'])} GB",
+            [f"{used_pct:.0f}% of its limit"],
+            server_level("box_memory_pct", used_pct),
+        )
+    else:
+        box_memory_tile = server_tile("box_memory", "Memory used", None, [])
+
+    return (
+        f'<section class="srv-row" id="server-stats" aria-label="Server stats">'
+        f'<div class="row-head"><h2 class="pnl-heading">Server stats</h2>'
+        f'<p class="row-note srv-read">{html.escape(read_line)}</p></div>'
+        '<h3 class="srv-group">Main server</h3><div class="srv-grid">'
+        + memory_tile + cpu_tile + disk_tile("disk", readings.get("disk"), "the main drive")
+        + container_tile("containers", readings.get("containers")) + uptime_tile
+        + f'</div><h3 class="srv-group">Practice box &middot; {html.escape(DRY_RUN_INSTANCE)}</h3><div class="srv-grid">'
+        + box_memory_tile + disk_tile("box_disk", readings.get("box_disk"), "its own drive")
+        + container_tile("box_containers", readings.get("box_containers"))
+        + "</div></section>"
+    )
+
+
+DASHBOARD_ROWS_CSS = """
+.dry-row, .srv-row { margin-top: 26px; }
+.row-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-bottom: 10px; }
+.row-head .pnl-heading { margin: 0; }
+.row-head .pnl-heading a { color: inherit; text-decoration: none; }
+.row-head .pnl-heading a:hover { color: var(--ink); }
+.row-head .pnl-heading a::after { content: " \\203A"; }
+.row-note { font-size: 12.5px; color: var(--muted); }
+.dry-tile { --acc: var(--mm); }
+.dry-tile .dry-state { align-self: flex-start; }
+.dry-tile .pill.bad { color: var(--bad); background: color-mix(in srgb, var(--bad) 16%, var(--card)); }
+.dry-tile .pnl-value.quiet { font-size: 15px; line-height: 1.5; color: var(--muted); }
+.dry-line { font-size: 12.5px; color: var(--soft); }
+.srv-group { margin: 14px 0 8px; font: 600 13px/1.2 system-ui, sans-serif; color: var(--soft); }
+.srv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(176px, 100%), 1fr)); gap: 12px; }
+.srv-tile {
+  --lvl: var(--line); display: flex; flex-direction: column; gap: 4px; min-width: 0;
+  padding: 12px 14px; background: var(--card); border: 1px solid var(--line);
+  border-left: 4px solid var(--lvl); border-radius: 12px; box-shadow: var(--shadow);
+}
+.srv-tile[data-level="ok"] { --lvl: var(--ok); }
+.srv-tile[data-level="watch"] { --lvl: var(--wait); }
+.srv-tile[data-level="act"] { --lvl: var(--bad); }
+.srv-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.srv-label { font-size: 13px; font-weight: 650; color: var(--ink); }
+.srv-level { flex: none; padding: 1px 8px; border-radius: 999px; font: 700 11.5px/1.5 system-ui, sans-serif; }
+.srv-level.ok { color: var(--ok); background: var(--ok-bg); }
+.srv-level.watch { color: var(--wait); background: var(--wait-bg); }
+.srv-level.act { color: var(--bad); background: color-mix(in srgb, var(--bad) 16%, var(--card)); }
+.srv-value { font: 600 20px/1.2 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); overflow-wrap: anywhere; }
+.srv-value.na { font-size: 15px; font-weight: 500; color: var(--muted); }
+.srv-sub { font-size: 12.5px; color: var(--soft); overflow-wrap: anywhere; }
+@media (max-width: 520px) {
+  .srv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .srv-tile { padding: 10px 12px; }
+  .srv-value { font-size: 18px; }
+}
+"""
+
+# Swaps in the server row each minute without reloading the page. When the page stops
+# answering for longer than SERVER_STATS_STALE_S, the row's numbers give way to not available,
+# timed by the browser's own clock so a clock that differs from the server's cannot hide it.
+SERVER_STATS_SCRIPT = """<script>
+(function () {
+  var path = %(path)s, every = %(every)d, stale = %(stale)d, lastOk = Date.now();
+  function blank() {
+    var row = document.getElementById("server-stats");
+    if (!row || row.hasAttribute("data-blank")) return;
+    row.setAttribute("data-blank", "");
+    row.querySelectorAll("[data-ss-value]").forEach(function (el) {
+      el.textContent = "not available"; el.className = "srv-value na";
+    });
+    row.querySelectorAll(".srv-level, .srv-sub").forEach(function (el) { el.remove(); });
+    row.querySelectorAll(".srv-tile").forEach(function (el) { el.setAttribute("data-level", "none"); });
+    var line = row.querySelector(".srv-read");
+    if (line) line.textContent = "The page did not answer, so these readings are not shown.";
+  }
+  setInterval(function () {
+    fetch(path, { cache: "no-store" }).then(function (answer) {
+      if (!answer.ok) throw new Error("status " + answer.status);
+      return answer.text();
+    }).then(function (markup) {
+      var row = document.getElementById("server-stats");
+      if (row) row.outerHTML = markup;
+      lastOk = Date.now();
+    }).catch(function () {
+      if (Date.now() - lastOk > stale) blank();
+    });
+  }, every);
+})();
+</script>""" % {
+    "path": json.dumps(SERVER_STATS_PATH),
+    "every": SERVER_STATS_INTERVAL_S * 1000,
+    "stale": SERVER_STATS_STALE_S * 1000,
+}
+
+
 def dashboard_body(
     rows: list[dict],
     accounts: list[dict] | None,
     problem: str = "",
     accounts_problem: str = "",
     built_at: float | None = None,
+    dry_runs: dict | None = None,
+    dry_problem: str = "",
+    dry_built_at: float | None = None,
+    server_stats: dict | None = None,
 ) -> str:
-    """Stats only: account balances, bot counts and one P&L tile per bot type."""
+    """Stats only: account balances, bot counts and one P&L tile per bot type, then the paper
+    Dry Runs row and the server row, which none of the figures above count."""
     with_data = [row for row in rows if not on_standby(row)]
     standby = [row for row in rows if on_standby(row)]
     untyped = rows_for_type(rows, UNLABELED_SLUG)
@@ -5441,6 +6094,8 @@ def dashboard_body(
             f"<span>{detail}</span>"
             '<span class="open">Open list &rsaquo;</span></a>'
         )
+    body.append(dry_runs_row(dry_runs, problem=dry_problem, built_at=dry_built_at))
+    body.append(server_stats_row(server_stats))
     return "".join(body)
 
 
@@ -5450,12 +6105,28 @@ def page(
     problem: str = "",
     accounts_problem: str = "",
     built_at: float | None = None,
+    dry_runs: dict | None = None,
+    dry_problem: str = "",
+    dry_built_at: float | None = None,
+    server_stats: dict | None = None,
 ) -> bytes:
     """Dashboard (default): stat tiles only, inside the shared shell and left rail."""
     return document(
         "Dashboard · Hummingbot",
         "dashboard",
-        dashboard_body(rows, accounts, problem=problem, accounts_problem=accounts_problem, built_at=built_at),
+        dashboard_body(
+            rows,
+            accounts,
+            problem=problem,
+            accounts_problem=accounts_problem,
+            built_at=built_at,
+            dry_runs=dry_runs,
+            dry_problem=dry_problem,
+            dry_built_at=dry_built_at,
+            server_stats=server_stats,
+        ),
+        extra_css=DASHBOARD_ROWS_CSS,
+        extra_body=SERVER_STATS_SCRIPT,
     )
 
 
@@ -6334,6 +7005,40 @@ def dry_run_transactions_table(transactions: dict) -> str:
     )
 
 
+def dry_run_open_position(state: dict | None) -> dict | None:
+    """The paper position state.json holds open, or None; one without a side or entry is none."""
+    position = state.get("position") if isinstance(state, dict) else None
+    if not position or position["entry_price"] is None or position["side"] == "":
+        return None
+    return position
+
+
+def dry_run_result(paper: dict) -> dict:
+    """Start capital, paper balance, closed trades and realized paper P&L of one read run.
+
+    The P&L is the paper balance minus Start capital, so it is after costs: each closed trade
+    moves the balance by its net P&L, fees and funding included. Runners that save no
+    balance_start_usdt move the balance only that way, so the balance less those P&Ls is where
+    it began. has_closed is False while no trade has closed, when there is no P&L to show.
+    """
+    state = paper["state"]
+    trades = paper.get("trades") if isinstance(paper.get("trades"), dict) else None
+    start, balance = state.get("start"), state.get("balance")
+    derived = start is None and balance is not None and trades is not None and trades["net"] is not None
+    if derived:
+        start = balance - trades["net"]
+    closed = paper.get("closed")
+    realized = balance - start if balance is not None and start is not None else None
+    return {
+        "start": start,
+        "start_derived": derived,
+        "balance": balance,
+        "closed": closed,
+        "realized": realized,
+        "has_closed": bool(closed) or (closed is None and realized is not None and realized != 0),
+    }
+
+
 def dry_run_card(run: dict, entry: dict, market: dict) -> str:
     """Full-width card for one paper run, in the BTC Spot Directional card's layout."""
     candles = market.get("candles") if market.get("state") == "ok" else []
@@ -6353,11 +7058,9 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
     started = paper.get("started") is not False
     read = started and paper.get("read") is True
     state = paper.get("state") if read else None
-    position = state.get("position") if state else None
+    position = dry_run_open_position(state)
     executor = state.get("executor") if state else None
     trades = paper.get("trades") if read and isinstance(paper.get("trades"), dict) else None
-    if position and (position["entry_price"] is None or position["side"] == ""):
-        position = None
 
     parts = [f'<article class="card btc-card dry-card" data-style="dry" data-run="{html.escape(run["slug"])}">']
     if not started:
@@ -6425,14 +7128,11 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
     else:
         missing = ""
 
-    start = state.get("start") if state else None
-    balance_now = state.get("balance") if state else None
-    if start is not None:
+    result = dry_run_result(paper) if state else None
+    start = result["start"] if result else None
+    if start is not None and not result["start_derived"]:
         start_value, start_note = btc_usd(start), "Paper money the run started with"
-    elif balance_now is not None and trades and trades["net"] is not None:
-        # Runners that save no balance_start_usdt only move the paper balance when a trade
-        # closes, by that trade's net P&L, so the balance less those P&Ls is where it began.
-        start = balance_now - trades["net"]
+    elif start is not None:
         start_value = btc_usd(start)
         start_note = (
             "Paper balance less the closed trades' net P&L"
@@ -6447,10 +7147,8 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
         pnl_html.append('<p class="t-mid zero">&mdash;</p>')
         pnl_html.append(f'<p class="t-sub">{html.escape(missing)}</p>')
     else:
-        balance = state.get("balance")
-        closed = paper.get("closed")
-        realized = balance - start if balance is not None and start is not None else None
-        has_closed = bool(closed) or (closed is None and realized is not None and realized != 0)
+        balance, closed = result["balance"], result["closed"]
+        realized, has_closed = result["realized"], result["has_closed"]
         if has_closed and realized is not None:
             tone = "zero" if abs(realized) < Decimal("0.005") else ("pos" if realized > 0 else "neg")
             pnl_html.append(f'<p class="t-mid {tone}">{btc_usd(realized, signed=True)}</p>')
@@ -9373,16 +10071,31 @@ def loading_page(current: str, title: str, heading: str, message: str, tabs: str
     return body.encode()
 
 
+def server_stats_snapshot() -> dict:
+    with SERVER_STATS_LOCK:
+        return {"read_ms": SERVER_STATS["read_ms"], "readings": SERVER_STATS["readings"]}
+
+
+def serve_server_stats() -> bytes:
+    """The server row alone, from the last background reading; the page swaps it in each minute."""
+    return server_stats_row(server_stats_snapshot()).encode()
+
+
 def serve_dashboard() -> bytes:
-    """Last known Dashboard HTML at once; a visit schedules both snapshots' refreshes."""
+    """Last known Dashboard HTML at once; a visit schedules the Dashboard, Accounts and Dry Runs
+    snapshots' refreshes, and the server row shows the background thread's last reading."""
     schedule_page_refresh("dashboard")
     schedule_page_refresh("accounts")
+    schedule_page_refresh("dryruns")
     with PAGE_CACHE_LOCK:
         rows = PAGE_STATE["dashboard"]["rows"]
         problem = PAGE_STATE["dashboard"]["problem"]
         built_at = PAGE_STATE["dashboard"]["built_at"]
         accounts = PAGE_STATE["accounts"]["accounts"]
         accounts_problem = PAGE_STATE["accounts"]["problem"]
+        dry_runs = PAGE_STATE["dryruns"]["runs"]
+        dry_problem = PAGE_STATE["dryruns"]["problem"]
+        dry_built_at = PAGE_STATE["dryruns"]["built_at"]
     if rows is None and not problem:
         return loading_page(
             "dashboard",
@@ -9396,6 +10109,10 @@ def serve_dashboard() -> bytes:
         problem=problem,
         accounts_problem=accounts_problem,
         built_at=built_at,
+        dry_runs=dry_runs,
+        dry_problem=dry_problem,
+        dry_built_at=dry_built_at,
+        server_stats=server_stats_snapshot(),
     )
 
 
@@ -9541,6 +10258,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in {"/", "/index.html", "/dashboard"}:
             self._send_html(serve_dashboard())
             return
+        if path == SERVER_STATS_PATH:
+            self._send_html(serve_server_stats())
+            return
         if path == "/accounts":
             self._send_html(serve_accounts())
             return
@@ -9628,9 +10348,11 @@ def url_path(target: str) -> str:
 def main() -> None:
     if HOST != "127.0.0.1":
         raise SystemExit("This page must stay on localhost.")
-    # Warm both snapshots so the first browser hit is already served from memory.
+    # Warm the Dashboard's snapshots so the first browser hit is already served from memory.
     schedule_page_refresh("dashboard", force=True)
     schedule_page_refresh("accounts", force=True)
+    schedule_page_refresh("dryruns", force=True)
+    start_server_stats_thread()
     start_notes_backup_thread()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"listening http://{HOST}:{PORT}", flush=True)
