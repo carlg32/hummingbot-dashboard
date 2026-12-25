@@ -3423,10 +3423,12 @@ DRY_RUN_NO_COIN = "No coin yet"
 
 def dry_run_card_pair(run: dict, paper: dict) -> str | None:
     """The pair a run's card shows, from its records: the open position's, else the one its
-    state names, else its newest closed trade's, else its newest event's.
+    state names, else its newest closed trade's, else its newest entry event's.
 
     A later version trades whichever coin the scanner signals, so it has none until a record
     names one; a v1 run trades SOL alone, so its pair is SOL-USDT when no record names it.
+    Other event lines are passed over: a follower writes a coin on each signal it skips, and
+    on an error, while its state still names no coin.
     """
     if paper.get("read") is True and isinstance(paper.get("state"), dict):
         state = paper["state"]
@@ -3440,7 +3442,7 @@ def dry_run_card_pair(run: dict, paper: dict) -> str | None:
             if row.get("pair"):
                 return row["pair"]
         for event in reversed(paper.get("events") or ()):
-            if event.get("pair"):
+            if event.get("kind") == "entry" and event.get("pair"):
                 return event["pair"]
     return run.get("pair")
 
@@ -9027,8 +9029,9 @@ def dry_run_price_block(latest: dict | None, price: Decimal | None, coin: str | 
     label = f"{html.escape(coin)} price now" if coin else "Price now"
     parts = ['<div class="btc-price">', f'<span class="btc-now-label">{label}</span>']
     if latest is None or price is None:
+        note = "Price unavailable right now" if coin else "No price until the run names a coin"
         parts.append('<strong class="btc-now-price none">&mdash;</strong>')
-        parts.append('<span class="btc-now-change zero">Price unavailable right now</span>')
+        parts.append(f'<span class="btc-now-change zero">{note}</span>')
         parts.append("</div>")
         return "".join(parts)
     parts.append(f'<strong class="btc-now-price">{run_usd(price)}</strong>')

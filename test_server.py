@@ -7914,22 +7914,51 @@ def scanner_live_files(
     return {name: raw for name, raw in files.items() if raw is not None}
 
 
-# Follow-up captain's ask: a v2 follower run trades whichever coin the scanner signals. None
-# runs yet and its code is not written, so its records are taken to be a v1 runner's files with
-# the pair each record is for. This one holds the scanner v1's own Squeeze Breakout trades of
-# Dec 25 as a follower that took both signals would write them: the SKYAI trade it closed
+# Follow-up captain's ask: a v2 follower run trades whichever coin the scanner signals. Its
+# records are a v1 runner's files with the coin added, as the v2 followers in the practice box
+# wrote them on Dec 25: state.json names the coin at its top ("coin", null before the first
+# signal), each trades.jsonl row its coin and pair, and Kalman SuperTrend's follower each event
+# line its coin. This one holds the scanner v1's own Squeeze Breakout trades of Dec 25 as a
+# follower that took both signals would write them: the SKYAI trade it closed
 # (SCANNER_SKYAI_TRADE, whole) and its open 1000PEPE buy (SCANNER_LIVE_STATE's
 # squeeze-breakout:1000PEPE, whose shape is a v1 run's state.json), at the balance the close left.
 FOLLOWER_PAIR = "1000PEPE-USDT"
 _follower_state = json.loads(SCANNER_LIVE_STATE)["pairs"]["squeeze-breakout:1000PEPE"]
-_follower_state["open_position"]["pair"] = FOLLOWER_PAIR
+_follower_state["coin"] = "1000PEPE"
 _follower_state["virtual_balance_usdt"] = json.loads(SCANNER_SKYAI_TRADE)["virtual_balance_after_usdt"]
 FOLLOWER_STATE = json.dumps(_follower_state).encode()
-# A v1 runner's start line, and the entry line it writes as it opens each position.
+# A v1 runner's start line, and the entry line it writes as it opens each position, with the coin
+# the Kalman SuperTrend follower adds to each line once it holds one.
 FOLLOWER_EVENTS = (
     b'{"bar_ts": 1798180828.5121179, "kind": "start"}\n'
-    b'{"bar_ts": 1798185618.505877, "kind": "entry", "pair": "SKYAI-USDT", "price": "0.0732100", "side": "SELL"}\n'
-    b'{"bar_ts": 1798196408.5398066, "kind": "entry", "pair": "1000PEPE-USDT", "price": "0.0040612", "side": "BUY"}\n'
+    b'{"bar_ts": 1798185618.505877, "coin": "SKYAI", "kind": "entry", "price": "0.0732100", "side": "SELL"}\n'
+    b'{"bar_ts": 1798196408.5398066, "coin": "1000PEPE", "kind": "entry", "price": "0.0040612", "side": "BUY"}\n'
+)
+# The Kalman SuperTrend v2 follower's state.json and events.jsonl as read in the practice box at
+# 9:17 PM Manila on Dec 25, before its first signal, so its state's coin is null.
+KALMAN_V2_STATE = (
+    b'{"coin": null, "controller": {"_last_bar_ts": null, "_started_at": null, "executor_failed": false, '
+    b'"loss_bound_crossed_at": null, "pending": null, "realized_quote": "0", "trade": null}, '
+    b'"deadline": 1798809186.0, "executor": null, "first_started_at": 1798204393.4637713, "handled": {}, '
+    b'"hashes": {"conf_perp_dir_kalman_supertrend_sol.yml": '
+    b'"0a36031c9ff0698ff4c24bfd6f87e126d7e4d9cacab04121c2341b3ea789f9eb", '
+    b'"config_kalman-supertrend_v2.yml": "0c56a4efc079da4242656cad85a35c744b7dab19cfe95838b399d939f037b555", '
+    b'"dry_run_engine_kalman_supertrend.py": "fb42ceb31b80c3585e3791f1e67d5d3c9e9d4aa48665798cf3b7514ecfa54871", '
+    b'"dry_run_sim_kalman_supertrend.py": "27303c3a957e048c87e570e1ab17574c2dd56847b6913ca8028f18cad35f2ce4", '
+    b'"follower_paper.py": "36167bcfb4f50dbb7f343eca0175899028ea27688852fe792a4b058d93b55795", '
+    b'"perp_dir_kalman_supertrend.py": "a95d782ed49c12b9b178a8700039d7c66bf53487083ae2b23d219be8f76ca3b0", '
+    b'"run_dry.py": "cc94799c6264dd9d570dae9aa024fe5cb0b31a99a2f84e93cb0bd17ede30d907", '
+    b'"run_follower.py": "decf5413ed45b4e2f31f4da9342f73869142467dbd7ba09ceb1c12e2f873d2d9"}, '
+    b'"history_start": null, "last_tick_ts": 1798204679.0717978, "open_position": null, "reversing": null, '
+    b'"state_schema": 1, "virtual_balance_usdt": "100"}'
+)
+KALMAN_V2_EVENTS = b'{"bar_ts": 1798204393.4637713, "deadline": 1798809186.0, "kind": "start"}\n'
+# The line that follower's record() writes for a signal it skips, here for the scanner v1's INIT
+# signal of Dec 25, 8:00 PM Manila, which the Chop or Expansion filter held back. The coin is the
+# signal's: the run never traded INIT.
+KALMAN_V2_SKIPPED = (
+    b'{"action": "skipped", "bar_ts": 1798200000.0, "coin": "INIT", "kind": "scanner_signal", '
+    b'"reason": "the Chop or Expansion filter was on and there was no trade to reverse", "side": "long"}\n'
 )
 FOLLOWER_FILES = {"state.json": FOLLOWER_STATE, "events.jsonl": FOLLOWER_EVENTS, "trades.jsonl": SCANNER_SKYAI_TRADE}
 # Its container, hb-squeeze-breakout-v2 as the captain named it: v1's Docker answers, with the
@@ -9411,7 +9440,7 @@ class DryRunVersionsTest(unittest.TestCase):
         self.assertEqual(btc_text(parse_btc(v1), "span", cls="pair"), ["SOL-USDT"])
         self.assertEqual(section_text(v1, "Position"), "Position · paper No open position")
 
-        # The coin is the open position's, from the run's records, with its own daily candles.
+        # The coin is the one its state names, with its own daily candles.
         self.assertEqual(btc_text(parse_btc(v2), "span", cls="pair"), [FOLLOWER_PAIR])
         self.assertEqual(sorted(self.klines.symbols()), ["1000PEPEUSDT", "SOLUSDT"])
         self.assertIn('aria-label="1000PEPE-USDT daily chart"', v2)
@@ -9471,14 +9500,15 @@ class DryRunVersionsTest(unittest.TestCase):
             self.assertEqual(self.klines.symbols(), ["SOLUSDT"])
 
     def test_a_v2_run_whose_records_name_no_coin_yet_says_so(self):
-        waiting = scanner_edit(FOLLOWER_STATE, lambda body: body.update(open_position=None))
-        page = server.dry_run_page(
-            "squeeze-breakout", self.snapshot(self.box(squeeze_breakout={"state.json": waiting}))
-        )
-        v2 = self.own_cards(page)[0]
+        # A signal the run skipped names a coin it never traded, so the card does not take it.
+        events = KALMAN_V2_EVENTS + KALMAN_V2_SKIPPED
+        box = self.box(kalman_supertrend={"state.json": KALMAN_V2_STATE, "events.jsonl": events})
+        v2 = self.own_cards(server.dry_run_page("kalman-supertrend", self.snapshot(box)))[0]
+        self.assertIn('data-run="kalman-supertrend" data-version="v2">', v2)
         self.assertEqual(btc_text(parse_btc(v2), "span", cls="pair"), ["No coin yet"])
-        self.assertIn("Price now — Price unavailable right now", visible_text(v2))
+        self.assertIn("Price now — No price until the run names a coin", visible_text(v2))
         self.assertIn("No chart until the run names a coin", visible_text(v2))
+        self.assertNotIn("INIT", visible_text(v2))
         self.assertNotIn("SOL", visible_text(v2))
         self.assertEqual(self.klines.symbols(), ["SOLUSDT"])
 
