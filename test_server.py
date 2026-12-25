@@ -217,6 +217,9 @@ def setUpModule():
         tracker_patcher = mock.patch.object(server, name, Path(_RUNS_FOLDER.name) / f"none-{name}")
         tracker_patcher.start()
         unittest.addModuleCleanup(tracker_patcher.stop)
+    scanner_patcher = mock.patch.object(server, "SPOT_SCANNER_FILE", Path(_RUNS_FOLDER.name) / "none-corridors.json")
+    scanner_patcher.start()
+    unittest.addModuleCleanup(scanner_patcher.stop)
     unittest.addModuleCleanup(_RUNS_FOLDER.cleanup)
 
 
@@ -5544,6 +5547,312 @@ class SpotXemmRunsTest(unittest.TestCase):
                 self.assertIn(".runs-link { flex-wrap: wrap; margin: 10px 0 24px; }", spot)
                 self.assertNotIn("/spot-xemm/runs", perps)
                 self.assertNotIn('class="unlabeled-strip runs-link"', perps)
+
+
+# Nine corridors copied unchanged from the scanner's corridors.json of Dec 25, 12:32 PM Manila, with
+# its settings, fees and stats. The leads are not in edge order here, so sorting is tested.
+SPOT_SCANNER_JSON = """\
+{
+ "asof": "2026-12-25T04:32:59Z",
+ "settings": {"clip_usd": 12.0, "lead_min_net_bps": 5.0, "required_edge_bps": 120.0, "target_edge_bps": 140.0, "spread_rule": "max(5.0 bp, 0.5 x net at clip)", "capacity_floor_bps": 0.0, "cycle_seconds": 120.0, "volume_check": true},
+ "fees": {"binance_spot": {"maker_bps": 10.0, "taker_bps": 10.0, "status": "MEASURED"}, "bybit_spot": {"maker_bps": 10.0, "taker_bps": 10.0, "status": "BASE_TIER"}, "okx_spot": {"maker_bps": 8.0, "taker_bps": 10.0, "status": "BASE_TIER"}, "gate_io_spot": {"maker_bps": 20.0, "taker_bps": 20.0, "status": "BASE_TIER"}, "kucoin_spot": {"maker_bps": 10.0, "taker_bps": 10.0, "status": "BASE_TIER"}, "bitget_spot": {"maker_bps": 10.0, "taker_bps": 10.0, "status": "BASE_TIER"}, "backpack_spot": {"maker_bps": 2.0, "taker_bps": 10.0, "status": "BASE_TIER"}, "hyperliquid_spot": {"maker_bps": 4.0, "taker_bps": 7.0, "status": "MEASURED"}},
+ "stats": {"cycle": 52, "ts": 1798173179.1358805, "venues_ok": ["binance_spot", "bybit_spot", "okx_spot", "gate_io_spot", "bitget_spot", "backpack_spot", "hyperliquid_spot"], "venues_failed": {}, "usdc_usdt_mid": 1.000425, "assets_on_2plus_venues": 651, "corridors_screened": 8494, "corridors_net_above_min_at_top": 259, "candidates": 46, "books_needed": 48, "books_fetched": 48, "measured": 46, "leads": 16, "seconds_discovery": 0.5, "seconds_total": 8.8},
+ "corridors": [
+  {"key": "LUNC:gate_io_spot:bitget_spot:sell", "base": "LUNC", "side": "sell", "maker": "gate_io_spot", "taker": "bitget_spot", "maker_symbol": "LUNC_USDT", "taker_symbol": "LUNCUSDT", "maker_quote": "USDT", "taker_quote": "USDT", "screen_net_bps": 135.953, "net_top_bps": 141.215, "net_at_clip_bps": 141.215, "gross_top_bps": 171.215, "hedge_slip_bps": 0.0, "capacity_usd": 21876.523, "capacity_open": true, "maker_spread_bps": 32.154, "spread_cap_bps": 70.607, "maker_top_usd": 39.997, "hedge_top_usd": 898.785, "maker_vol_usd": 28469.492, "taker_vol_usd": 56695.0, "maker_fee_bps": 20.0, "taker_fee_bps": 10.0, "mid_gap_bps": 166.122, "est_daily_usd": 2.01, "volume_check": "no_prints", "volume_share_at_quote": null, "below_min": [], "flags": [], "blockers": [], "lead": true, "persist": {"coverage_hours": 24, "hours_in_profit": 24, "hours_lead": 14, "share": 1.0, "lead_share": 0.5833333333333334, "avg_pos_net_bps": 115.89716681003841, "cycles": 701, "hit_rate": 0.019971469329529243, "dip_share": 0.0, "worst_net_bps": 80.81081081081021}, "measured_ts": 1798173187.674, "buffer_bps": 21.215, "strategy_ready": true},
+  {"key": "ONE:okx_spot:gate_io_spot:sell", "base": "ONE", "side": "sell", "maker": "okx_spot", "taker": "gate_io_spot", "maker_symbol": "ONE-USDT", "taker_symbol": "ONE_USDT", "maker_quote": "USDT", "taker_quote": "USDT", "screen_net_bps": 82.988, "net_top_bps": 82.988, "net_at_clip_bps": 82.988, "gross_top_bps": 110.988, "hedge_slip_bps": 0.0, "capacity_usd": 565.674, "capacity_open": false, "maker_spread_bps": 22.222, "spread_cap_bps": 41.494, "maker_top_usd": 296.35, "hedge_top_usd": 27.225, "maker_vol_usd": 66669.682, "taker_vol_usd": 58488.998, "maker_fee_bps": 8.0, "taker_fee_bps": 20.0, "mid_gap_bps": 107.249, "est_daily_usd": 2.766, "volume_check": "not_checked", "volume_share_at_quote": null, "below_min": [], "flags": [], "blockers": [], "lead": true, "persist": {"coverage_hours": 24, "hours_in_profit": 24, "hours_lead": 13, "share": 1.0, "lead_share": 0.5416666666666666, "avg_pos_net_bps": 106.99112274174703, "cycles": 701, "hit_rate": 0.03566333808844508, "dip_share": 0.0, "worst_net_bps": 48.8374164810691}, "measured_ts": 1798173187.674, "buffer_bps": -37.012, "strategy_ready": false},
+  {"key": "GALA:binance_spot:bybit_spot:sell", "base": "GALA", "side": "sell", "maker": "binance_spot", "taker": "bybit_spot", "maker_symbol": "GALAUSDT", "taker_symbol": "GALAUSDT", "maker_quote": "USDT", "taker_quote": "USDT", "screen_net_bps": 151.674, "net_top_bps": 151.674, "net_at_clip_bps": 151.674, "gross_top_bps": 171.674, "hedge_slip_bps": 0.0, "capacity_usd": 7481.06, "capacity_open": true, "maker_spread_bps": 10.735, "spread_cap_bps": 75.837, "maker_top_usd": 809.567, "hedge_top_usd": 142.231, "maker_vol_usd": 6267415.718, "taker_vol_usd": 805770.556, "maker_fee_bps": 10.0, "taker_fee_bps": 10.0, "mid_gap_bps": 180.328, "est_daily_usd": 475.301, "volume_check": "ok", "volume_share_at_quote": 0.951, "below_min": [], "flags": [], "blockers": [], "lead": true, "persist": {"coverage_hours": 24, "hours_in_profit": 16, "hours_lead": 10, "share": 0.6666666666666666, "lead_share": 0.4166666666666667, "avg_pos_net_bps": 67.08116976773978, "cycles": 701, "hit_rate": 0.2810271041369472, "dip_share": 0.3195435092724679, "worst_net_bps": -8.165680473372495}, "measured_ts": 1798173187.673, "buffer_bps": 31.674, "strategy_ready": true},
+  {"key": "LUNC:bybit_spot:bitget_spot:sell", "base": "LUNC", "side": "sell", "maker": "bybit_spot", "taker": "bitget_spot", "maker_symbol": "LUNCUSDT", "taker_symbol": "LUNCUSDT", "maker_quote": "USDT", "taker_quote": "USDT", "screen_net_bps": 103.656, "net_top_bps": 103.656, "net_at_clip_bps": 103.656, "gross_top_bps": 123.656, "hedge_slip_bps": 0.0, "capacity_usd": 21771.179, "capacity_open": true, "maker_spread_bps": 10.758, "spread_cap_bps": 51.828, "maker_top_usd": 680.091, "hedge_top_usd": 898.785, "maker_vol_usd": 34513.778, "taker_vol_usd": 56695.0, "maker_fee_bps": 10.0, "taker_fee_bps": 10.0, "mid_gap_bps": 125.272, "est_daily_usd": 1.789, "volume_check": "not_checked", "volume_share_at_quote": null, "below_min": [], "flags": [], "blockers": [], "lead": true, "persist": {"coverage_hours": 24, "hours_in_profit": 24, "hours_lead": 4, "share": 1.0, "lead_share": 0.16666666666666666, "avg_pos_net_bps": 104.33821569415248, "cycles": 701, "hit_rate": 0.0, "dip_share": 0.0, "worst_net_bps": 75.49795361528014}, "measured_ts": 1798173187.674, "buffer_bps": -16.344, "strategy_ready": false},
+  {"key": "SOL:backpack_spot:hyperliquid_spot:sell", "base": "SOL", "side": "sell", "maker": "backpack_spot", "taker": "hyperliquid_spot", "maker_symbol": "SOL_USDC", "taker_symbol": "@156", "maker_quote": "USDC", "taker_quote": "USDC", "screen_net_bps": -6.482, "net_top_bps": -6.563, "net_at_clip_bps": -6.563, "gross_top_bps": 2.437, "hedge_slip_bps": 0.0, "capacity_usd": 0.0, "capacity_open": false, "maker_spread_bps": 1.625, "spread_cap_bps": 5.0, "maker_top_usd": 26614.46, "hedge_top_usd": 45.932, "maker_vol_usd": 454632.345, "taker_vol_usd": 2712584.798, "maker_fee_bps": 2.0, "taker_fee_bps": 7.0, "mid_gap_bps": 2.519, "est_daily_usd": 0.0, "volume_check": "not_checked", "volume_share_at_quote": null, "below_min": [], "flags": [], "blockers": ["net<5bp"], "lead": false, "persist": {"coverage_hours": 24, "hours_in_profit": 0, "hours_lead": 0, "share": 0.0, "lead_share": 0.0, "avg_pos_net_bps": 4.16586321240241, "cycles": 701, "hit_rate": 0.0, "dip_share": 0.9243937232524965, "worst_net_bps": -14.984150088953985}, "measured_ts": 1798173187.675, "buffer_bps": -126.563, "strategy_ready": false},
+  {"key": "BASED:hyperliquid_spot:okx_spot:buy", "base": "BASED", "side": "buy", "maker": "hyperliquid_spot", "taker": "okx_spot", "maker_symbol": "@305", "taker_symbol": "BASED-USDT", "maker_quote": "USDC", "taker_quote": "USDT", "screen_net_bps": -4.285, "net_top_bps": 14.482, "net_at_clip_bps": 14.482, "gross_top_bps": 28.482, "hedge_slip_bps": 0.0, "capacity_usd": 2281.803, "capacity_open": false, "maker_spread_bps": 37.427, "spread_cap_bps": 7.241, "maker_top_usd": 32.631, "hedge_top_usd": 104.261, "maker_vol_usd": 25475.58, "taker_vol_usd": 182154.009, "maker_fee_bps": 4.0, "taker_fee_bps": 10.0, "mid_gap_bps": 14.106, "est_daily_usd": 0.184, "volume_check": "not_checked", "volume_share_at_quote": null, "below_min": [], "flags": ["cross_quote", "spread_too_wide"], "blockers": ["flag:cross_quote", "flag:spread_too_wide"], "lead": false, "persist": {"coverage_hours": 24, "hours_in_profit": 1, "hours_lead": 0, "share": 0.041666666666666664, "lead_share": 0.0, "avg_pos_net_bps": 3.169614773160896, "cycles": 701, "hit_rate": 0.0, "dip_share": 0.905848787446505, "worst_net_bps": -14.758400867489847}, "measured_ts": 1798173187.674, "buffer_bps": -105.518, "strategy_ready": false},
+  {"key": "LUNC:gate_io_spot:binance_spot:sell", "base": "LUNC", "side": "sell", "maker": "gate_io_spot", "taker": "binance_spot", "maker_symbol": "LUNC_USDT", "taker_symbol": "LUNCUSDT", "maker_quote": "USDT", "taker_quote": "USDT", "screen_net_bps": 149.336, "net_top_bps": 154.591, "net_at_clip_bps": 153.267, "gross_top_bps": 184.591, "hedge_slip_bps": 1.349, "capacity_usd": 18596.393, "capacity_open": true, "maker_spread_bps": 32.154, "spread_cap_bps": 76.633, "maker_top_usd": 39.997, "hedge_top_usd": 5.95, "maker_vol_usd": 28469.492, "taker_vol_usd": 702131.423, "maker_fee_bps": 20.0, "taker_fee_bps": 10.0, "mid_gap_bps": 178.596, "est_daily_usd": 2.182, "volume_check": "no_prints", "volume_share_at_quote": null, "below_min": [], "flags": [], "blockers": ["hedge_top<24usd"], "lead": false, "persist": {"coverage_hours": 24, "hours_in_profit": 24, "hours_lead": 7, "share": 1.0, "lead_share": 0.2916666666666667, "avg_pos_net_bps": 126.6368385000935, "cycles": 701, "hit_rate": 0.21825962910128388, "dip_share": 0.0014265335235378318, "worst_net_bps": 91.62162162162092}, "measured_ts": 1798173187.673, "buffer_bps": 33.267, "strategy_ready": true},
+  {"key": "BNB:backpack_spot:bybit_spot:sell", "base": "BNB", "side": "sell", "maker": "backpack_spot", "taker": "bybit_spot", "maker_symbol": "BNB_USDC", "taker_symbol": "BNBUSDT", "maker_quote": "USDC", "taker_quote": "USDT", "screen_net_bps": -6.462, "net_top_bps": -7.537, "net_at_clip_bps": -7.694, "gross_top_bps": 4.463, "hedge_slip_bps": 0.157, "capacity_usd": 0.0, "capacity_open": false, "maker_spread_bps": 0.215, "spread_cap_bps": 5.0, "maker_top_usd": 6454.707, "hedge_top_usd": 9.068, "maker_vol_usd": 53358.552, "taker_vol_usd": 5289000.124, "maker_fee_bps": 2.0, "taker_fee_bps": 10.0, "mid_gap_bps": 5.648, "est_daily_usd": 0.0, "volume_check": "not_checked", "volume_share_at_quote": null, "below_min": [], "flags": ["cross_quote"], "blockers": ["flag:cross_quote", "net<5bp", "hedge_top<24usd"], "lead": false, "persist": {"coverage_hours": 24, "hours_in_profit": 0, "hours_lead": 0, "share": 0.0, "lead_share": 0.0, "avg_pos_net_bps": 4.941618733300545, "cycles": 701, "hit_rate": 0.0, "dip_share": 0.9771754636233951, "worst_net_bps": -14.99609046341462}, "measured_ts": 1798173187.675, "buffer_bps": -127.694, "strategy_ready": false},
+  {"key": "CLEAR:bitget_spot:bybit_spot:sell", "base": "CLEAR", "side": "sell", "maker": "bitget_spot", "taker": "bybit_spot", "maker_symbol": "CLEARUSDT", "taker_symbol": "CLEARUSDT", "maker_quote": "USDT", "taker_quote": "USDT", "screen_net_bps": 40.56, "net_top_bps": 48.079, "net_at_clip_bps": 48.079, "gross_top_bps": 68.079, "hedge_slip_bps": 0.0, "capacity_usd": 849.214, "capacity_open": false, "maker_spread_bps": 22.719, "spread_cap_bps": 24.039, "maker_top_usd": 21.605, "hedge_top_usd": 48.005, "maker_vol_usd": 31523.66, "taker_vol_usd": 80805.142, "maker_fee_bps": 10.0, "taker_fee_bps": 10.0, "mid_gap_bps": 57.143, "est_daily_usd": 0.758, "volume_check": "not_checked", "volume_share_at_quote": null, "below_min": [], "flags": [], "blockers": ["maker_top<24usd"], "lead": false, "persist": {"coverage_hours": 24, "hours_in_profit": 13, "hours_lead": 0, "share": 0.5416666666666666, "lead_share": 0.0, "avg_pos_net_bps": 18.275331084881888, "cycles": 701, "hit_rate": 0.0, "dip_share": 0.5135520684736091, "worst_net_bps": -12.619926199262293}, "measured_ts": 1798173187.674, "buffer_bps": -71.921, "strategy_ready": false}
+ ]
+}
+"""
+SPOT_SCANNER_ASOF = datetime(2026, 12, 25, 4, 32, 59, tzinfo=timezone.utc)
+SPOT_SCANNER_LEAD_ROWS = [
+    ["GALA", "Sell", "Binance → Bybit", "151.7 bp", "Clears 31.7 bp above", "$7,481+", "10.7 bp",
+     "$6.3M", "16 of 24", "OK"],
+    ["LUNC", "Sell", "Gate → Bitget", "141.2 bp", "Clears 21.2 bp above", "$21,877+", "32.2 bp",
+     "$28.5K", "24 of 24", "No trades in the sample"],
+    ["LUNC", "Sell", "Bybit → Bitget", "103.7 bp", "Does not clear 16.3 bp below", "$21,771+", "10.8 bp",
+     "$34.5K", "24 of 24", "Not checked"],
+    ["ONE", "Sell", "OKX → Gate", "83.0 bp", "Does not clear 37.0 bp below", "$566", "22.2 bp",
+     "$66.7K", "24 of 24", "Not checked"],
+]
+
+
+class SpotScannerTableParser(HTMLParser):
+    """Each row's cell texts and data-clears of one table by class; list items join with " | "."""
+
+    def __init__(self, table_class):
+        super().__init__()
+        self.table_class = table_class
+        self.inside = False
+        self.rows, self.marks = [], []
+        self.cell = None
+        self.items = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "table" and self.table_class in (attrs.get("class") or "").split():
+            self.inside = True
+        elif self.inside and tag == "tr":
+            self.rows.append([])
+            self.marks.append(attrs.get("data-clears"))
+        elif self.inside and tag in {"th", "td"}:
+            self.cell, self.items = [], []
+        elif self.cell is not None and tag == "li":
+            self.items.append([])
+
+    def handle_endtag(self, tag):
+        if tag == "table":
+            self.inside = False
+        elif self.cell is not None and tag in {"th", "td"}:
+            parts = self.items or [self.cell]
+            self.rows[-1].append(" | ".join(clean("".join(part)) for part in parts))
+            self.cell = None
+
+    def handle_data(self, data):
+        if self.cell is not None:
+            self.cell.append(data)
+            if self.items:
+                self.items[-1].append(data)
+
+
+def spot_scanner_table(page, table_class):
+    parser = SpotScannerTableParser(table_class)
+    parser.feed(page.decode() if isinstance(page, bytes) else page)
+    columns, *rows = parser.rows
+    return columns, rows, parser.marks[1:]
+
+
+class SpotXemmScannerTest(unittest.TestCase):
+    """The owner's ask: a Scanner strip above Profit and leftovers on Spot XEMM, with the scanner's
+    state, last check and routes clearing the required edge, and a read-only /spot-xemm/scanner
+    page built from the Spot XEMM scanner's corridors.json alone."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.path = self.folder / "corridors.json"
+        patcher = mock.patch.object(server, "SPOT_SCANNER_FILE", self.path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.at(SPOT_SCANNER_ASOF + timedelta(minutes=2, seconds=1))
+
+    def at(self, moment):
+        patcher = mock.patch.object(server, "spot_scanner_clock", return_value=moment)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write(self, text=SPOT_SCANNER_JSON):
+        self.path.write_bytes(text.encode("utf-8") if isinstance(text, str) else text)
+
+    def write_changed(self, change):
+        body = json.loads(SPOT_SCANNER_JSON)
+        change(body)
+        self.write(json.dumps(body))
+
+    def page(self):
+        sent = []
+        direct_handler(server.SPOT_SCANNER_PATH, sent.append).do_GET()
+        return sent[0].decode()
+
+    def spot_xemm(self, inventory=None):
+        state = {"dashboard": {"rows": [make_row("hb1", style="Spot XEMM", script="run.yml")], "problem": "", "built_at": None}}
+        with mock.patch.object(server, "PAGE_STATE", state), mock.patch.object(
+            server, "schedule_page_refresh"
+        ), mock.patch.object(server, "load_inventory", return_value=inventory):
+            return server.serve_type("spot-xemm").decode(), server.serve_type("perps-xemm").decode()
+
+    def strip_text(self, page):
+        start = page.index('<a class="unlabeled-strip sx-link"')
+        return visible_text(page[start:page.index("</a>", start)])
+
+    def test_strip_sits_directly_above_profit_and_leftovers_with_the_live_summary(self):
+        self.write()
+        inventory = server.parse_inventory(tracker_file())
+        inventory["history"] = []
+        for available, after in (
+            (inventory, '<section aria-label="Profit and leftovers">'),
+            (None, '<a class="unlabeled-strip leftover-link"'),
+        ):
+            with self.subTest(leftovers=available is not None):
+                spot, perps = self.spot_xemm(available)
+                self.assertEqual(
+                    self.strip_text(spot),
+                    "Spot XEMM scanner · Running · last check Dec 25, 12:32 PM, 2 min ago · "
+                    "2 routes clear the 120 bp required edge now Scanner ›",
+                )
+                self.assertIn('href="/spot-xemm/scanner"', spot)
+                strip_end = spot.index("</a>", spot.index('<a class="unlabeled-strip sx-link"'))
+                self.assertEqual(spot.index(after), strip_end + len("</a>"))
+                self.assertNotIn("/spot-xemm/scanner", perps)
+
+    def test_strip_still_shows_the_link_with_not_available_when_the_file_cannot_be_read(self):
+        cases = {
+            "missing": lambda: None,
+            "half-written": lambda: self.write(SPOT_SCANNER_JSON.encode()[: len(SPOT_SCANNER_JSON) // 2]),
+            "without required edge": lambda: self.write_changed(lambda body: body["settings"].pop("required_edge_bps")),
+        }
+        for name, make in cases.items():
+            with self.subTest(name):
+                self.path.unlink(missing_ok=True)
+                make()
+                spot, _perps = self.spot_xemm()
+                self.assertEqual(self.strip_text(spot), "Spot XEMM scanner · not available Scanner ›")
+                self.assertIn('<a class="unlabeled-strip sx-link" href="/spot-xemm/scanner">', spot)
+
+    def test_a_check_older_than_10_minutes_reads_data_too_old(self):
+        self.write()
+        self.at(SPOT_SCANNER_ASOF + timedelta(minutes=10))
+        spot, _perps = self.spot_xemm()
+        self.assertIn("Running · last check Dec 25, 12:32 PM, 10 min ago", self.strip_text(spot))
+        self.assertIn('<dd class="ok">Running</dd>', self.page())
+
+        self.at(SPOT_SCANNER_ASOF + timedelta(minutes=10, seconds=1))
+        spot, _perps = self.spot_xemm()
+        self.assertEqual(
+            self.strip_text(spot),
+            "Spot XEMM scanner · Data too old · last check Dec 25, 12:32 PM, 10 min ago · "
+            "2 routes cleared the 120 bp required edge then Scanner ›",
+        )
+        page = self.page()
+        self.assertIn('<dd class="bad">Data too old</dd>', page)
+        self.assertIn(
+            "Data too old: the last check was 10 min ago, more than 10 minutes. The scanner writes about "
+            "every 2 minutes, so it may have stopped. Everything below is from that check.",
+            visible_text(page),
+        )
+
+    def test_status_line_has_state_check_time_and_the_scanner_counts(self):
+        self.write()
+        status = section_text(self.page(), "Scanner status")
+        self.assertIn(
+            "State Running Last check 12:32 PM Dec 25, 2 min ago Coins compared 651 on two or more exchanges "
+            "Routes screened 8,494 on price alone Routes measured 46 against the order books "
+            "Pass every rule 4 Clear the required edge 2 and pass every rule",
+            status,
+        )
+
+    def test_routes_that_pass_every_rule_are_listed_best_edge_first(self):
+        self.write()
+        columns, rows, marks = spot_scanner_table(self.page(), "sx-leads")
+        self.assertEqual(
+            columns,
+            ["Coin", "Side", "Maker → hedge", "Edge after fees", "Vs required edge", "Largest order",
+             "Maker spread", "24 h volume", "Hours in profit", "Volume check"],
+        )
+        self.assertEqual(rows, SPOT_SCANNER_LEAD_ROWS)
+        self.assertEqual(marks, ["yes", "yes", "no", "no"])
+        page = self.page()
+        self.assertEqual(page.count('<span class="sx-mark yes">Clears</span>'), 2)
+        self.assertEqual(page.count('<span class="sx-mark no">Does not clear</span>'), 2)
+        self.assertIn("4 routes, best edge after fees first", visible_text(page))
+
+    def test_required_edge_comes_from_the_scanner_settings(self):
+        self.write_changed(lambda body: body["settings"].update(required_edge_bps=140.0))
+        page = self.page()
+        _columns, rows, _marks = spot_scanner_table(page, "sx-leads")
+        self.assertEqual(
+            [row[4] for row in rows],
+            ["Clears 11.7 bp above", "Clears 1.2 bp above", "Does not clear 36.3 bp below",
+             "Does not clear 57.0 bp below"],
+        )
+        self.assertIn("The required edge, 140 bp (1.4%), comes from the scanner's own settings.", visible_text(page))
+        spot, _perps = self.spot_xemm()
+        self.assertIn("2 routes clear the 140 bp required edge now", self.strip_text(spot))
+
+    def test_measured_routes_that_did_not_pass_sit_in_a_closed_section_with_plain_reasons(self):
+        self.write()
+        page = self.page()
+        self.assertIn('<details class="sx-failed"><summary>Measured but did not pass: 5</summary>', page)
+        columns, rows, _marks = spot_scanner_table(page, "sx-fails")
+        self.assertEqual(columns, ["Coin", "Side", "Maker → hedge", "Edge after fees", "Why it did not pass"])
+        self.assertEqual(
+            rows,
+            [
+                ["LUNC", "Sell", "Gate → Binance", "153.3 bp", "Hedge exchange has under $24 at its best price"],
+                ["CLEAR", "Sell", "Bitget → Bybit", "48.1 bp", "Maker exchange has under $24 at its best price"],
+                ["BASED", "Buy", "Hyperliquid → OKX", "14.5 bp",
+                 "Priced in USDC on Hyperliquid and USDT on OKX | "
+                 "Maker spread 37.4 bp is wider than the 7.2 bp the spread rule allows"],
+                ["SOL", "Sell", "Backpack → Hyperliquid", "−6.6 bp", "Edge after fees under 5 bp"],
+                ["BNB", "Sell", "Backpack → Bybit", "−7.7 bp",
+                 "Priced in USDC on Backpack and USDT on Bybit | Edge after fees under 5 bp | "
+                 "Hedge exchange has under $24 at its best price"],
+            ],
+        )
+
+    def test_page_explains_bp_once_ends_with_the_line_and_leaves_out_est_per_day_and_paths(self):
+        self.write()
+        page = self.page()
+        text = visible_text(page)
+        self.assertEqual(text.count("100 bp = 1%"), 1)
+        self.assertTrue(text.endswith("These are price gaps after fees at the time of the check, not trades or profit."))
+        # GALA's est_daily_usd in the fixture is 475.301.
+        self.assertNotIn("475", page)
+        self.assertNotIn("Est", text)
+        self.assertNotIn(str(self.folder), page)
+        self.assertNotIn("corridors.json", page)
+
+    def test_page_says_in_plain_words_why_the_file_was_not_shown(self):
+        cases = {
+            "missing": (lambda: None, "The scanner's file is not there, so there is nothing to show yet."),
+            "half-written": (
+                lambda: self.write(SPOT_SCANNER_JSON.encode()[: len(SPOT_SCANNER_JSON) // 2]),
+                "The scanner's file was half-written or damaged when the page read it. The scanner writes "
+                "a new one about every 2 minutes, and this page reloads by itself.",
+            ),
+            "empty": (
+                lambda: self.write(b""),
+                "The scanner's file was half-written or damaged when the page read it.",
+            ),
+            "too large": (
+                self.write,
+                "The scanner's file is larger than the 2 MB this page reads, so it was not read.",
+            ),
+            "without check time": (
+                lambda: self.write_changed(lambda body: body.pop("asof")),
+                "The scanner's file has no check time, required edge or list of routes, so nothing is shown.",
+            ),
+            "not a file": (
+                lambda: self.path.mkdir(),
+                "The page could not open the scanner's file.",
+            ),
+        }
+        for name, (make, message) in cases.items():
+            with self.subTest(name):
+                if self.path.is_dir():
+                    self.path.rmdir()
+                self.path.unlink(missing_ok=True)
+                # The fixture is about 12 KB, so a 1 KB limit stands in for a file over 2 MB.
+                limit = 1024 if name == "too large" else server.SPOT_SCANNER_MAX_BYTES
+                make()
+                with mock.patch.object(server, "SPOT_SCANNER_MAX_BYTES", limit):
+                    if name == "not a file":
+                        with self.assertLogs("bot-page", "WARNING") as logs:
+                            page = self.page()
+                        self.assertEqual(len(logs.output), 1)
+                        self.assertIn("spot scanner file not read", logs.output[0])
+                    else:
+                        page = self.page()
+                self.assertIn(message, visible_text(page))
+                self.assertIn("<h1>Spot XEMM Scanner</h1>", page)
+                self.assertNotIn("<table", page)
+                self.assertNotIn(str(self.folder), page)
+
+    def test_route_serves_the_page_under_the_spot_xemm_tab(self):
+        self.write()
+        page = self.page()
+        self.assertIn("<title>Spot XEMM Scanner · Hummingbot</title>", page)
+        self.assertIn("<h1>Spot XEMM Scanner</h1>", page)
+        self.assertIn('<a href="/spot-xemm" aria-label="Spot XEMM" aria-current="page">', page)
+        self.assertIn('<a href="/spot-xemm">&lsaquo; Back to Spot XEMM</a>', page)
+        self.assertIn('<meta http-equiv="refresh" content="120">', page)
 
 
 class DashboardAndTypePagesTest(unittest.TestCase):
