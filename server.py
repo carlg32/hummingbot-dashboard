@@ -6438,6 +6438,24 @@ SERVER_STATS_SCRIPT = """<script>
 }
 
 
+def spot_tile_figures(inventory: dict | None, now: datetime) -> tuple[Decimal | None, list[str]]:
+    """The Dashboard's Spot XEMM total and notes, from the same tracker file as the Spot XEMM page.
+
+    Latest-run P&L would drop earlier runs and every leftover coin, so it is never a fallback.
+    """
+    if inventory is None:
+        return None, ["Leftover tracker numbers not available"]
+    sums = inventory["sums"]
+    notes = [
+        f"All runs: trading {cents(sums['trading'], signed=True)}"
+        f" \u00b7 leftover {cents(sums['leftover'], signed=True)}"
+    ]
+    if inventory_warning(inventory, now):
+        age = format_age((now - inventory["updated"]).total_seconds())
+        notes.append(f"Old numbers: tracker last ran {age}")
+    return sums["total"], notes
+
+
 def dashboard_body(
     rows: list[dict],
     accounts: list[dict] | None,
@@ -6448,6 +6466,8 @@ def dashboard_body(
     dry_problem: str = "",
     dry_built_at: float | None = None,
     server_stats: dict | None = None,
+    inventory: dict | None = None,
+    now: datetime | None = None,
 ) -> str:
     """Stats only: account balances and one P&L tile per bot type, then the paper Dry Runs row
     and the server row, which none of the figures above count."""
@@ -6500,25 +6520,27 @@ def dashboard_body(
     )
     for slug, name in BOT_TYPES:
         type_rows = rows_for_type(rows, slug)
-        total, skipped = pnl_sum(type_rows)
-        if type_rows:
-            value = html.escape(money(total, signed=True))
-            tone = "pos" if total > 0 else "neg" if total < 0 else ""
-            meta = bot_count_text(len(type_rows))
+        meta = bot_count_text(len(type_rows)) if type_rows else "No bots yet"
+        if slug == SPOT_XEMM_SLUG:
+            total, notes = spot_tile_figures(inventory, now or datetime.now(timezone.utc))
+            shown = None if total is None else cents(total, signed=True)
         else:
+            total, skipped = pnl_sum(type_rows)
+            notes = [skipped_note(skipped)] if skipped else []
+            shown = money(total, signed=True) if type_rows else None
+        if shown is None:
             value = "&mdash;"
             tone = "none"
-            meta = "No bots yet"
+        else:
+            value = html.escape(shown)
+            tone = tone_of(total)
         tone_attr = f' class="pnl-value {tone}"' if tone else ' class="pnl-value"'
-        skip_html = (
-            f'<span class="pnl-note">{html.escape(skipped_note(skipped))}</span>'
-            if skipped else ""
-        )
+        note_html = "".join(f'<span class="pnl-note">{html.escape(note)}</span>' for note in notes)
         body.append(
             f'<a class="pnl-tile" href="/{slug}" data-type="{slug}">'
             f'<span class="pnl-name">{html.escape(name)}</span>'
             f"<span{tone_attr}>{value}</span>"
-            f'<span class="pnl-meta">{html.escape(meta)}</span>{skip_html}</a>'
+            f'<span class="pnl-meta">{html.escape(meta)}</span>{note_html}</a>'
         )
     body.append("</div></section>")
 
@@ -6551,6 +6573,8 @@ def page(
     dry_problem: str = "",
     dry_built_at: float | None = None,
     server_stats: dict | None = None,
+    inventory: dict | None = None,
+    now: datetime | None = None,
 ) -> bytes:
     """Dashboard (default): stat tiles only, inside the shared shell and left rail."""
     return document(
@@ -6566,6 +6590,8 @@ def page(
             dry_problem=dry_problem,
             dry_built_at=dry_built_at,
             server_stats=server_stats,
+            inventory=inventory,
+            now=now,
         ),
         extra_css=DASHBOARD_ROWS_CSS,
         extra_body=SERVER_STATS_SCRIPT,
@@ -12746,6 +12772,7 @@ def serve_dashboard() -> bytes:
         dry_problem=dry_problem,
         dry_built_at=dry_built_at,
         server_stats=server_stats_snapshot(),
+        inventory=load_inventory(),
     )
 
 
