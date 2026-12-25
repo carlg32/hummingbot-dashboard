@@ -7123,9 +7123,10 @@ SPOT_SCANNER_CSS = """
 .sx-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; margin-bottom: 10px; }
 .sx-top p { font-size: 13px; color: var(--muted); }
 .sx-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr)); gap: 10px; margin: 12px 0 0; }
-.sx-stats div { padding: 9px 12px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); min-width: 0; }
+/* The subgrid keeps the values of one row level when a label wraps to two lines. */
+.sx-stats div { display: grid; grid-row: span 2; grid-template-rows: subgrid; row-gap: 5px; align-content: start; padding: 9px 12px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); min-width: 0; }
 .sx-stats dt { font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
-.sx-stats dd { margin: 5px 0 0; font: 650 18px/1.25 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); }
+.sx-stats dd { margin: 0; font: 650 18px/1.25 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); }
 .sx-stats dd.ok { color: var(--ok); }
 .sx-stats dd.bad { color: var(--bad); }
 .sx-stats small { display: block; margin-top: 2px; font: 500 12px/1.3 system-ui, sans-serif; color: var(--muted); }
