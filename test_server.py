@@ -5224,11 +5224,11 @@ class LeftoversTest(unittest.TestCase):
         self.assertIn(
             '<tr><th scope="row">AAA<small>OKX</small></th><td>100,000</td><td>$0.0002000</td>'
             '<td>$0.0001800</td><td>$20.00</td><td>$18.00</td><td class="neg">\u2212$2.00</td>'
-            '<td class="neg">\u221210.0%</td><td>5 h</td><td>Held</td></tr>',
+            '<td class="neg">\u221210.0%</td><td>5 h</td></tr>',
             body,
         )
         self.assertIn("BBB<small>KuCoin</small>", body)
-        self.assertIn("<td>Sold</td>", body)
+        self.assertIn("<h2>Sold coins</h2>", body)
         self.assertIn("Sold coins are valued at today's price", body)
 
     def test_coins_on_an_unused_exchange_read_sold_and_stop_moving(self):
@@ -5238,12 +5238,12 @@ class LeftoversTest(unittest.TestCase):
         inventory = self.inventory(rows=rows)
         for later in (TRACKER_NOW, TRACKER_NOW + timedelta(days=30)):
             body = server.leftovers_body(inventory, later)
-            self.assertIn("<td>3 h</td><td>Sold</td></tr>", body)
-            self.assertIn('<tr class="lo-sum"><th scope="row">Sold</th>', body)
+            self.assertIn("<td>3 h</td></tr>", body)
+            self.assertIn('<tr class="lo-sum"><th scope="row">All sold</th>', body)
             self.assertIn("their real sale prices are not on file", body)
             self.assertNotRegex(body, "(?i)withdrawn|frozen")
             self.assertNotIn("today's price", body)
-        self.assertIn("<td>30 d</td><td>Held</td>", body)
+        self.assertIn("held 30 d</small>", body)
 
     def test_a_damaged_freeze_time_rejects_the_file(self):
         rows = tracker_file()["rows"]
@@ -5254,15 +5254,42 @@ class LeftoversTest(unittest.TestCase):
         steps = server.money_steps(self.inventory())
         shown = re.findall(r'<div class="lo-bar"><span>([^<]+)</span>.*?<span class="lo-val [a-z]*">([^<]+)</span>', steps)
         self.assertEqual(shown, [
-            ("Trading profit", "+$5.00"), ("Already sold", "\u2212$1.00"), ("Still held", "\u2212$2.00"),
+            ("Trading profit", "+$5.00"), ("Sold", "\u2212$1.00"), ("Still held", "\u2212$2.00"),
             ("Real total", "+$2.00"),
         ])
+
+    def test_leftover_card_splits_sold_from_still_held(self):
+        tiles = server.leftover_tiles(self.inventory())
+        self.assertIn("Sold \u2212$1.00 \u00b7 Still held \u2212$2.00", tiles)
+
+    def test_held_coins_are_bars_and_sold_coins_sit_apart(self):
+        rows = tracker_file()["rows"]
+        rows[2]["holdings"] = [dict(rows[0]["holdings"][0], venue="gate_io", value_usd=24.0, open_usd=4.0)]
+        body = self.body(self.inventory(rows=rows))
+        held = body[body.index("<h2>Coins still held</h2>"):body.index("<h2>Sold coins</h2>")]
+        labels = re.findall(r'<div class="lo-bar"><span>([^<]+)</span>', held)
+        self.assertEqual([label.split(" \u00b7 ")[0] for label in labels], ["CCC", "AAA"])
+        self.assertIn('<i class="c-neg"', held)
+        self.assertIn('<i class="c-pos"', held)
+        self.assertIn(
+            "\u221210.0% \u00b7 bought $0.0002000 \u00b7 now $0.0001800 \u00b7 worth $18.00 \u00b7 held 5 h", held
+        )
+        self.assertNotIn("BBB", held)
+
+    def test_sold_coins_add_up_to_the_sold_figure_on_the_card(self):
+        body = self.body(self.inventory())
+        sold = body[body.index("<h2>Sold coins</h2>"):body.index("<h2>Where the money went</h2>")]
+        self.assertNotIn("AAA", sold)
+        self.assertIn('Other sales<small>on our exchanges</small></th>' + "<td></td>" * 5 + '<td class="pos">+$1.00</td>', sold)
+        self.assertIn('All sold</th>' + "<td></td>" * 5 + '<td class="neg">\u2212$1.00</td>', sold)
 
     def test_unknown_buy_price_reads_not_known_and_is_never_split(self):
         rows = tracker_file()["rows"]
         rows[0]["holdings"][0].update(cost=None, open_usd=None, since=None)
         inventory = self.inventory(rows=rows)
         self.assertIn("<td>not known</td>", self.body(inventory))
+        self.assertIn("Coins already sold and coins still held", server.leftover_tiles(inventory))
+        self.assertIn("bought not known", self.body(inventory))
         steps = server.money_steps(inventory)
         self.assertIn("Leftover coins", steps)
         self.assertNotIn("Still held", steps)
@@ -5703,7 +5730,7 @@ class SpotXemmScannerTest(unittest.TestCase):
                 self.assertEqual(
                     self.strip_text(spot),
                     "Spot XEMM scanner · Running · last check Dec 25, 12:32 PM, 2 min ago · "
-                    "2 routes clear the 120 bp required edge now Scanner ›",
+                    "2 routes clear the 120 bp required edge now (price gap only) Scanner ›",
                 )
                 self.assertIn('href="/spot-xemm/scanner"', spot)
                 strip_end = spot.index("</a>", spot.index('<a class="unlabeled-strip sx-link"'))
@@ -5736,7 +5763,7 @@ class SpotXemmScannerTest(unittest.TestCase):
         self.assertEqual(
             self.strip_text(spot),
             "Spot XEMM scanner · Data too old · last check Dec 25, 12:32 PM, 10 min ago · "
-            "2 routes cleared the 120 bp required edge then Scanner ›",
+            "2 routes cleared the 120 bp required edge then (price gap only) Scanner ›",
         )
         page = self.page()
         self.assertIn('<dd class="bad">Data too old</dd>', page)
