@@ -70,31 +70,49 @@ INCUS = "/usr/bin/incus"
 DRY_RUN_TIMEOUT = 20
 DRY_RUN_MAX_BYTES = 1024 * 1024
 DRY_RUN_EVENTS_KEPT = 2000
+# v1 runs trade SOL alone. A later version's run follows the scanner's signals, so its coin
+# changes from trade to trade and is read from its own records (dry_run_card_pair).
 DRY_RUN_PAIR = "SOL-USDT"
+DRY_RUN_PAIR_RE = re.compile(r"^([A-Z0-9]{1,20})-USDT$")
 DRY_RUN_VENUE = "Binance perps"
-# USD-M perps, the market the paper runner prices against; public, so no key is sent.
-DRY_RUN_KLINES_URL = (
-    "https://fapi.binance.com/fapi/v1/klines?symbol=SOLUSDT&interval=1d&limit=370"
-)
+# USD-M perps, the market the paper runner prices against; public, so no key is sent. The
+# symbol is a checked pair's coin plus USDT (dry_run_symbol), so nothing else reaches the URL.
+DRY_RUN_KLINES_URL = "https://fapi.binance.com/fapi/v1/klines?symbol={symbol}&interval=1d&limit=370"
+# One entry per symbol: {"candles": [...], "attempt_at": monotonic seconds}.
 DRY_RUN_CANDLES_CACHE: dict = {}
 DRY_RUN_CANDLES_LOCK = threading.Lock()
 DRY_RUN_KIND_RE = re.compile(r"^[a-z0-9_]{1,40}$")
 DRY_RUN_TRANSACTIONS_SHOWN = 50  # rows in a Dry Runs card's Transactions table
 
 
-def paper_run(slug: str, name: str) -> dict:
+# Each strategy keeps one records folder per version (v1, v2, ...) under this folder, the way
+# the scanner keeps its own. The page lists it on every snapshot, so a later version shows up
+# with no change here.
+DRY_RUN_ROOT = "/home/team/hummingbot/{slug}/data/dry_run/{slug}"
+
+
+def paper_run(slug: str, name: str, version: str = "v1") -> dict:
     """One paper run, laid out the way every runner in the practice box lays out its own.
 
     A run has not started until its state.json exists, so a folder that is not there yet is
     pulled like any other and the card picks the run up once the runner writes the file.
+
+    v1 runs in the container hb-<slug>; a later version in its own, hb-<slug>-<version>, beside
+    it. Its runner is found by its records folder on the command line, since only v1's script
+    name is known; every runner in the box is started from <folder>/code.
     """
+    first = version == "v1"
+    folder = f"{DRY_RUN_ROOT.format(slug=slug)}/{version}"
     return {
         "slug": slug,
         "name": name,
-        "container": f"hb-{slug}",
-        "folder": f"/home/team/hummingbot/{slug}/data/dry_run/{slug}/v1",
-        "script": "run_dry.py",
-        "settings": f"config_{slug}_v1.yml",
+        "version": version,
+        "container": f"hb-{slug}" if first else f"hb-{slug}-{version}",
+        "folder": folder,
+        "script": "run_dry.py" if first else None,
+        "process": "run_dry.py" if first else f"/dry_run/{slug}/{version}/",
+        "settings": f"config_{slug}_{version}.yml",
+        "pair": DRY_RUN_PAIR if first else None,
     }
 
 
@@ -114,10 +132,22 @@ DRY_RUN_PATHS = {f"/dry-runs/{run['slug']}": run["slug"] for run in DRY_RUNS}
 SCANNER_SLUG = "scanner"
 SCANNER_NAME = "Scanner"
 SCANNER_PATH = f"/dry-runs/{SCANNER_SLUG}"
-SCANNER_FOLDER = "/home/team/hummingbot/scanner/data/dry_run/scanner/v1"
+# The scanner keeps one records folder per version (v1, v2, ...) under this folder. The page
+# lists it on every snapshot, so a new version shows up with no change here.
+SCANNER_ROOT = "/home/team/hummingbot/scanner/data/dry_run/scanner"
+VERSION_FOLDER_RE = re.compile(r"^v([0-9]{1,4})$")
 SCANNER_STATUS_FILE = "status.json"
 SCANNER_SIGNALS_FILE = "signals.jsonl"
+SCANNER_STATE_FILE = "state.json"
+SCANNER_TRADES_FILE = "trades.jsonl"
+# The run's own settings, copied into the records folder at the start: the paper balance each
+# strategy starts with is read from here, never assumed.
+SCANNER_CONFIG_FILE = "code/config_scanner_{version}.yml"
+SCANNER_START_RE = re.compile(r"^\s*virtual_balance_start_usdt\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:#.*)?$", re.M)
 SCANNER_SCHEMA = 1
+SCANNER_STATE_SCHEMA = 1
+# A strategy id as the scanner's files write it; ids the page has no name for are still shown.
+SCANNER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 SCANNER_FIELDS = {
     # status.json: one object, rewritten after every check.
     "schema": "schema",
@@ -137,6 +167,50 @@ SCANNER_FIELDS = {
     "signal_side": "side",
     "signal_action": "action",
     "signal_reason": "reason",
+    # state.json: the run's saved state. "pairs" is keyed "<strategy id>:<coin>", each the v1
+    # paper class's own state for that coin; "results" is worked out from the closed trades.
+    "state_schema": "state_schema",
+    "pairs": "pairs",
+    "open_position": "open_position",
+    "position_side": "side",
+    "position_entry": "entry_price",
+    "position_qty": "qty",
+    "position_time": "entry_ts",
+    "position_levels": "levels",
+    "level_stop": "stop",
+    "controller": "controller",
+    "controller_trade": "trade",
+    "trade_stop": "stop",
+    "trade_at_entry": "breakeven",
+    "controller_position": "position",
+    "position_stop": "stop_level",
+    "last_quote": "last_quote",
+    "last_tick": "last_tick_ts",
+    "results": "results",
+    "result_closed": "closed_trades",
+    "result_net": "net_pnl_usdt",
+    "result_balance": "virtual_balance_usdt",
+    # trades.jsonl: one object per closed paper trade, appended when it closes.
+    "closed_strategy": "strategy",
+    "closed_coin": "coin",
+    "closed_side": "side",
+    "closed_entry": "entry_price",
+    "closed_exit": "exit_price",
+    "closed_qty": "quantity",
+    "closed_notional": "notional_usdt",
+    "closed_net": "net_pnl_usdt",
+    "closed_opened": "entry_ts_utc",
+    "closed_closed": "exit_ts_utc",
+    "closed_reason": "close_reason",
+}
+# Why a closed trade closed, from the v1 controllers and paper classes the scanner runs.
+SCANNER_CLOSE_REASONS = {
+    "stop": "Stop-loss",
+    "breakeven": "Stop at entry",
+    "tp3": "Final target",
+    "reversal": "Opposite signal",
+    "backstop": "Safety stop",
+    "7day_autostop": "7-day end",
 }
 SCANNER_RUN_STATES = {"running": "Running", "stopped": "Stopped"}
 SCANNER_CELL_STATES = {
@@ -166,6 +240,9 @@ SCANNER_TRADES_TARGET = 30
 SCANNER_STALE_AFTER_S = 30 * 60
 SCANNER_SIGNALS_SHOWN = 50
 SCANNER_TEXT_MAX = 300  # longest reason kept; coin and strategy names are cut at 40
+# A strategy tab's Scanner section: its recent signals and closed trades.
+SCANNER_STRATEGY_SIGNALS_SHOWN = 20
+SCANNER_CLOSED_SHOWN = 50
 
 # The Dashboard's Dry Runs row. Each run's closed trades count toward the same 30 as the
 # Scanner's progress bars, and each run lasts 7 days. Runners write state.json every
@@ -3059,6 +3136,30 @@ def dry_run_decimal(value: object) -> Decimal | None:
     return number if number.is_finite() else None
 
 
+def dry_run_pair_text(value: object) -> str | None:
+    """A pair as the page writes it (1000PEPE-USDT) from a record's pair or coin, or None.
+
+    Runners write a pair as SOL-USDT and a coin as SOL; SOLUSDT and SOL/USDT read the same.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip().upper().replace("/", "-")
+    if text in {"", "USDT", "-USDT"}:
+        return None
+    if not text.endswith("-USDT"):
+        text = text[: -len("USDT")] + "-USDT" if text.endswith("USDT") and len(text) > 4 else f"{text}-USDT"
+    return text if DRY_RUN_PAIR_RE.match(text) else None
+
+
+def dry_run_record_pair(record: dict) -> str | None:
+    """The pair one record names: its pair, trading_pair or coin field, in that order."""
+    for field in ("pair", "trading_pair", "coin"):
+        pair = dry_run_pair_text(record.get(field))
+        if pair:
+            return pair
+    return None
+
+
 def dry_run_side(value: object) -> str:
     text = str(value or "").strip().upper()
     if text.startswith("TRADETYPE."):
@@ -3087,6 +3188,7 @@ def parse_dry_run_state(raw: bytes) -> dict | None:
             "qty": dry_run_decimal(open_position.get("qty")),
             "funding_count": len(funding) if isinstance(funding, list) else 0,
             "open_funding": dry_run_decimal(open_position.get("open_funding_usdt")),
+            "pair": dry_run_record_pair(open_position),
         }
     executor = None
     info = body.get("executors_info")
@@ -3115,6 +3217,7 @@ def parse_dry_run_state(raw: bytes) -> dict | None:
         "tick_ms": btc_timestamp_ms(tick),
         "position": position,
         "executor": executor,
+        "pair": dry_run_record_pair(body),
     }
 
 
@@ -3142,6 +3245,7 @@ def parse_dry_run_events(raw: bytes) -> list[dict]:
                 "side": dry_run_side(item.get("side")),
                 "price": dry_run_decimal(item.get("price")),
                 "qty": dry_run_decimal(item.get("qty")),
+                "pair": dry_run_record_pair(item),
             }
         )
     return events
@@ -3176,6 +3280,7 @@ def parse_dry_run_trades(raw: bytes) -> dict:
                 "qty": dry_run_decimal(row.get("quantity")),
                 "fees": dry_run_decimal(row.get("fees_usdt")),
                 "balance_after": dry_run_decimal(row.get("virtual_balance_after_usdt")),
+                "pair": dry_run_record_pair(row),
             }
         )
     return {"count": count, "net": net, "last_exit": last_exit, "rows": rows}
@@ -3221,8 +3326,8 @@ def dry_run_transactions(paper: dict) -> dict:
 
     A runner writes an entry event when it opens a position, keeps the position in state.json
     while it is open, and appends one trades.jsonl row when it closes it, so one entry can be
-    in all three files; those are one row, matched by side and time. A long's exit is a SELL
-    and a short's exit a BUY.
+    in all three files; those are one row, matched by side and time, and by pair when both name
+    one. A long's exit is a SELL and a short's exit a BUY.
 
     "value" is the paper balance after the row. Every runner moves that balance only when a
     trade closes, by its net P&L, and saves the result as virtual_balance_after_usdt, so an
@@ -3237,11 +3342,13 @@ def dry_run_transactions(paper: dict) -> dict:
 
     entries: list[dict] = []
 
-    def add_entry(side: str, ms: int | None, price: Decimal | None, qty: Decimal | None, is_open: bool) -> None:
+    def add_entry(
+        side: str, ms: int | None, price: Decimal | None, qty: Decimal | None, is_open: bool, pair: str | None
+    ) -> None:
         if side not in {"BUY", "SELL"}:
             return
         for known in entries:
-            if known["side"] != side:
+            if known["side"] != side or (pair and known["pair"] and pair != known["pair"]):
                 continue
             if ms is not None and known["time"] is not None:
                 # Ticks are 15 seconds apart and one position is open at a time; the slack only
@@ -3254,18 +3361,19 @@ def dry_run_transactions(paper: dict) -> dict:
                 known["price"] = known["price"] if known["price"] is not None else price
                 known["sol"] = known["sol"] if known["sol"] is not None else qty
                 known["open"] = known["open"] or is_open
+                known["pair"] = known["pair"] or pair
                 return
-        entries.append({"side": side, "time": ms, "price": price, "sol": qty, "open": is_open})
+        entries.append({"side": side, "time": ms, "price": price, "sol": qty, "open": is_open, "pair": pair})
 
     for event in paper.get("events") or ():
         if event["kind"] == "entry" and event["ms"] is not None:
-            add_entry(event["side"], event["ms"], event["price"], event["qty"], False)
+            add_entry(event["side"], event["ms"], event["price"], event["qty"], False, event.get("pair"))
     exits = []
     for trade in trades.get("rows") or ():
         if trade["side"] not in {"BUY", "SELL"}:
             continue
         if trade["entry_ms"] is not None:
-            add_entry(trade["side"], trade["entry_ms"], trade["entry_price"], trade["qty"], False)
+            add_entry(trade["side"], trade["entry_ms"], trade["entry_price"], trade["qty"], False, trade.get("pair"))
         exits.append(
             {
                 "side": "SELL" if trade["side"] == "BUY" else "BUY",
@@ -3274,11 +3382,15 @@ def dry_run_transactions(paper: dict) -> dict:
                 "sol": trade["qty"],
                 "fee": trade["fees"],
                 "value": trade["balance_after"],
+                "pair": trade.get("pair"),
             }
         )
     position = state.get("position")
     if position:
-        add_entry(position["side"], position["entry_ms"], position["entry_price"], position["qty"], True)
+        add_entry(
+            position["side"], position["entry_ms"], position["entry_price"], position["qty"], True,
+            position.get("pair") or state.get("pair"),
+        )
 
     start = state.get("start")
     if start is None and state.get("balance") is not None and trades.get("net") is not None:
@@ -3308,8 +3420,40 @@ def dry_run_transactions(paper: dict) -> dict:
     return {"state": "ok", "rows": rows}
 
 
-def dry_run_docker(container: str) -> dict:
-    """The container's state and whether its paper runner is running, from the practice box's Docker."""
+DRY_RUN_NO_COIN = "No coin yet"
+
+
+def dry_run_card_pair(run: dict, paper: dict) -> str | None:
+    """The pair a run's card shows, from its records: the open position's, else the one its
+    state names, else its newest closed trade's, else its newest entry event's.
+
+    A later version trades whichever coin the scanner signals, so it has none until a record
+    names one; a v1 run trades SOL alone, so its pair is SOL-USDT when no record names it.
+    Other event lines are passed over: a follower writes a coin on each signal it skips, and
+    on an error, while its state still names no coin.
+    """
+    if paper.get("read") is True and isinstance(paper.get("state"), dict):
+        state = paper["state"]
+        position = dry_run_open_position(state)
+        if position and position.get("pair"):
+            return position["pair"]
+        if state.get("pair"):
+            return state["pair"]
+        trades = paper.get("trades") if isinstance(paper.get("trades"), dict) else {}
+        for row in reversed(trades.get("rows") or ()):
+            if row.get("pair"):
+                return row["pair"]
+        for event in reversed(paper.get("events") or ()):
+            if event.get("kind") == "entry" and event.get("pair"):
+                return event["pair"]
+    return run.get("pair")
+
+
+def dry_run_docker(container: str, process: str = "run_dry.py") -> dict:
+    """The container's state and whether its paper runner is running, from the practice box's Docker.
+
+    The runner is running when a command line in the container holds process.
+    """
     try:
         inspected = subprocess.run(
             incus_argv(
@@ -3345,37 +3489,50 @@ def dry_run_docker(container: str) -> dict:
         return {"container_state": container_state_now, "bot": "unknown"}
     if top.returncode != 0:
         return {"container_state": container_state_now, "bot": "unknown"}
-    running = any("run_dry.py" in line for line in top.stdout.splitlines())
+    running = any(process in line for line in top.stdout.splitlines())
     return {"container_state": container_state_now, "bot": "running" if running else "stopped"}
 
 
-def fetch_dry_run_candles() -> list[dict]:
-    """Daily SOL-USDT perps candles from Binance's public klines; no key, nothing sent back."""
+def dry_run_symbol(pair: str | None) -> str | None:
+    """Binance's symbol for a checked pair (1000PEPE-USDT is 1000PEPEUSDT), or None."""
+    match = DRY_RUN_PAIR_RE.match(pair or "")
+    return f"{match.group(1)}USDT" if match else None
+
+
+def fetch_dry_run_candles(symbol: str) -> list[dict]:
+    """Daily perps candles for one symbol from Binance's public klines; no key, nothing sent back."""
     try:
-        request = urllib.request.Request(DRY_RUN_KLINES_URL, headers={"Accept": "application/json"})
+        request = urllib.request.Request(
+            DRY_RUN_KLINES_URL.format(symbol=symbol), headers={"Accept": "application/json"}
+        )
         with urllib.request.urlopen(request, timeout=12) as response:
             raw = response.read(500_000)
         return normalize_btc_candles(json.loads(raw.decode(errors="replace") or "null"))
     except Exception as exc:
-        logger.warning("SOL candles unavailable: %s", type(exc).__name__)
+        logger.warning("%s candles unavailable: %s", symbol, type(exc).__name__)
         return []
 
 
-def load_dry_run_candles() -> dict:
-    """Cached daily candles, fetched at most once per ten minutes; last good kept on failure."""
+def load_dry_run_candles(pair: str = DRY_RUN_PAIR) -> dict:
+    """Cached daily candles for one pair, fetched at most once per ten minutes; last good kept on failure."""
+    symbol = dry_run_symbol(pair)
+    if symbol is None:
+        return {"state": "unavailable"}
     now = time.monotonic()
     with DRY_RUN_CANDLES_LOCK:
-        candles = DRY_RUN_CANDLES_CACHE.get("candles")
-        attempted = DRY_RUN_CANDLES_CACHE.get("attempt_at")
+        cached = DRY_RUN_CANDLES_CACHE.setdefault(symbol, {})
+        candles = cached.get("candles")
+        attempted = cached.get("attempt_at")
         if attempted is not None and now - attempted < BTC_CANDLES_TTL:
             return {"state": "ok", "candles": candles} if candles else {"state": "unavailable"}
-        DRY_RUN_CANDLES_CACHE["attempt_at"] = now
-    fresh = fetch_dry_run_candles()
+        cached["attempt_at"] = now
+    fresh = fetch_dry_run_candles(symbol)
     with DRY_RUN_CANDLES_LOCK:
+        cached = DRY_RUN_CANDLES_CACHE.setdefault(symbol, {})
         if fresh:
-            DRY_RUN_CANDLES_CACHE["candles"] = fresh
+            cached["candles"] = fresh
             return {"state": "ok", "candles": fresh}
-        last = DRY_RUN_CANDLES_CACHE.get("candles")
+        last = cached.get("candles")
         return {"state": "ok", "candles": last} if last else {"state": "unavailable"}
 
 
@@ -3411,6 +3568,11 @@ def parse_scanner_status(raw: bytes) -> dict | None:
     if not isinstance(body, dict) or body.get(fields["schema"]) != SCANNER_SCHEMA:
         return None
     interval = dry_run_decimal(body.get(fields["check_interval"]))
+    # The strategies come from the file: the five the page names, then any other id it lists.
+    listed = body.get(fields["strategies"]) if isinstance(body.get(fields["strategies"]), dict) else {}
+    extra = [slug for slug in listed if isinstance(slug, str) and SCANNER_ID_RE.match(slug)
+             and slug not in SCANNER_STRATEGY_NAMES]
+    ids = [slug for slug, _name, _short in SCANNER_STRATEGIES] + extra
     coins = None
     if isinstance(body.get(fields["coins"]), list):
         coins = []
@@ -3424,14 +3586,14 @@ def parse_scanner_status(raw: bytes) -> dict | None:
                     # None: no cell for that strategy; "": a state the page does not know.
                     "cells": {
                         slug: scanner_key(raw_cells[slug], SCANNER_CELL_STATES) if slug in raw_cells else None
-                        for slug, _name, _short in SCANNER_STRATEGIES
+                        for slug in ids
                     },
                 }
             )
     strategies = None
     if isinstance(body.get(fields["strategies"]), dict):
         strategies = {}
-        for slug, _name, _short in SCANNER_STRATEGIES:
+        for slug in ids:
             item = body[fields["strategies"]].get(slug)
             if not isinstance(item, dict):
                 continue
@@ -3447,7 +3609,14 @@ def parse_scanner_status(raw: bytes) -> dict | None:
         "interval_s": float(interval) if interval is not None and interval > 0 else None,
         "coins": coins,
         "strategies": strategies,
+        "extra_ids": extra,
     }
+
+
+def scanner_columns(status: dict) -> list[tuple[str, str, str]]:
+    """The grid's strategies: the five the page names, then any other id the status file lists."""
+    extra = status.get("extra_ids") if status.get("file") == "ok" else None
+    return list(SCANNER_STRATEGIES) + [(slug, slug, slug) for slug in extra or ()]
 
 
 def parse_scanner_signals(raw: bytes) -> dict:
@@ -3482,52 +3651,281 @@ def parse_scanner_signals(raw: bytes) -> dict:
     return {"rows": [rows[i] for i in order], "unread": unread}
 
 
-def read_scanner_files() -> dict:
-    """status.json and signals.jsonl from the scanner's folder, read only, with the read time.
+def version_folders(root: str) -> tuple[str, list[str]]:
+    """("ok", the version folders under root newest first), ("missing", []) or ("failed", []).
 
-    The scanner writes status.json after its first check, so until it exists it has not
-    started; a missing folder reads the same. A missing signals.jsonl means no signal yet.
+    Incus answers a GET of a folder's files path with the JSON list of the names in it, and
+    "Error: Not Found" when the folder is not there.
     """
-    result = {"read_ms": int(time.time() * 1000)}
-    status, raw = dry_run_pull(f"{SCANNER_FOLDER}/{SCANNER_STATUS_FILE}")
+    try:
+        result = subprocess.run(
+            incus_argv("query", f"/1.0/instances/{DRY_RUN_INSTANCE}/files?path={root}"),
+            capture_output=True,
+            timeout=DRY_RUN_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("version folders not listed: %s", type(exc).__name__)
+        return "failed", []
+    if result.returncode != 0:
+        if b"not found" in (result.stderr or b"").lower():
+            return "missing", []
+        return "failed", []
+    try:
+        names = json.loads(result.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return "failed", []
+    if not isinstance(names, list):
+        return "failed", []
+    versions = [name for name in names if isinstance(name, str) and VERSION_FOLDER_RE.match(name)]
+    return "ok", sorted(versions, key=lambda name: int(name[1:]), reverse=True)
+
+
+def scanner_version_folders() -> tuple[str, list[str]]:
+    return version_folders(SCANNER_ROOT)
+
+
+def dry_run_later_versions(slug: str) -> list[str]:
+    """The strategy's version folders after v1, newest first; none when the folder is not listed."""
+    _listing, names = version_folders(DRY_RUN_ROOT.format(slug=slug))
+    return [name for name in names if int(name[1:]) > 1]
+
+
+def scanner_positive(value: Decimal | None) -> Decimal | None:
+    return value if value is not None and value > 0 else None
+
+
+def parse_scanner_state(raw: bytes) -> dict | None:
+    """The open paper trades and each strategy's results in state.json; None unless its schema.
+
+    A trade's stop-loss is the controller's stop now, which the strategy moves to the entry price
+    once the trade reaches its first target (its "breakeven" flag); Session Breakout's controller
+    holds it in its position's stop_level instead. The level saved at entry is used only when the
+    controller has neither in the file.
+    """
+    fields = SCANNER_FIELDS
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(body, dict) or body.get(fields["state_schema"]) != SCANNER_STATE_SCHEMA:
+        return None
+
+    def table(holder: object, name: str) -> dict:
+        value = holder.get(fields[name]) if isinstance(holder, dict) else None
+        return value if isinstance(value, dict) else {}
+
+    positions = []
+    for key, pair in table(body, "pairs").items():
+        strategy, _sep, coin = str(key).partition(":")
+        held = table(pair, "open_position")
+        if not SCANNER_ID_RE.match(strategy) or not scanner_text(coin) or not held:
+            continue
+        trade = table(table(pair, "controller"), "controller_trade")
+        stop = scanner_positive(dry_run_decimal(trade.get(fields["trade_stop"])))
+        at_entry = stop is not None and trade.get(fields["trade_at_entry"]) is True
+        if stop is None:
+            controller_position = table(table(pair, "controller"), "controller_position")
+            stop = scanner_positive(dry_run_decimal(controller_position.get(fields["position_stop"])))
+        if stop is None:
+            stop = scanner_positive(dry_run_decimal(table(held, "position_levels").get(fields["level_stop"])))
+        quote = pair.get(fields["last_quote"])
+        bid = ask = None
+        if isinstance(quote, list) and len(quote) == 2:
+            bid, ask = scanner_positive(dry_run_decimal(quote[0])), scanner_positive(dry_run_decimal(quote[1]))
+        positions.append(
+            {
+                "strategy": strategy,
+                "coin": scanner_text(coin),
+                "side": dry_run_side(held.get(fields["position_side"])),
+                "entry": scanner_positive(dry_run_decimal(held.get(fields["position_entry"]))),
+                "qty": scanner_positive(dry_run_decimal(held.get(fields["position_qty"]))),
+                "opened_ms": btc_timestamp_ms(held.get(fields["position_time"])),
+                "stop": stop,
+                "at_entry": at_entry,
+                "bid": bid,
+                "ask": ask,
+                "quote_ms": btc_timestamp_ms(pair.get(fields["last_tick"])),
+            }
+        )
+    results = {}
+    for strategy, item in table(body, "results").items():
+        if not isinstance(strategy, str) or not SCANNER_ID_RE.match(strategy) or not isinstance(item, dict):
+            continue
+        closed = item.get(fields["result_closed"])
+        results[strategy] = {
+            "closed": closed if isinstance(closed, int) and not isinstance(closed, bool) and closed >= 0 else None,
+            "net": dry_run_decimal(item.get(fields["result_net"])),
+            "balance": dry_run_decimal(item.get(fields["result_balance"])),
+        }
+    return {"positions": positions, "results": results}
+
+
+def parse_scanner_trades(raw: bytes) -> dict:
+    """Every readable trades.jsonl row, newest close first, and how many lines could not be read."""
+    fields = SCANNER_FIELDS
+    rows, unread = [], 0
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            item = None
+        if not isinstance(item, dict):
+            unread += 1
+            continue
+        entry = scanner_positive(dry_run_decimal(item.get(fields["closed_entry"])))
+        qty = scanner_positive(dry_run_decimal(item.get(fields["closed_qty"])))
+        size = scanner_positive(dry_run_decimal(item.get(fields["closed_notional"])))
+        if size is None and entry is not None and qty is not None:
+            size = entry * qty
+        rows.append(
+            {
+                "strategy": scanner_text(item.get(fields["closed_strategy"])).lower(),
+                "coin": scanner_text(item.get(fields["closed_coin"])),
+                "side": dry_run_side(item.get(fields["closed_side"])),
+                "entry": entry,
+                "exit": scanner_positive(dry_run_decimal(item.get(fields["closed_exit"]))),
+                "size": size,
+                "net": dry_run_decimal(item.get(fields["closed_net"])),
+                "opened_ms": btc_timestamp_ms(item.get(fields["closed_opened"])),
+                "closed_ms": btc_timestamp_ms(item.get(fields["closed_closed"])),
+                "reason": scanner_text(item.get(fields["closed_reason"])).lower(),
+            }
+        )
+    order = sorted(
+        range(len(rows)), key=lambda i: (rows[i]["closed_ms"] is not None, rows[i]["closed_ms"] or 0, i), reverse=True
+    )
+    return {"rows": [rows[i] for i in order], "unread": unread}
+
+
+def parse_scanner_start(raw: bytes) -> Decimal | None:
+    """The paper balance each strategy starts with, from the run's config file."""
+    match = SCANNER_START_RE.search(raw.decode("utf-8", errors="replace"))
+    return Decimal(match.group(1)) if match else None
+
+
+def read_scanner_version(version: str, read_ms: int) -> dict:
+    """One version's records, read only: status.json, state.json, signals.jsonl, trades.jsonl
+    and the start balance from its config.
+
+    A version has started once status.json or state.json exists; until then nothing else is
+    pulled. A missing signals.jsonl means no signal yet, and a missing trades.jsonl no closed
+    trade, because the scanner writes each with its first row.
+    """
+    folder = f"{SCANNER_ROOT}/{version}"
+    result = {"version": version, "folder": folder, "read_ms": read_ms}
+    status, raw = dry_run_pull(f"{folder}/{SCANNER_STATUS_FILE}")
     if status == "missing":
         result["status"] = {"file": "missing"}
     else:
         parsed = parse_scanner_status(raw) if status == "ok" else None
         result["status"] = {"file": "ok", **parsed} if parsed is not None else {"file": "unreadable"}
-    # signals.jsonl only grows, so a long one is read from its newest whole lines.
-    status, raw = dry_run_pull(f"{SCANNER_FOLDER}/{SCANNER_SIGNALS_FILE}", keep_tail=True)
-    if status == "ok":
-        result["signals"] = {"file": "ok", **parse_scanner_signals(raw)}
+    status, raw = dry_run_pull(f"{folder}/{SCANNER_STATE_FILE}")
+    if status == "missing":
+        result["state"] = {"file": "missing"}
     else:
-        result["signals"] = {"file": status}
+        parsed = parse_scanner_state(raw) if status == "ok" else None
+        result["state"] = {"file": "ok", **parsed} if parsed is not None else {"file": "unreadable"}
+    result["started"] = result["status"]["file"] != "missing" or result["state"]["file"] != "missing"
+    if not result["started"]:
+        result.update(signals={"file": "missing"}, trades={"file": "missing"}, start=None)
+        return result
+    # signals.jsonl and trades.jsonl only grow, so a long one is read from its newest whole lines.
+    status, raw = dry_run_pull(f"{folder}/{SCANNER_SIGNALS_FILE}", keep_tail=True)
+    result["signals"] = {"file": "ok", **parse_scanner_signals(raw)} if status == "ok" else {"file": status}
+    status, raw = dry_run_pull(f"{folder}/{SCANNER_TRADES_FILE}", keep_tail=True)
+    if status == "ok":
+        result["trades"] = {"file": "ok", **parse_scanner_trades(raw)}
+    elif status == "missing":
+        result["trades"] = {"file": "ok", "rows": [], "unread": 0}
+    else:
+        result["trades"] = {"file": "failed"}
+    status, raw = dry_run_pull(f"{folder}/{SCANNER_CONFIG_FILE.format(version=version)}")
+    result["start"] = parse_scanner_start(raw) if status == "ok" else None
     return result
 
 
-def build_dry_runs() -> dict:
-    """One snapshot for every Dry Runs page: each run's files and Docker state, the candles,
-    and the Scanner's files."""
-    runs = {}
-    for run in DRY_RUNS:
-        entry = {"slug": run["slug"]}
+def read_scanner_files() -> dict:
+    """Every version folder of the scanner's records, newest first, with the read time.
+
+    Each started version is kept; when none has started, the newest folder alone stands for the
+    scanner, so its page says it has not started.
+    """
+    read_ms = int(time.time() * 1000)
+    listing, names = scanner_version_folders()
+    versions = [read_scanner_version(name, read_ms) for name in names]
+    started = [version for version in versions if version["started"]]
+    return {"read_ms": read_ms, "folders": listing, "versions": started or versions[:1]}
+
+
+def dry_run_entry(run: dict, paper: dict | None = None) -> dict:
+    """One run's Docker state and files, read now; paper when its files are already read."""
+    entry = {"slug": run["slug"], "version": run["version"]}
+    try:
+        entry.update(dry_run_docker(run["container"], run["process"]))
+    except Exception as exc:
+        logger.warning("dry-run container state failed: %s", type(exc).__name__)
+        entry.update({"container_state": {"status": "unknown", "since_ms": None}, "bot": "unknown"})
+    entry["read_ms"] = int(time.time() * 1000)
+    if paper is None:
         try:
-            entry.update(dry_run_docker(run["container"]))
-        except Exception as exc:
-            logger.warning("dry-run container state failed: %s", type(exc).__name__)
-            entry.update({"container_state": {"status": "unknown", "since_ms": None}, "bot": "unknown"})
-        entry["read_ms"] = int(time.time() * 1000)
-        try:
-            entry["paper"] = read_dry_run_files(run["folder"])
+            paper = read_dry_run_files(run["folder"])
         except Exception as exc:
             logger.warning("dry-run file read failed: %s", type(exc).__name__)
-            entry["paper"] = {"read": False}
-        runs[run["slug"]] = entry
+            paper = {"read": False}
+    entry["paper"] = paper
+    return entry
+
+
+def dry_run_later_entries(run: dict) -> list[dict]:
+    """Every later version of one strategy that has started, newest first.
+
+    A version folder with no state.json yet (its code copied in, its runner not started) is
+    left out, so the tab keeps v1 alone until the later run writes its first state.
+    """
+    entries = []
+    for version in dry_run_later_versions(run["slug"]):
+        later = paper_run(run["slug"], run["name"], version)
+        try:
+            paper = read_dry_run_files(later["folder"])
+        except Exception as exc:
+            logger.warning("dry-run file read failed: %s", type(exc).__name__)
+            continue
+        if paper.get("started") is not False:
+            entries.append(dry_run_entry(later, paper))
+    return entries
+
+
+def build_dry_runs() -> dict:
+    """One snapshot for every Dry Runs page: each run's files and Docker state, any later
+    version's, the candles of every coin they show, and the Scanner's files."""
+    runs = {}
+    later = {}
+    markets = {}
+    for run in DRY_RUNS:
+        runs[run["slug"]] = dry_run_entry(run)
+        try:
+            later[run["slug"]] = dry_run_later_entries(run)
+        except Exception as exc:
+            logger.warning("dry-run versions not read: %s", type(exc).__name__)
+            later[run["slug"]] = []
+        for entry in later[run["slug"]]:
+            pair = dry_run_card_pair(paper_run(run["slug"], run["name"], entry["version"]), entry["paper"])
+            if pair and pair != DRY_RUN_PAIR and pair not in markets:
+                markets[pair] = load_dry_run_candles(pair)
     try:
         scanner = read_scanner_files()
     except Exception as exc:
         logger.warning("scanner file read failed: %s", type(exc).__name__)
-        scanner = {"status": {"file": "unreadable"}, "signals": {"file": "failed"}}
-    return {"runs": runs, "market": load_dry_run_candles(), "scanner": scanner}
+        scanner = {"read_ms": int(time.time() * 1000), "folders": "failed", "versions": []}
+    return {
+        "runs": runs,
+        "later": later,
+        "market": load_dry_run_candles(),
+        "markets": markets,
+        "scanner": scanner,
+    }
 
 
 def parse_meminfo(text: str) -> dict:
@@ -5742,9 +6140,14 @@ DRY_ROW_NOTE = (
 
 
 def dry_runs_row(snapshot: dict | None, problem: str = "", built_at: float | None = None, now_ms: int | None = None) -> str:
-    """The Dashboard's Dry Runs row: one tile per paper run, in the Dry Runs tab order."""
+    """The Dashboard's Dry Runs row: one tile per strategy, in the Dry Runs tab order.
+
+    A tile shows the strategy's newest run that has started, on its own: a later version's
+    trades and P&L are never added to v1's.
+    """
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     runs = snapshot.get("runs") if isinstance(snapshot, dict) and isinstance(snapshot.get("runs"), dict) else {}
+    later = snapshot.get("later") if isinstance(snapshot, dict) and isinstance(snapshot.get("later"), dict) else {}
     note = DRY_ROW_NOTE
     age = data_age_caption(built_at)
     if age:
@@ -5766,9 +6169,16 @@ def dry_runs_row(snapshot: dict | None, problem: str = "", built_at: float | Non
             )
             continue
         entry = runs.get(run["slug"]) if isinstance(runs.get(run["slug"]), dict) else {}
+        newer = (later.get(run["slug"]) or [None])[0]
+        version_line = []
+        if isinstance(newer, dict) and newer.get("version"):
+            shown = paper_run(run["slug"], run["name"], newer["version"])
+            entry = newer
+            paper = newer.get("paper") if isinstance(newer.get("paper"), dict) else {}
+            version_line = [f"Run {shown['version']} · {dry_run_card_pair(shown, paper) or DRY_RUN_NO_COIN}"]
         tile = dry_run_tile(run, entry, now_ms)
         tone = f' {tile["tone"]}' if tile["tone"] else ""
-        lines = [tile["trades"], tile["position"]] + ([tile["time_left"]] if tile["time_left"] else [])
+        lines = version_line + [tile["trades"], tile["position"]] + ([tile["time_left"]] if tile["time_left"] else [])
         parts.append(
             f'<a class="dry-tile" href="/dry-runs/{slug}" data-run="{slug}">'
             f'<span class="pnl-name">{name}</span>'
@@ -8514,13 +8924,26 @@ DRY_RUN_BOT_PILLS = {
 }
 
 
-def sol_price(value: Decimal | float) -> str:
-    """A SOL price with two places, or up to four when the file holds them (60.36, 59.7564)."""
+def run_price(value: Decimal | float) -> str:
+    """A coin's price with two places, or up to four when the file holds them (60.36, 59.7564);
+    under 1, five significant figures (0.0039583), which four places would cut to 0.004."""
+    if abs(Decimal(str(value))) < 1:
+        return scanner_price(Decimal(str(value)))
     number = Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
     text = f"{number:,.4f}"
     whole, _, places = text.partition(".")
     places = places.rstrip("0")
     return f"{whole}.{places.ljust(2, '0')}"
+
+
+def chart_price(value: float) -> str:
+    """A candle price on a Dry Runs chart: two places, or a run_price under 1."""
+    return f"{value:,.2f}" if abs(value) >= 1 else run_price(value)
+
+
+def run_usd(value: Decimal) -> str:
+    """A coin's price in dollars, as btc_usd writes it, with run_price's places under 1."""
+    return btc_usd(value) if abs(value) >= 1 else "$" + run_price(value)
 
 
 def chart_step(span: float, target: int) -> float:
@@ -8543,8 +8966,9 @@ def dry_run_chart_svg(
     price: Decimal | None,
     compact: bool,
     range_label: str,
+    pair: str = DRY_RUN_PAIR,
 ) -> str:
-    """Daily SOL-USDT candles with the paper entry, if any; the same drawing as the BTC card's."""
+    """Daily candles of the run's pair with the paper entry, if any; the same drawing as the BTC card's."""
     if not candles:
         return ""
     if compact:
@@ -8555,6 +8979,12 @@ def dry_run_chart_svg(
         width, height = 744.0, 318.0
         pad_left, pad_right, pad_top, pad_bottom = 8.0, 66.0, 14.0, 26.0
         max_ticks = 4
+    # SVG text is sized in the drawing's own units, and a monospace glyph is about 0.62 of its
+    # font size wide (11 units, 10 on the narrow chart). A coin under 1 USDT writes a longer
+    # price than SOL's, so the right-hand column widens until the price tag holds its text.
+    font = 10.0 if compact else 11.0
+    if price is not None:
+        pad_right = max(pad_right, len(chart_price(float(price))) * font * 0.62 + 12)
     plot_w = width - pad_left - pad_right
     plot_h = height - pad_top - pad_bottom
     count = len(candles)
@@ -8586,7 +9016,7 @@ def dry_run_chart_svg(
     chart_class = "btc-chart-narrow" if compact else "btc-chart-wide"
     out = [
         f'<svg class="btc-chart {chart_class}" viewBox="0 0 {width:.0f} {height:.0f}" '
-        f'width="100%" role="img" aria-label="{html.escape(DRY_RUN_PAIR)} daily candles, {range_label}">'
+        f'width="100%" role="img" aria-label="{html.escape(pair)} daily candles, {range_label}">'
     ]
     step = chart_step(high - low, 6)
     grid_value = math.floor(low / step + 1) * step
@@ -8629,7 +9059,7 @@ def dry_run_chart_svg(
             f'<line x1="{pad_left:.1f}" x2="{pad_left + plot_w:.1f}" y1="{line_y:.1f}" '
             f'y2="{line_y:.1f}" class="entry-l {"up" if buy else "dn"}"/>'
             f'<text x="{pad_left + 6:.1f}" y="{max(pad_top + 11, line_y - 5):.1f}" '
-            f'class="lvl {"buy-t" if buy else "sell-t"}">Paper {word} {html.escape(sol_price(entry_price))}</text>'
+            f'class="lvl {"buy-t" if buy else "sell-t"}">Paper {word} {html.escape(run_price(entry_price))}</text>'
         )
 
     body_width = max(1.2, slot * 0.62)
@@ -8641,8 +9071,8 @@ def dry_run_chart_svg(
         bottom = y_for(min(open_p, close_p))
         day = datetime.fromtimestamp(candle["ts"] / 1000, tz=timezone.utc)
         tooltip = (
-            f"{MONTHS[day.month - 1]} {day.day} · O {open_p:,.2f} H {high_p:,.2f} "
-            f"L {low_p:,.2f} C {close_p:,.2f}"
+            f"{MONTHS[day.month - 1]} {day.day} · O {chart_price(open_p)} H {chart_price(high_p)} "
+            f"L {chart_price(low_p)} C {chart_price(close_p)}"
         )
         out.append(
             f'<g class="candle"><title>{html.escape(tooltip)}</title>'
@@ -8655,7 +9085,7 @@ def dry_run_chart_svg(
         buy = entry["side"] != "SELL"
         mx = min(pad_left + plot_w, max(pad_left, x_for_time(entry["ms"])))
         my = y_for(entry_price)
-        label = f"Paper {'buy' if buy else 'sell'} at {sol_price(entry_price)}, {manila_time(entry['ms'])}"
+        label = f"Paper {'buy' if buy else 'sell'} at {run_price(entry_price)}, {manila_time(entry['ms'])}"
         if buy:
             points = f"{mx:.1f},{my - 5:.1f} {mx - 4.5:.1f},{my + 4:.1f} {mx + 4.5:.1f},{my + 4:.1f}"
         else:
@@ -8675,21 +9105,22 @@ def dry_run_chart_svg(
                 f'<line x1="{pad_left:.1f}" x2="{pad_left + plot_w:.1f}" y1="{py:.1f}" y2="{py:.1f}" class="now-l"/>'
                 f'<rect x="{tag_x:.1f}" y="{py - 9:.1f}" width="{tag_w:.1f}" height="18" rx="4" class="now-tag"/>'
                 f'<text x="{tag_x + tag_w / 2:.1f}" y="{py + 4:.1f}" class="now-t" text-anchor="middle">'
-                f"{price_f:,.2f}</text>"
+                f"{chart_price(price_f)}</text>"
             )
     out.append("</svg>")
     return "".join(out)
 
 
-def dry_run_price_block(latest: dict | None, price: Decimal | None) -> str:
-    coin = DRY_RUN_PAIR.split("-")[0]
-    parts = ['<div class="btc-price">', f'<span class="btc-now-label">{coin} price now</span>']
+def dry_run_price_block(latest: dict | None, price: Decimal | None, coin: str | None = "SOL") -> str:
+    label = f"{html.escape(coin)} price now" if coin else "Price now"
+    parts = ['<div class="btc-price">', f'<span class="btc-now-label">{label}</span>']
     if latest is None or price is None:
+        note = "Price unavailable right now" if coin else "No price until the run names a coin"
         parts.append('<strong class="btc-now-price none">&mdash;</strong>')
-        parts.append('<span class="btc-now-change zero">Price unavailable right now</span>')
+        parts.append(f'<span class="btc-now-change zero">{note}</span>')
         parts.append("</div>")
         return "".join(parts)
-    parts.append(f'<strong class="btc-now-price">{btc_usd(price)}</strong>')
+    parts.append(f'<strong class="btc-now-price">{run_usd(price)}</strong>')
     open_p = dry_run_decimal(latest.get("open"))
     if open_p is not None and open_p > 0:
         change_pct = (price - open_p) / open_p * 100
@@ -8724,8 +9155,12 @@ def dry_run_event_summary(events: list[dict]) -> tuple[str, str]:
     return words, sub
 
 
-def dry_run_transactions_table(transactions: dict) -> str:
-    """The card's paper Transactions table, in the BTC card's Transactions look, newest first."""
+def dry_run_transactions_table(transactions: dict, pair: str | None = DRY_RUN_PAIR) -> str:
+    """The card's paper Transactions table, in the BTC card's Transactions look, newest first.
+
+    The size column is headed by the coin when every row is in one; a later run that has
+    traded more than one coin heads it Size and writes each row's coin after its size.
+    """
     rows = transactions.get("rows") or []
     note = ""
     if transactions.get("state") != "ok":
@@ -8746,11 +9181,21 @@ def dry_run_transactions_table(transactions: dict) -> str:
         def usd(value: Decimal | None) -> str:
             return dash if value is None else btc_usd(value)
 
+        coins = {(row.get("pair") or pair or "").split("-")[0] for row in rows}
+        one_coin = next(iter(coins)) if len(coins) == 1 and "" not in coins else None
+
+        def size(row: dict) -> str:
+            if row["sol"] is None:
+                return dash
+            text = format(row["sol"].quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP), "f")
+            coin = (row.get("pair") or pair or "").split("-")[0]
+            return text if one_coin or not coin else f"{text} {html.escape(coin)}"
+
         lines = "".join(
             f'<tr><td class="tx-time">{dash if row["time"] is None else tx_time(row["time"])}</td>'
             f'<td><span class="tx-side {row["side"].lower()}">{row["side"]}</span></td>'
-            f'<td class="num">{dash if row["price"] is None else "$" + sol_price(row["price"])}</td>'
-            f'<td class="num">{dash if row["sol"] is None else format(row["sol"].quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP), "f")}</td>'
+            f'<td class="num">{dash if row["price"] is None else "$" + run_price(row["price"])}</td>'
+            f'<td class="num">{size(row)}</td>'
             f'<td class="num">{usd(row["usdt"])}</td>'
             f'<td class="num tx-fee">{usd(row["fee"])}</td>'
             f'<td class="num tx-value">{usd(row["value"])}</td></tr>'
@@ -8758,7 +9203,7 @@ def dry_run_transactions_table(transactions: dict) -> str:
         )
         body = (
             '<table><thead><tr><th scope="col">Time</th><th scope="col">Side</th>'
-            '<th scope="col" class="num">Price</th><th scope="col" class="num">SOL</th>'
+            f'<th scope="col" class="num">Price</th><th scope="col" class="num">{html.escape(one_coin or "Size")}</th>'
             '<th scope="col" class="num">USDT</th><th scope="col" class="num tx-fee">Fee</th>'
             '<th scope="col" class="num">Total value</th></tr></thead>'
             f"<tbody>{lines}</tbody></table>"
@@ -8810,8 +9255,12 @@ def dry_run_result(paper: dict) -> dict:
     }
 
 
-def dry_run_card(run: dict, entry: dict, market: dict) -> str:
-    """Full-width card for one paper run, in the BTC Spot Directional card's layout."""
+def dry_run_card(run: dict, entry: dict, market: dict, show_version: bool = False) -> str:
+    """Full-width card for one paper run, in the BTC Spot Directional card's layout.
+
+    market is the candles of the pair dry_run_card_pair finds in the run's records. show_version
+    labels the card with its version, for a tab that shows more than one.
+    """
     candles = market.get("candles") if market.get("state") == "ok" else []
     candles = [c for c in candles if isinstance(c, dict)] if isinstance(candles, list) else []
     latest = candles[-1] if candles else None
@@ -8832,8 +9281,16 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
     position = dry_run_open_position(state)
     executor = state.get("executor") if state else None
     trades = paper.get("trades") if read and isinstance(paper.get("trades"), dict) else None
+    pair = dry_run_card_pair(run, paper)
+    coin = pair.split("-")[0] if pair else None
+    version = run.get("version", "v1")
+    if pair is None:
+        candles, latest, price = [], None, None
 
-    parts = [f'<article class="card btc-card dry-card" data-style="dry" data-run="{html.escape(run["slug"])}">']
+    later = f' data-version="{html.escape(version)}"' if version != "v1" else ""
+    parts = [
+        f'<article class="card btc-card dry-card" data-style="dry" data-run="{html.escape(run["slug"])}"{later}>'
+    ]
     if not started:
         parts.append(f'<div class="dry-note" role="status">{DRY_RUN_NOT_STARTED}</div>')
     elif not read:
@@ -8842,16 +9299,19 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
         '<header class="btc-head"><div class="btc-id">'
         f'<h2>{html.escape(run["name"])}</h2>'
         f'<div class="tags">{badge}<span class="pill {pill_class}">{html.escape(pill_text)}</span>'
-        '<span class="chip chip-paper">Paper</span></div>'
+        '<span class="chip chip-paper">Paper</span>'
+        + (f'<span class="chip">{html.escape(version)}</span>' if show_version else "")
+        + "</div>"
         f'<div class="btc-venue"><b>{html.escape(DRY_RUN_VENUE)}</b>'
-        f'<span class="pair">{html.escape(DRY_RUN_PAIR)}</span></div>'
-        "</div>" + dry_run_price_block(latest, price) + "</header>"
+        f'<span class="pair">{html.escape(pair or DRY_RUN_NO_COIN)}</span></div>'
+        "</div>" + dry_run_price_block(latest, price, coin) + "</header>"
     )
 
     marker = None
     if position:
         marker = {"price": position["entry_price"], "side": position["side"], "ms": position["entry_ms"]}
-    chart_title = f"{html.escape(DRY_RUN_PAIR)} &middot; Daily"
+    chart_name = html.escape(pair or "Coin")
+    chart_title = f"{chart_name} &middot; Daily"
     if candles:
         buttons = []
         panels = []
@@ -8863,14 +9323,14 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
             )
             panels.append(
                 f'<div class="btc-range-panel" data-range="{key}"{"" if active else " hidden"}>'
-                f"{dry_run_chart_svg(subset, marker, price, False, label)}"
-                f"{dry_run_chart_svg(subset, marker, price, True, label)}</div>"
+                f"{dry_run_chart_svg(subset, marker, price, False, label, pair)}"
+                f"{dry_run_chart_svg(subset, marker, price, True, label, pair)}</div>"
             )
         day = datetime.fromtimestamp(latest["ts"] / 1000, tz=timezone.utc)
         readout = (
             f'<p class="readout"><span class="ro-d">{MONTHS[day.month - 1]} {day.day}</span>'
-            f" O <b>{latest['open']:,.2f}</b> H <b>{latest['high']:,.2f}</b>"
-            f" L <b>{latest['low']:,.2f}</b> C <b>{latest['close']:,.2f}</b></p>"
+            f" O <b>{chart_price(latest['open'])}</b> H <b>{chart_price(latest['high'])}</b>"
+            f" L <b>{chart_price(latest['low'])}</b> C <b>{chart_price(latest['close'])}</b></p>"
         )
         legend = ""
         if marker:
@@ -8880,16 +9340,17 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
                 f'<span><i class="k-mark">{arrow}</i>Paper entry time</span></p>'
             )
         chart_panel = (
-            f'<section class="btc-chart-panel" aria-label="{html.escape(DRY_RUN_PAIR)} daily chart">'
+            f'<section class="btc-chart-panel" aria-label="{chart_name} daily chart">'
             f'<div class="chart-top"><h3>{chart_title}</h3>'
             f'<div class="range" role="group" aria-label="Chart range">{"".join(buttons)}</div></div>'
             f'{readout}<div class="btc-charts">{"".join(panels)}</div>{legend}</section>'
         )
     else:
+        empty = "Chart unavailable right now" if pair else "No chart until the run names a coin"
         chart_panel = (
-            f'<section class="btc-chart-panel" aria-label="{html.escape(DRY_RUN_PAIR)} daily chart">'
+            f'<section class="btc-chart-panel" aria-label="{chart_name} daily chart">'
             f'<div class="chart-top"><h3>{chart_title}</h3></div>'
-            '<div class="btc-chart-empty">Chart unavailable right now</div></section>'
+            f'<div class="btc-chart-empty">{empty}</div></section>'
         )
 
     if not started:
@@ -8937,8 +9398,8 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
             tone = "zero" if abs(unrealized) < Decimal("0.005") else ("pos" if unrealized > 0 else "neg")
             pnl_html.append(
                 f'<p class="t-unreal">Unrealized <b class="{tone}">{btc_usd(unrealized, signed=True)}</b></p>'
-                f'<p class="t-sub">Entry {sol_price(position["entry_price"])} · price used '
-                f"{sol_price(price)} · before fees and funding</p>"
+                f'<p class="t-sub">Entry {run_price(position["entry_price"])} · price used '
+                f"{run_price(price)} · before fees and funding</p>"
             )
 
     pos_html = []
@@ -8947,16 +9408,16 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
         pos_html.append(f'<p class="t-sub">{html.escape(missing)}</p>')
     elif position:
         side_word = "Buy (long)" if position["side"] == "BUY" else "Sell (short)"
-        coin = DRY_RUN_PAIR.split("-")[0]
         size = []
         if position["qty"] is not None:
-            size.append(f"{position['qty'].quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP)} {coin}")
+            qty = position["qty"].quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+            size.append(f"{qty} {coin}" if coin else str(qty))
         if executor and executor["filled_quote"] is not None:
             size.append(btc_usd(executor["filled_quote"]))
         rows = [("Side", side_word), ("Size", " · ".join(size) or "—")]
-        quote = sol_price(position["entry_price"])
+        quote = run_price(position["entry_price"])
         if position["entry_bid"] is not None and position["entry_ask"] is not None:
-            quote += f" · bid {sol_price(position['entry_bid'])} ask {sol_price(position['entry_ask'])}"
+            quote += f" · bid {run_price(position['entry_bid'])} ask {run_price(position['entry_ask'])}"
         rows.append(("Entry", quote))
         if position["entry_ms"] is not None:
             rows.append(("Opened", manila_time(position["entry_ms"])))
@@ -8975,7 +9436,7 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
             # Paper-based runners drop the executor once it is booked; the trade row keeps the exit.
             last_close = trades["last_exit"]
         if last_close is not None:
-            pos_html.append(f'<p class="t-sub">Last paper trade closed at {sol_price(last_close)}</p>')
+            pos_html.append(f'<p class="t-sub">Last paper trade closed at {run_price(last_close)}</p>')
 
     parts.append('<div class="btc-main">')
     parts.append(chart_panel)
@@ -9020,13 +9481,16 @@ def dry_run_card(run: dict, entry: dict, market: dict) -> str:
             f'<p class="st-v">{events_cell}</p><p class="st-s">{html.escape(events_sub)}</p></div>'
             "</section>"
         )
-    parts.append(dry_run_transactions_table(dry_run_transactions(paper)))
+    parts.append(dry_run_transactions_table(dry_run_transactions(paper), pair))
 
     parts.append('<footer class="foot btc-foot">')
-    parts.append(
-        f'<section><h3>Script</h3><code>{html.escape(run["script"])}</code>'
-        f'<code>{html.escape(run["settings"])}</code></section>'
-    )
+    if run.get("script"):
+        parts.append(
+            f'<section><h3>Script</h3><code>{html.escape(run["script"])}</code>'
+            f'<code>{html.escape(run["settings"])}</code></section>'
+        )
+    else:
+        parts.append(f'<section><h3>Records</h3><code>{html.escape(run["folder"])}</code></section>')
     parts.append(f'<section class="ctr"><h3>Container</h3><code>{html.escape(run["container"])}</code></section>')
     parts.append("</footer></article>")
     return "".join(parts)
@@ -9079,7 +9543,20 @@ def dry_run_body(slug: str, snapshot: dict, problem: str = "", built_at: float |
     body.append("</div></header>")
     if problem:
         body.append(f"<p class='problem'>{html.escape(problem)}</p>")
-    body.append(f'<div class="grid btc-grid">{dry_run_card(run, entry, market)}</div>')
+    later = snapshot.get("later") if isinstance(snapshot.get("later"), dict) else {}
+    later = [item for item in later.get(slug) or () if isinstance(item, dict) and item.get("version")]
+    markets = snapshot.get("markets") if isinstance(snapshot.get("markets"), dict) else {}
+    cards = ""
+    for item in later:
+        later_run = paper_run(slug, run["name"], item["version"])
+        pair = dry_run_card_pair(later_run, item.get("paper") if isinstance(item.get("paper"), dict) else {})
+        later_market = market if pair == DRY_RUN_PAIR else markets.get(pair) or {}
+        cards += dry_run_card(later_run, item, later_market if isinstance(later_market, dict) else {}, True)
+    cards += dry_run_card(run, entry, market, bool(later))
+    # Before the first snapshot there is no scanner reading at all, which is not "not started".
+    if isinstance(snapshot.get("scanner"), dict):
+        cards += "".join(scanner_strategy_card(slug, run["name"], version) for version in scanner_versions(snapshot))
+    body.append(f'<div class="grid btc-grid">{cards}</div>')
     body.append(DRY_RUN_RANGE_SCRIPT)
     return "".join(body)
 
@@ -9091,7 +9568,7 @@ def dry_run_page(slug: str, snapshot: dict, problem: str = "", built_at: float |
         "dryruns",
         dry_run_body(slug, snapshot, problem=problem, built_at=built_at),
         tabs=dry_run_tabs(slug),
-        extra_css=DRY_RUN_CSS,
+        extra_css=DRY_RUN_CSS + SCANNER_CSS,
     )
 
 
@@ -9102,6 +9579,10 @@ SCANNER_PART_LINES = {
     "status": (
         "Will show whether the scanner is running, stopped or its data is too old, the time of its "
         "last check, how many coins it watches, its open trades, and how many are long and short."
+    ),
+    "open": (
+        "Will list every open paper trade: its strategy, coin, side, size, entry price, price now, "
+        "unrealised result before fees and funding, stop-loss and opening time."
     ),
     "grid": "Will show one row per coin and one column per strategy, each cell one state in words and colour.",
     "progress": (
@@ -9122,6 +9603,10 @@ SCANNER_STATE_MEANINGS = {
     "skipped": "a signal came but no trade opened",
 }
 SCANNER_SIGNAL_COLUMNS = ("Time", "Coin", "Strategy", "Side", "Result", "Reason")
+SCANNER_FILES_HTML = " &middot; ".join(
+    f"<code>{name}</code>"
+    for name in (SCANNER_STATUS_FILE, SCANNER_SIGNALS_FILE, SCANNER_STATE_FILE, SCANNER_TRADES_FILE)
+)
 
 SCANNER_CSS = """
 .card[data-style="scanner"] { --acc: var(--mm); min-height: 0; gap: 16px; padding: 18px 20px 16px; }
@@ -9188,8 +9673,31 @@ SCANNER_CSS = """
 .sg-reason { color: var(--soft); overflow-wrap: anywhere; }
 .sc-foot { display: flex; flex-wrap: wrap; gap: 12px 48px; padding-top: 12px; border-top: 1px solid var(--line); }
 .sc-foot code { font: 600 12.5px/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--ink); overflow-wrap: anywhere; }
+.sc-strategy h2 { font-size: 24px; }
+.sc-off { border-style: solid; color: var(--ink); }
+.sc-tab-link { font-size: 13.5px; font-weight: 650; color: var(--ink); }
+.sc-stats.sc-own { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.sc-stats .pos { color: var(--ok); }
+.sc-stats .neg { color: var(--bad); }
+.sc-sub { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+.sc-table-wrap { overflow-x: auto; }
+.sc-table { width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+.sc-table th, .sc-table td { padding: 8px 0 8px 14px; text-align: left; vertical-align: top; border-top: 1px solid var(--line); color: var(--ink); white-space: nowrap; }
+.sc-table th:first-child, .sc-table td:first-child { padding-left: 0; }
+.sc-table thead th { border-top: none; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.sc-table .num { text-align: right; }
+.sc-table td.pos { color: var(--ok); }
+.sc-table td.neg { color: var(--bad); }
+.sc-table .sc-why { white-space: normal; color: var(--soft); min-width: 160px; }
+.ot-pct { font-size: 12px; opacity: .85; }
+.ot-sub { font-size: 11.5px; color: var(--muted); }
+.ot-row { position: relative; }
+.ot-row:hover td { background: color-mix(in srgb, var(--mm) 8%, transparent); }
+.ot-link { color: var(--ink); font-weight: 650; text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--mm) 60%, transparent); text-underline-offset: 3px; }
+.ot-link::after { content: ""; position: absolute; inset: 0; }
 @media (max-width: 900px) {
   .sc-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .sc-stats.sc-own { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 600px) {
   .card[data-style="scanner"] { padding: 16px 12px 14px; }
@@ -9209,6 +9717,16 @@ SCANNER_CSS = """
   .sc-signals tr { display: flex; flex-wrap: wrap; gap: 2px 10px; padding: 8px 0; border-top: 1px solid var(--line); }
   .sc-signals td { padding: 0; border: 0; font-size: 13px; }
   .sc-signals td.sg-reason { flex-basis: 100%; }
+  .sc-strategy h2 { font-size: 21px; }
+  .sc-stats.sc-own { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sc-table-wrap { overflow-x: visible; }
+  .sc-table thead { display: none; }
+  .sc-table, .sc-table tbody { display: block; }
+  .sc-table tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 10px; padding: 10px 0; border-top: 1px solid var(--line); }
+  .sc-table td { padding: 0; border: 0; white-space: normal; font-size: 13px; }
+  .sc-table .num { text-align: left; }
+  .sc-table td::before { content: attr(data-label); display: block; margin-bottom: 2px; font: 600 10px/1.2 system-ui, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+  .sc-table td.sc-why { grid-column: 1 / -1; min-width: 0; }
 }
 @media (max-width: 360px) {
   .sc-grid thead th.sc-coin-h { width: 50px; }
@@ -9219,13 +9737,9 @@ SCANNER_CSS = """
 """
 
 
-def scanner_status_part(status: dict, read_ms: int | None) -> str:
-    """The status line: running, stopped or data too old, last check, coins, open trades."""
-    opening = '<section class="sc-part" aria-label="Status"><div class="sc-top"><h3>Status</h3></div>'
-    if status.get("file") == "missing":
-        return f'{opening}<p class="sc-line">{SCANNER_PART_LINES["status"]}</p></section>'
-    if status.get("file") != "ok":
-        return f'{opening}<p class="sc-line">Status file not read</p></section>'
+def scanner_state_pill(status: dict, read_ms: int | None) -> tuple[str, bool, float | None]:
+    """The scanner's state as a pill (Stopped, Data too old, Running), whether its last check is
+    too old, and that check's age in seconds when the page read the file."""
     checked = status.get("checked_ms")
     interval = status.get("interval_s")
     stale_after = max(SCANNER_STALE_AFTER_S, 3 * interval) if interval else SCANNER_STALE_AFTER_S
@@ -9239,6 +9753,18 @@ def scanner_status_part(status: dict, read_ms: int | None) -> str:
         pill = '<span class="pill ok">Running</span>'
     else:
         pill = '<span class="pill other">Not in the status file</span>'
+    return pill, stale, age_s
+
+
+def scanner_status_part(status: dict, read_ms: int | None) -> str:
+    """The status line: running, stopped or data too old, last check, coins, open trades."""
+    opening = '<section class="sc-part" aria-label="Status"><div class="sc-top"><h3>Status</h3></div>'
+    if status.get("file") == "missing":
+        return f'{opening}<p class="sc-line">{SCANNER_PART_LINES["status"]}</p></section>'
+    if status.get("file") != "ok":
+        return f'{opening}<p class="sc-line">Status file not read</p></section>'
+    checked = status.get("checked_ms")
+    pill, stale, age_s = scanner_state_pill(status, read_ms)
     coins = status.get("coins")
 
     def stat(label: str, value: str | None) -> str:
@@ -9277,10 +9803,11 @@ def scanner_status_part(status: dict, read_ms: int | None) -> str:
 
 def scanner_grid_part(status: dict) -> str:
     """Coins as rows and the five strategies as columns, each cell one state in words and colour."""
+    columns = scanner_columns(status)
     heads = "".join(
         f'<th scope="col" title="{html.escape(name)}"><span class="sc-full">{html.escape(name)}</span>'
         f'<span class="sc-short">{html.escape(short)}</span></th>'
-        for _slug, name, short in SCANNER_STRATEGIES
+        for _slug, name, short in columns
     )
     head = f'<thead><tr><th scope="col" class="sc-coin-h">Coin</th>{heads}</tr></thead>'
     legend = (
@@ -9307,7 +9834,7 @@ def scanner_grid_part(status: dict) -> str:
     rows = []
     for coin in coins:
         cells = []
-        for slug, _name, _short in SCANNER_STRATEGIES:
+        for slug, _name, _short in columns:
             state = coin["cells"].get(slug)
             if state:
                 cells.append(f'<td class="sc-cell" data-state="{state}"><span>{SCANNER_CELL_STATES[state]}</span></td>')
@@ -9331,7 +9858,7 @@ def scanner_progress_part(status: dict) -> str:
     if strategies is None:
         return f'{opening}<p class="sc-line">Strategies not in the status file</p></section>'
     rows = []
-    for slug, name, _short in SCANNER_STRATEGIES:
+    for slug, name, _short in scanner_columns(status):
         item = strategies.get(slug)
         if not item or item["enabled"] is not True:
             continue
@@ -9403,11 +9930,152 @@ def scanner_signals_part(signals: dict, started: bool) -> str:
     )
 
 
+SCANNER_UNREALISED_NOTE = (
+    "Unrealised is before fees and funding: the price move since entry, at the scanner's last "
+    "quote on the side a close would fill (the bid for a long, the ask for a short)."
+)
+
+
+def scanner_price(value: Decimal) -> str:
+    """A coin's price in USDT to five significant figures, never under two places:
+    1,612.13, 62.33, 0.07321, 0.0039583."""
+    value = Decimal(str(value))
+    if value == 0:
+        return "0.00"
+    places = max(2, 4 - math.floor(math.log10(abs(value))))
+    text = f"{value.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP):,.{places}f}"
+    whole, _sep, fraction = text.partition(".")
+    return f"{whole}.{fraction.rstrip('0').ljust(2, '0')}"
+
+
+def scanner_open_trade(position: dict) -> dict:
+    """One open paper trade with its size, price now and unrealised result in USDT and percent.
+
+    The scanner's paper class closes a long at the bid and a short at the ask, so price now is
+    that side of its last quote. The result leaves out fees and funding.
+    """
+    entry, qty, side = position.get("entry"), position.get("qty"), position.get("side")
+    size = entry * qty if entry is not None and qty is not None else None
+    price = position.get("bid") if side == "BUY" else position.get("ask") if side == "SELL" else None
+    unrealised = pct = None
+    if price is not None and size:
+        unrealised = (price - entry) * qty * (1 if side == "BUY" else -1)
+        pct = unrealised / size * 100
+    return {**position, "size": size, "price": price, "unrealised": unrealised, "pct": pct}
+
+
+def scanner_strategy_name(slug: str) -> str:
+    return SCANNER_STRATEGY_NAMES.get(slug) or slug
+
+
+def scanner_side_cell(side: str, label: str) -> str:
+    word = {"BUY": "long", "SELL": "short"}.get(side)
+    if not word:
+        return f'<td data-label="{label}">&mdash;</td>'
+    return f'<td class="sg-side {word}" data-label="{label}">{SCANNER_SIDES[word]}</td>'
+
+
+def scanner_tone(value: Decimal) -> str:
+    return "zero" if abs(value) < Decimal("0.005") else ("pos" if value > 0 else "neg")
+
+
+def scanner_open_table(trades: list[dict], version: str | None, with_strategy: bool) -> str:
+    """Open paper trades, newest first: coin, side, size in USDT, entry, price now, unrealised
+    result, stop-loss and the Manila time it opened, with each one's strategy on the Scanner tab."""
+    dash = "&mdash;"
+    heads = (["Strategy"] if with_strategy else []) + [
+        "Coin", "Side", "Size", "Entry price", "Price now", "Unrealised", "Stop-loss", "Opened",
+    ]
+    numeric = {"Size", "Entry price", "Price now", "Unrealised", "Stop-loss"}
+    num = ' class="num"'
+    head = "".join(f'<th scope="col"{num if name in numeric else ""}>{name}</th>' for name in heads)
+    rows = []
+    for trade in trades:
+        cells = []
+        if with_strategy:
+            name = html.escape(scanner_strategy_name(trade["strategy"]))
+            if trade["strategy"] in DRY_RUN_BY_SLUG:
+                anchor = f"#scanner-{version}" if version else ""
+                name = f'<a class="ot-link" href="/dry-runs/{trade["strategy"]}{anchor}">{name}</a>'
+            cells.append(f'<td class="ot-strategy" data-label="Strategy">{name}</td>')
+        cells.append(f'<td class="sg-coin" data-label="Coin">{html.escape(trade["coin"])}</td>')
+        cells.append(scanner_side_cell(trade["side"], "Side"))
+        size = btc_usd(trade["size"]) if trade["size"] is not None else dash
+        cells.append(f'<td class="num" data-label="Size">{size}</td>')
+        entry = scanner_price(trade["entry"]) if trade["entry"] is not None else dash
+        cells.append(f'<td class="num" data-label="Entry price">{entry}</td>')
+        price = scanner_price(trade["price"]) if trade["price"] is not None else dash
+        cells.append(f'<td class="num" data-label="Price now">{price}</td>')
+        if trade["unrealised"] is None:
+            cells.append(f'<td class="num" data-label="Unrealised">{dash}</td>')
+        else:
+            tone = scanner_tone(trade["unrealised"])
+            cells.append(
+                f'<td class="num {tone}" data-label="Unrealised">{btc_usd(trade["unrealised"], signed=True)}'
+                f' <span class="ot-pct">{btc_signed_pct(trade["pct"])}</span></td>'
+            )
+        if trade["stop"] is None:
+            stop = dash
+        else:
+            stop = scanner_price(trade["stop"])
+            if trade["at_entry"]:
+                stop += ' <span class="ot-sub">at entry</span>'
+        cells.append(f'<td class="num" data-label="Stop-loss">{stop}</td>')
+        opened = html.escape(manila_time(trade["opened_ms"])) if trade["opened_ms"] is not None else dash
+        cells.append(f'<td class="ot-time" data-label="Opened">{opened}</td>')
+        row_class = ' class="ot-row"' if with_strategy and trade["strategy"] in DRY_RUN_BY_SLUG else ""
+        rows.append(f"<tr{row_class}>{''.join(cells)}</tr>")
+    quoted = [trade["quote_ms"] for trade in trades if trade.get("quote_ms") is not None]
+    when = f" Prices are from its check at {html.escape(manila_time(max(quoted)))}." if quoted else ""
+    return (
+        f'<div class="sc-table-wrap"><table class="sc-table sc-open"><thead><tr>{head}</tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></div>'
+        f'<p class="sc-note">{SCANNER_UNREALISED_NOTE}{when} Prices are in USDT.</p>'
+    )
+
+
+def scanner_open_trades(version: dict, strategy: str | None = None) -> list[dict] | None:
+    """The version's open paper trades, newest first, of one strategy or all; None when its
+    state file was not read."""
+    state = version.get("state") if isinstance(version.get("state"), dict) else {}
+    if state.get("file") != "ok":
+        return None
+    trades = [
+        scanner_open_trade(position)
+        for position in state.get("positions") or ()
+        if strategy is None or position["strategy"] == strategy
+    ]
+    order = {slug: index for index, slug in enumerate(SCANNER_STRATEGY_NAMES)}
+    trades.sort(key=lambda trade: (order.get(trade["strategy"], len(order)), trade["coin"]))
+    trades.sort(key=lambda trade: trade["opened_ms"] or 0, reverse=True)
+    return trades
+
+
+def scanner_open_part(version: dict) -> str:
+    """The Scanner tab's Open trades: every open paper trade, each linked to its strategy's tab."""
+    opening = '<section class="sc-part sc-trades" aria-label="Open trades"><div class="sc-top"><h3>Open trades</h3>'
+    state = version.get("state") if isinstance(version.get("state"), dict) else {"file": "missing"}
+    trades = scanner_open_trades(version)
+    if not version.get("started"):
+        return f'{opening}</div><p class="sc-line">{SCANNER_PART_LINES["open"]}</p></section>'
+    if trades is None:
+        line = "The scanner's state file is not there yet" if state.get("file") == "missing" else (
+            "The scanner's state file was not read"
+        )
+        return f'{opening}</div><p class="sc-line">{line}</p></section>'
+    if not trades:
+        return f'{opening}</div><p class="sc-line">No open trades</p></section>'
+    count = f"{len(trades)} open &middot; newest first, Manila time"
+    return f'{opening}<p class="sc-note">{count}</p></div>{scanner_open_table(trades, version.get("version"), True)}</section>'
+
+
 def scanner_card(scanner: dict) -> str:
     """The Scanner tab's one card: status line, coin grid, progress and latest signals."""
     status = scanner.get("status") if isinstance(scanner.get("status"), dict) else {"file": "unreadable"}
     signals = scanner.get("signals") if isinstance(scanner.get("signals"), dict) else {"file": "failed"}
-    started = status.get("file") != "missing"
+    started = bool(scanner.get("started")) or status.get("file") != "missing"
+    version = scanner.get("version")
+    chip = f'<span class="chip">{html.escape(version)}</span>' if version else ""
     parts = ['<article class="card sc-card" data-style="scanner">']
     if not started:
         parts.append(f'<div class="dry-note" role="status">{SCANNER_NOT_STARTED}</div>')
@@ -9416,7 +10084,7 @@ def scanner_card(scanner: dict) -> str:
     parts.append(
         '<header class="btc-head"><div class="btc-id">'
         f"<h2>{SCANNER_NAME}</h2>"
-        '<div class="tags"><span class="chip chip-paper">Paper</span></div>'
+        f'<div class="tags"><span class="chip chip-paper">Paper</span>{chip}</div>'
         f'<div class="btc-venue"><b>{html.escape(DRY_RUN_VENUE)}</b></div>'
         "</div></header>"
     )
@@ -9427,20 +10095,254 @@ def scanner_card(scanner: dict) -> str:
             f"numbers, and it picks the scanner up by itself once its {SCANNER_STATUS_FILE} appears.</p>"
         )
     parts.append(scanner_status_part(status, scanner.get("read_ms")))
+    parts.append(scanner_open_part(scanner))
     parts.append(scanner_grid_part(status))
     parts.append(scanner_progress_part(status))
     parts.append(scanner_signals_part(signals, started))
     parts.append(
         '<footer class="sc-foot">'
-        f'<div><h3>Files</h3><code>{SCANNER_STATUS_FILE}</code> &middot; <code>{SCANNER_SIGNALS_FILE}</code></div>'
-        f'<div><h3>Folder in the practice box</h3><code>{html.escape(SCANNER_FOLDER)}/</code></div>'
+        f"<div><h3>Files</h3>{SCANNER_FILES_HTML}</div>"
+        f'<div><h3>Folder in the practice box</h3><code>{html.escape(scanner.get("folder") or SCANNER_ROOT)}/</code></div>'
         "</footer></article>"
     )
     return "".join(parts)
 
 
+def scanner_closed_table(rows: list[dict]) -> str:
+    """Closed paper trades, newest close first, with their result after fees and funding."""
+    dash = "&mdash;"
+    heads = ("Closed", "Coin", "Side", "Size", "Entry price", "Exit price", "Result", "Why it closed")
+    numeric = {"Size", "Entry price", "Exit price", "Result"}
+    num = ' class="num"'
+    head = "".join(f'<th scope="col"{num if name in numeric else ""}>{name}</th>' for name in heads)
+    lines = []
+    for row in rows[:SCANNER_CLOSED_SHOWN]:
+        closed = html.escape(manila_time(row["closed_ms"])) if row["closed_ms"] is not None else dash
+        if row["net"] is None:
+            result = f'<td class="num" data-label="Result">{dash}</td>'
+        else:
+            result = f'<td class="num {scanner_tone(row["net"])}" data-label="Result">{btc_usd(row["net"], signed=True)}</td>'
+        reason = SCANNER_CLOSE_REASONS.get(row["reason"]) or row["reason"].replace("_", " ").capitalize()
+        lines.append(
+            "<tr>"
+            f'<td class="ot-time" data-label="Closed">{closed}</td>'
+            f'<td class="sg-coin" data-label="Coin">{html.escape(row["coin"]) or dash}</td>'
+            + scanner_side_cell(row["side"], "Side")
+            + f'<td class="num" data-label="Size">{btc_usd(row["size"]) if row["size"] is not None else dash}</td>'
+            f'<td class="num" data-label="Entry price">{scanner_price(row["entry"]) if row["entry"] is not None else dash}</td>'
+            f'<td class="num" data-label="Exit price">{scanner_price(row["exit"]) if row["exit"] is not None else dash}</td>'
+            + result
+            + f'<td class="sc-why" data-label="Why it closed">{html.escape(reason) or dash}</td>'
+            "</tr>"
+        )
+    return (
+        f'<div class="sc-table-wrap"><table class="sc-table sc-closed"><thead><tr>{head}</tr></thead>'
+        f'<tbody>{"".join(lines)}</tbody></table></div>'
+        '<p class="sc-note">Result is after fees and funding, as the scanner books each trade when it closes. '
+        "Prices are in USDT.</p>"
+    )
+
+
+def scanner_strategy_signals(rows: list[dict]) -> str:
+    """One strategy's signals, newest first, skipped ones with the reason no trade opened."""
+    dash = "&mdash;"
+    head = "".join(f'<th scope="col">{name}</th>' for name in ("Time", "Coin", "Side", "Result", "Reason"))
+    lines = []
+    for row in rows[:SCANNER_STRATEGY_SIGNALS_SHOWN]:
+        when = html.escape(manila_time(row["ms"])) if row["ms"] is not None else dash
+        side = SCANNER_SIDES.get(row["side"])
+        action = SCANNER_ACTIONS.get(row["action"])
+        lines.append(
+            "<tr>"
+            f'<td class="ot-time" data-label="Time">{when}</td>'
+            f'<td class="sg-coin" data-label="Coin">{html.escape(row["coin"]) or dash}</td>'
+            f'<td class="sg-side {row["side"]}" data-label="Side">{side or dash}</td>'
+            f'<td class="sg-result {row["action"]}" data-label="Result">{action or dash}</td>'
+            f'<td class="sg-reason sc-why" data-label="Reason">{html.escape(row["reason"]) or dash}</td>'
+            "</tr>"
+        )
+    return (
+        f'<div class="sc-table-wrap"><table class="sc-table sc-recent"><thead><tr>{head}</tr></thead>'
+        f'<tbody>{"".join(lines)}</tbody></table></div>'
+    )
+
+
+def scanner_strategy_card(slug: str, name: str, version: dict) -> str:
+    """A strategy tab's Scanner section: the scanner's own paper trades for this strategy.
+
+    It sits beside the tab's own paper run and shares nothing with it: the scanner's balance,
+    results and closed-trade count are shown as the scanner records them, never added to the
+    run's. Which strategies the scanner uses comes from its status file.
+    """
+    label = version.get("version")
+    safe = html.escape(name)
+    status = version.get("status") if isinstance(version.get("status"), dict) else {"file": "unreadable"}
+    state = version.get("state") if isinstance(version.get("state"), dict) else {"file": "unreadable"}
+    pill = scanner_state_pill(status, version.get("read_ms"))[0] if status.get("file") == "ok" else ""
+    chip = f'<span class="chip">{html.escape(label)}</span>' if label else ""
+    parts = [
+        f'<article class="card sc-card sc-strategy" data-style="scanner" id="scanner-{html.escape(label or "none")}">'
+        '<header class="btc-head"><div class="btc-id">'
+        f"<h2>{SCANNER_NAME} &middot; {safe}</h2>"
+        f'<div class="tags">{pill}<span class="chip chip-paper">Paper</span>{chip}</div>'
+        f'<div class="btc-venue"><b>{html.escape(DRY_RUN_VENUE)}</b></div>'
+        "</div></header>"
+    ]
+    strategies = status.get("strategies") if status.get("file") == "ok" else None
+    item = strategies.get(slug) if strategies is not None else None
+    footer = (
+        '<footer class="sc-foot">'
+        f'<div><h3>Folder in the practice box</h3><code>{html.escape(version.get("folder") or SCANNER_ROOT)}/</code></div>'
+        f'<div><h3>Every strategy</h3><a class="sc-tab-link" href="{SCANNER_PATH}">Scanner tab</a></div>'
+        "</footer></article>"
+    )
+    if not version.get("started"):
+        parts.append(
+            f'<div class="dry-note" role="status">{SCANNER_NOT_STARTED}</div>'
+            '<p class="sc-line">This section picks the scanner up by itself once its records appear.</p>'
+        )
+        return "".join(parts) + footer
+    if status.get("file") != "ok" and state.get("file") != "ok":
+        parts.append('<div class="dry-note" role="status">The scanner&#x27;s records were not read</div>')
+        return "".join(parts) + footer
+    if strategies is not None and (item is None or item["enabled"] is False):
+        where = f"scanner {html.escape(label)}" if label else "the scanner"
+        parts.append(
+            '<div class="dry-note sc-off" role="status">Not used by the scanner</div>'
+            f'<p class="sc-line">{safe} is switched off in {where}, so the scanner has no trades or signals for it.</p>'
+        )
+        return "".join(parts) + footer
+
+    parts.append(
+        f'<p class="sc-intro">The scanner&#x27;s own paper trades for {safe}, on every coin it watches. They are '
+        "separate from this tab&#x27;s paper run above: the scanner&#x27;s balance, results and closed-trade "
+        "count are its own and are never added to the run&#x27;s.</p>"
+    )
+    if strategies is None:
+        parts.append(
+            f'<p class="sc-msg" role="status">The scanner&#x27;s status file was not read, so this section '
+            f"cannot say whether the scanner uses {safe}. Its other records show below.</p>"
+        )
+    results = (state.get("results") or {}).get(slug) if state.get("file") == "ok" else None
+    trades_file = version.get("trades") if isinstance(version.get("trades"), dict) else {"file": "failed"}
+    closed_rows = (
+        [row for row in trades_file.get("rows") or () if row["strategy"] == slug]
+        if trades_file.get("file") == "ok"
+        else None
+    )
+    closed = item.get("closed") if item else None
+    if closed is None and results:
+        closed = results["closed"]
+    if closed is None and closed_rows is not None:
+        closed = len(closed_rows)
+    open_trades = scanner_open_trades(version, slug)
+
+    dash = "&mdash;"
+    if results and results["balance"] is not None:
+        balance, balance_sub = btc_usd(results["balance"]), "Start balance plus its closed trades"
+    elif closed == 0 and version.get("start") is not None:
+        balance, balance_sub = btc_usd(version["start"]), "Start balance; no trade has closed yet"
+    else:
+        balance, balance_sub = dash, "Not in the scanner&#x27;s records"
+    if results and results["net"] is not None and closed:
+        net = results["net"]
+        outcome = f'<span class="{scanner_tone(net)}">{btc_usd(net, signed=True)}</span>'
+        outcome_sub = "Closed trades, after fees and funding"
+    elif closed == 0:
+        outcome, outcome_sub = "No closed trade yet", "Shows once a trade closes"
+    else:
+        outcome, outcome_sub = dash, "Not in the scanner&#x27;s records"
+    if closed is None:
+        count, count_sub = dash, "Not in the scanner&#x27;s records"
+    else:
+        count, count_sub = f"{closed} of {SCANNER_TRADES_TARGET}", "Closed paper trades so far"
+    if open_trades is None:
+        held, held_sub = dash, "Not in the scanner&#x27;s records"
+    else:
+        held = str(len(open_trades))
+        known = [trade["unrealised"] for trade in open_trades if trade["unrealised"] is not None]
+        if open_trades and len(known) == len(open_trades):
+            total = sum(known, Decimal(0))
+            held_sub = f"{btc_usd(total, signed=True)} unrealised, before fees and funding"
+        else:
+            held_sub = "None open" if not open_trades else "Unrealised not known for every trade"
+    stats = (
+        ("Paper balance", balance, balance_sub),
+        (f"Closed trades", count, count_sub),
+        ("Result", outcome, outcome_sub),
+        ("Open trades", held, held_sub),
+    )
+    parts.append(
+        '<section class="sc-part" aria-label="Scanner figures"><div class="sc-top"><h3>'
+        f"Scanner figures &middot; {safe}</h3></div>"
+        '<dl class="sc-stats sc-own">'
+        + "".join(
+            f'<div><dt>{label_}</dt><dd>{value}</dd><p class="sc-sub">{sub}</p></div>' for label_, value, sub in stats
+        )
+        + "</dl></section>"
+    )
+
+    opening = '<section class="sc-part sc-trades" aria-label="Scanner open trades"><div class="sc-top"><h3>Open trades</h3>'
+    if open_trades is None:
+        line = "is not there yet" if state.get("file") == "missing" else "was not read"
+        parts.append(f'{opening}</div><p class="sc-line">The scanner&#x27;s state file {line}</p></section>')
+    elif not open_trades:
+        parts.append(f'{opening}</div><p class="sc-line">No open trades</p></section>')
+    else:
+        note = f"{len(open_trades)} open &middot; newest first, Manila time"
+        parts.append(
+            f'{opening}<p class="sc-note">{note}</p></div>{scanner_open_table(open_trades, label, False)}</section>'
+        )
+
+    opening = '<section class="sc-part sc-trades" aria-label="Scanner closed trades"><div class="sc-top"><h3>Closed trades</h3>'
+    unread = trades_file.get("unread") or 0
+    unread_note = f'<p class="sc-note">{unread} unreadable lines left out.</p>' if unread else ""
+    if closed_rows is None:
+        parts.append(f'{opening}</div><p class="sc-line">The scanner&#x27;s trades file was not read</p></section>')
+    elif not closed_rows:
+        parts.append(f'{opening}</div><p class="sc-line">No closed trades yet</p>{unread_note}</section>')
+    else:
+        note = f"{len(closed_rows)} closed &middot; newest first, Manila time"
+        if len(closed_rows) > SCANNER_CLOSED_SHOWN:
+            note += f" &middot; latest {SCANNER_CLOSED_SHOWN} shown"
+        parts.append(
+            f'{opening}<p class="sc-note">{note}</p></div>{scanner_closed_table(closed_rows)}{unread_note}</section>'
+        )
+
+    opening = '<section class="sc-part sc-trades" aria-label="Scanner signals"><div class="sc-top"><h3>Recent signals</h3>'
+    signals = version.get("signals") if isinstance(version.get("signals"), dict) else {"file": "failed"}
+    if signals.get("file") not in {"ok", "missing"}:
+        parts.append(f'{opening}</div><p class="sc-line">The signals file was not read</p></section>')
+    else:
+        rows = [row for row in signals.get("rows") or () if row["strategy"] == slug]
+        if not rows:
+            parts.append(f'{opening}</div><p class="sc-line">No signals yet</p></section>')
+        else:
+            skipped = sum(1 for row in rows if row["action"] == "skipped")
+            note = f"{len(rows)} signal{'' if len(rows) == 1 else 's'}, {skipped} skipped &middot; newest first, Manila time"
+            if len(rows) > SCANNER_STRATEGY_SIGNALS_SHOWN:
+                note += f" &middot; latest {SCANNER_STRATEGY_SIGNALS_SHOWN} shown"
+            parts.append(f'{opening}<p class="sc-note">{note}</p></div>{scanner_strategy_signals(rows)}</section>')
+    return "".join(parts) + footer
+
+
+def scanner_versions(snapshot: dict) -> list[dict]:
+    """The scanner versions a snapshot read, newest first. With none, one stand-in says whether
+    the folder is not there yet (not started) or could not be read."""
+    scanner = snapshot.get("scanner") if isinstance(snapshot.get("scanner"), dict) else {}
+    versions = [version for version in scanner.get("versions") or () if isinstance(version, dict)]
+    if versions:
+        return versions
+    stand_in = {"version": None, "folder": SCANNER_ROOT, "read_ms": scanner.get("read_ms"), "start": None}
+    if scanner.get("folders") == "failed":
+        files = {"file": "unreadable"}
+        return [{**stand_in, "started": True, "status": files, "state": files, "signals": {"file": "failed"},
+                 "trades": {"file": "failed"}}]
+    files = {"file": "missing"}
+    return [{**stand_in, "started": False, "status": files, "state": files, "signals": files, "trades": files}]
+
+
 def scanner_body(snapshot: dict, problem: str = "", built_at: float | None = None) -> str:
-    scanner = snapshot.get("scanner") if isinstance(snapshot.get("scanner"), dict) else {"status": {"file": "missing"}}
     body = [f'<header class="head"><div><h1>{SCANNER_NAME}</h1>']
     body.append("<p>Read only. This page cannot trade, start, or stop a bot. It refreshes every 10 minutes.</p>")
     age = data_age_caption(built_at)
@@ -9449,7 +10351,8 @@ def scanner_body(snapshot: dict, problem: str = "", built_at: float | None = Non
     body.append("</div></header>")
     if problem:
         body.append(f"<p class='problem'>{html.escape(problem)}</p>")
-    body.append(f'<div class="grid btc-grid">{scanner_card(scanner)}</div>')
+    cards = "".join(scanner_card(version) for version in scanner_versions(snapshot))
+    body.append(f'<div class="grid btc-grid">{cards}</div>')
     return "".join(body)
 
 
