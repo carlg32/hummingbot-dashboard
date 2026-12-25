@@ -108,6 +108,65 @@ DRY_RUNS = (
 DRY_RUN_BY_SLUG = {run["slug"]: run for run in DRY_RUNS}
 DRY_RUN_PATHS = {f"/dry-runs/{run['slug']}": run["slug"] for run in DRY_RUNS}
 
+# The Scanner tab: one paper-only program that watches Binance perps coins and checks every
+# strategy's rules. Its folder, file names and every field and value the page reads are kept
+# here alone, so an agreed format changes in one place; README's Scanner section lists them.
+SCANNER_SLUG = "scanner"
+SCANNER_NAME = "Scanner"
+SCANNER_PATH = f"/dry-runs/{SCANNER_SLUG}"
+SCANNER_FOLDER = "/home/team/hummingbot/scanner/data/dry_run/scanner/v1"
+SCANNER_STATUS_FILE = "status.json"
+SCANNER_SIGNALS_FILE = "signals.jsonl"
+SCANNER_SCHEMA = 1
+SCANNER_FIELDS = {
+    # status.json: one object, rewritten after every check.
+    "schema": "schema",
+    "state": "state",
+    "checked_at": "checked_at",
+    "check_interval": "check_interval_s",
+    "coins": "coins",
+    "coin": "coin",
+    "cells": "cells",
+    "strategies": "strategies",
+    "enabled": "enabled",
+    "closed_trades": "closed_trades",
+    # signals.jsonl: one object per line, appended for every signal, skipped ones included.
+    "signal_time": "ts",
+    "signal_coin": "coin",
+    "signal_strategy": "strategy",
+    "signal_side": "side",
+    "signal_action": "action",
+    "signal_reason": "reason",
+}
+SCANNER_RUN_STATES = {"running": "Running", "stopped": "Stopped"}
+SCANNER_CELL_STATES = {
+    "off": "Off",
+    "quiet": "Quiet",
+    "forming": "Forming",
+    "long_open": "Long open",
+    "short_open": "Short open",
+    "skipped": "Skipped",
+}
+SCANNER_SIDES = {"long": "Long", "short": "Short"}
+SCANNER_ACTIONS = {"opened": "Opened", "skipped": "Skipped"}
+# Grid columns, Squeeze Breakout first and Kalman SuperTrend second as they are switched on;
+# each has its id in the files, its name, and the short name the grid uses on phones.
+SCANNER_STRATEGIES = (
+    ("squeeze-breakout", "Squeeze Breakout", "Squeeze"),
+    ("kalman-supertrend", "Kalman SuperTrend", "Kalman"),
+    ("amd-po3", "AMD Po3", "AMD Po3"),
+    ("session-breakout", "Session Breakout", "Session"),
+    ("adaptive-volatility-trend", "Adaptive Volatility Trend", "Adaptive Vol"),
+)
+SCANNER_STRATEGY_NAMES = {slug: name for slug, name, _short in SCANNER_STRATEGIES}
+SCANNER_TRADES_TARGET = 30
+# Data is too old when the last check is this far behind the moment the page read the file.
+# 30 minutes leaves room for a scanner that checks on each 15-minute candle; one that names a
+# longer check_interval_s gets three of its intervals instead.
+SCANNER_STALE_AFTER_S = 30 * 60
+SCANNER_SIGNALS_SHOWN = 50
+SCANNER_TEXT_MAX = 300  # longest reason kept; coin and strategy names are cut at 40
+
 HIDE = {"hummingbot-api", "hummingbot-postgres", "hummingbot-broker"}
 ORDER = ["hb1", "hb2", "hb3", "hb4", "hb5", "hb6", "hummingbot"]
 PHASES = {"Initial Connector Test", "Live Run Test", "Production Run", "Unlabeled"}
@@ -2902,8 +2961,11 @@ def incus_argv(*args: str) -> list[str]:
     return base + list(args)
 
 
-def dry_run_pull(path: str) -> tuple[str, bytes]:
-    """("ok", bytes), ("missing", b"") or ("failed", b"") for one file inside the practice box."""
+def dry_run_pull(path: str, keep_tail: bool = False) -> tuple[str, bytes]:
+    """("ok", bytes), ("missing", b"") or ("failed", b"") for one file inside the practice box.
+
+    A file over DRY_RUN_MAX_BYTES fails, unless keep_tail asks for its newest whole lines.
+    """
     try:
         result = subprocess.run(
             incus_argv("file", "pull", f"{DRY_RUN_INSTANCE}{path}", "-"),
@@ -2919,7 +2981,11 @@ def dry_run_pull(path: str) -> tuple[str, bytes]:
             return "missing", b""
         return "failed", b""
     if len(result.stdout) > DRY_RUN_MAX_BYTES:
-        return "failed", b""
+        if not keep_tail:
+            return "failed", b""
+        tail = result.stdout[-DRY_RUN_MAX_BYTES:]
+        # The cut lands mid-line; that partial first line is dropped, never parsed.
+        return "ok", tail[tail.find(b"\n") + 1:]
     return "ok", result.stdout
 
 
@@ -3255,8 +3321,129 @@ def reset_dry_run_candles_cache() -> None:
         DRY_RUN_CANDLES_CACHE.clear()
 
 
+def scanner_text(value: object, limit: int = 40) -> str:
+    """One line of text from a scanner file: a string, trimmed and cut; anything else is blank."""
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:limit]
+
+
+def scanner_key(value: object, known: dict) -> str:
+    """A lower-case value the page knows, such as long_open; anything else is blank."""
+    text = value.strip().lower() if isinstance(value, str) else ""
+    return text if text in known else ""
+
+
+def parse_scanner_status(raw: bytes) -> dict | None:
+    """The status.json fields the Scanner page shows, each checked; None unless it is the schema.
+
+    A field that is missing or of the wrong kind is None (a list or table) or blank (a word),
+    so each part of the page can say what it lacks while the rest still shows.
+    """
+    fields = SCANNER_FIELDS
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(body, dict) or body.get(fields["schema"]) != SCANNER_SCHEMA:
+        return None
+    interval = dry_run_decimal(body.get(fields["check_interval"]))
+    coins = None
+    if isinstance(body.get(fields["coins"]), list):
+        coins = []
+        for item in body[fields["coins"]]:
+            if not isinstance(item, dict) or not scanner_text(item.get(fields["coin"])):
+                continue
+            raw_cells = item.get(fields["cells"]) if isinstance(item.get(fields["cells"]), dict) else {}
+            coins.append(
+                {
+                    "coin": scanner_text(item.get(fields["coin"])),
+                    # None: no cell for that strategy; "": a state the page does not know.
+                    "cells": {
+                        slug: scanner_key(raw_cells[slug], SCANNER_CELL_STATES) if slug in raw_cells else None
+                        for slug, _name, _short in SCANNER_STRATEGIES
+                    },
+                }
+            )
+    strategies = None
+    if isinstance(body.get(fields["strategies"]), dict):
+        strategies = {}
+        for slug, _name, _short in SCANNER_STRATEGIES:
+            item = body[fields["strategies"]].get(slug)
+            if not isinstance(item, dict):
+                continue
+            closed = item.get(fields["closed_trades"])
+            enabled = item.get(fields["enabled"])
+            strategies[slug] = {
+                "enabled": enabled if isinstance(enabled, bool) else None,
+                "closed": closed if isinstance(closed, int) and not isinstance(closed, bool) and closed >= 0 else None,
+            }
+    return {
+        "state": scanner_key(body.get(fields["state"]), SCANNER_RUN_STATES),
+        "checked_ms": btc_timestamp_ms(body.get(fields["checked_at"])),
+        "interval_s": float(interval) if interval is not None and interval > 0 else None,
+        "coins": coins,
+        "strategies": strategies,
+    }
+
+
+def parse_scanner_signals(raw: bytes) -> dict:
+    """Every readable signals.jsonl line, newest first, and how many lines could not be read.
+
+    Lines are in the order the scanner appended them, so of two signals at the same time the
+    later line is the newer; a line with no readable time sorts after every timed one.
+    """
+    fields = SCANNER_FIELDS
+    rows, unread = [], 0
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            item = None
+        if not isinstance(item, dict):
+            unread += 1
+            continue
+        rows.append(
+            {
+                "ms": btc_timestamp_ms(item.get(fields["signal_time"])),
+                "coin": scanner_text(item.get(fields["signal_coin"])),
+                "strategy": scanner_text(item.get(fields["signal_strategy"])).lower(),
+                "side": scanner_key(item.get(fields["signal_side"]), SCANNER_SIDES),
+                "action": scanner_key(item.get(fields["signal_action"]), SCANNER_ACTIONS),
+                "reason": scanner_text(item.get(fields["signal_reason"]), SCANNER_TEXT_MAX),
+            }
+        )
+    order = sorted(range(len(rows)), key=lambda i: (rows[i]["ms"] is not None, rows[i]["ms"] or 0, i), reverse=True)
+    return {"rows": [rows[i] for i in order], "unread": unread}
+
+
+def read_scanner_files() -> dict:
+    """status.json and signals.jsonl from the scanner's folder, read only, with the read time.
+
+    The scanner writes status.json after its first check, so until it exists it has not
+    started; a missing folder reads the same. A missing signals.jsonl means no signal yet.
+    """
+    result = {"read_ms": int(time.time() * 1000)}
+    status, raw = dry_run_pull(f"{SCANNER_FOLDER}/{SCANNER_STATUS_FILE}")
+    if status == "missing":
+        result["status"] = {"file": "missing"}
+    else:
+        parsed = parse_scanner_status(raw) if status == "ok" else None
+        result["status"] = {"file": "ok", **parsed} if parsed is not None else {"file": "unreadable"}
+    # signals.jsonl only grows, so a long one is read from its newest whole lines.
+    status, raw = dry_run_pull(f"{SCANNER_FOLDER}/{SCANNER_SIGNALS_FILE}", keep_tail=True)
+    if status == "ok":
+        result["signals"] = {"file": "ok", **parse_scanner_signals(raw)}
+    else:
+        result["signals"] = {"file": status}
+    return result
+
+
 def build_dry_runs() -> dict:
-    """One snapshot for every Dry Runs page: each run's files and Docker state, and the candles."""
+    """One snapshot for every Dry Runs page: each run's files and Docker state, the candles,
+    and the Scanner's files."""
     runs = {}
     for run in DRY_RUNS:
         entry = {"slug": run["slug"]}
@@ -3271,7 +3458,12 @@ def build_dry_runs() -> dict:
             logger.warning("dry-run file read failed: %s", type(exc).__name__)
             entry["paper"] = {"read": False}
         runs[run["slug"]] = entry
-    return {"runs": runs, "market": load_dry_run_candles()}
+    try:
+        scanner = read_scanner_files()
+    except Exception as exc:
+        logger.warning("scanner file read failed: %s", type(exc).__name__)
+        scanner = {"status": {"file": "unreadable"}, "signals": {"file": "failed"}}
+    return {"runs": runs, "market": load_dry_run_candles(), "scanner": scanner}
 
 
 def wallet_text() -> str:
@@ -5048,7 +5240,7 @@ def rail_nav(current: str) -> str:
     items = (
         ("dashboard", "/", "Dashboard"),
         ("bots", "/perps-xemm", "Bots"),
-        ("dryruns", "/dry-runs/" + DRY_RUNS[0]["slug"], "Dry Runs"),
+        ("dryruns", SCANNER_PATH, "Dry Runs"),
         ("accounts", "/accounts", "Accounts"),
         ("notes", "/notes", "Notes"),
         ("tasks", "/tasks", "Tasks"),
@@ -5079,13 +5271,13 @@ def type_tabs(current_slug: str) -> str:
 
 
 def dry_run_tabs(current_slug: str) -> str:
-    """Named tabs for the paper runs, shown above every Dry Runs page."""
+    """Named tabs shown above every Dry Runs page: Scanner first, then each paper run."""
     links = []
-    for run in DRY_RUNS:
-        current_attr = ' aria-current="page"' if run["slug"] == current_slug else ""
-        safe = html.escape(run["name"])
+    for slug, name in ((SCANNER_SLUG, SCANNER_NAME), *((run["slug"], run["name"]) for run in DRY_RUNS)):
+        current_attr = ' aria-current="page"' if slug == current_slug else ""
+        safe = html.escape(name)
         links.append(
-            f'<a href="/dry-runs/{run["slug"]}" aria-label="{safe}"{current_attr}>{safe}</a>'
+            f'<a href="/dry-runs/{slug}" aria-label="{safe}"{current_attr}>{safe}</a>'
         )
     return f'<nav class="type-tabs" aria-label="Dry runs">{"".join(links)}</nav>'
 
@@ -6431,6 +6623,375 @@ def dry_run_page(slug: str, snapshot: dict, problem: str = "", built_at: float |
         dry_run_body(slug, snapshot, problem=problem, built_at=built_at),
         tabs=dry_run_tabs(slug),
         extra_css=DRY_RUN_CSS,
+    )
+
+
+SCANNER_NOT_STARTED = "Scanner not started yet"
+SCANNER_STATUS_NOT_READ = "The scanner's status file was not read"
+# What each part will show, the one line each part carries before the scanner's files exist.
+SCANNER_PART_LINES = {
+    "status": (
+        "Will show whether the scanner is running, stopped or its data is too old, the time of its "
+        "last check, how many coins it watches, its open trades, and how many are long and short."
+    ),
+    "grid": "Will show one row per coin and one column per strategy, each cell one state in words and colour.",
+    "progress": (
+        f"Will show one bar per switched-on strategy, counting its closed paper trades up to "
+        f"{SCANNER_TRADES_TARGET}."
+    ),
+    "signals": (
+        "Will list every signal, newest first: its time, coin, strategy, side, whether a trade "
+        "opened or was skipped, and the reason in plain words."
+    ),
+}
+SCANNER_STATE_MEANINGS = {
+    "off": "strategy switched off",
+    "quiet": "nothing setting up",
+    "forming": "a setup is building",
+    "long_open": "paper long open",
+    "short_open": "paper short open",
+    "skipped": "a signal came but no trade opened",
+}
+SCANNER_SIGNAL_COLUMNS = ("Time", "Coin", "Strategy", "Side", "Result", "Reason")
+
+SCANNER_CSS = """
+.card[data-style="scanner"] { --acc: var(--mm); min-height: 0; gap: 16px; padding: 18px 20px 16px; }
+.sc-card h2 { margin: 0; font: 28px/1.1 Georgia, serif; }
+.sc-intro { font-size: 13.5px; color: var(--soft); }
+.sc-part { padding: 12px 14px; background: var(--bg); border: 1px solid var(--line); border-radius: 12px; min-width: 0; }
+.sc-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; margin-bottom: 8px; }
+.sc-top h3 { margin: 0; }
+.sc-line { margin: 0; font-size: 13.5px; color: var(--soft); }
+.sc-msg { margin: 10px 0 0; padding: 8px 12px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--line)); color: var(--ink); font-size: 13px; }
+.sc-note { margin: 8px 0 0; font-size: 11.5px; color: var(--muted); }
+.pill.bad { color: var(--bad); background: color-mix(in srgb, var(--bad) 16%, var(--card)); }
+.sc-stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin: 0; }
+.sc-stats div { padding: 9px 12px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); min-width: 0; }
+.sc-stats dt { font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.sc-stats dd { margin: 5px 0 0; font: 650 16px/1.25 system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); }
+.sc-stats dd.none { color: var(--muted); font-weight: 600; font-size: 14px; }
+.sc-grid-wrap { overflow-x: auto; }
+.sc-grid { width: 100%; border-collapse: separate; border-spacing: 4px; table-layout: fixed; }
+.sc-grid thead th { padding: 2px 2px 4px; text-align: center; vertical-align: bottom; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); }
+.sc-grid thead th.sc-coin-h { width: 112px; text-align: left; }
+.sc-grid tbody th { padding: 0 4px 0 2px; text-align: left; font: 650 13.5px/1.2 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--ink); overflow-wrap: anywhere; }
+.sc-cell { padding: 0; }
+.sc-cell span, .sc-chip {
+  display: block; padding: 6px 4px; border: 1px solid var(--line); border-radius: 8px; text-align: center;
+  font: 600 12.5px/1.25 system-ui, sans-serif; white-space: nowrap; color: var(--soft); background: var(--card);
+}
+.sc-chip { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; }
+[data-state="off"] > span, .sc-chip[data-state="off"] { color: var(--muted); background: transparent; border-style: dashed; }
+[data-state="quiet"] > span, .sc-chip[data-state="quiet"] { color: var(--soft); background: var(--card); }
+[data-state="forming"] > span, .sc-chip[data-state="forming"] {
+  color: var(--wait); background: var(--wait-bg); border-color: color-mix(in srgb, var(--wait) 45%, var(--line));
+}
+[data-state="long_open"] > span, .sc-chip[data-state="long_open"] {
+  color: var(--ok); background: var(--ok-bg); border-color: color-mix(in srgb, var(--ok) 55%, var(--line)); font-weight: 700;
+}
+[data-state="short_open"] > span, .sc-chip[data-state="short_open"] {
+  color: var(--bad); background: color-mix(in srgb, var(--bad) 16%, var(--card));
+  border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); font-weight: 700;
+}
+[data-state="skipped"] > span, .sc-chip[data-state="skipped"] {
+  color: var(--mm); background: color-mix(in srgb, var(--mm) 14%, var(--card)); border-color: color-mix(in srgb, var(--mm) 45%, var(--line));
+}
+[data-state="none"] > span { color: var(--muted); background: transparent; border-color: transparent; }
+.sc-short { display: none; }
+.sc-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 10px 0 0; padding: 0; list-style: none; font-size: 12px; color: var(--muted); }
+.sc-legend li { display: inline-flex; align-items: center; gap: 6px; }
+.sc-progress { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.sc-progress li { display: grid; grid-template-columns: minmax(0, 220px) minmax(0, 1fr) auto; align-items: center; gap: 12px; font-size: 13.5px; }
+.sc-pname { font-weight: 650; color: var(--ink); }
+.sc-pcount { font: 600 13px/1.2 ui-monospace, "Cascadia Mono", Consolas, monospace; font-variant-numeric: tabular-nums; color: var(--soft); white-space: nowrap; }
+.sc-bar { height: 8px; border-radius: 999px; background: var(--line); overflow: hidden; }
+.sc-bar span { display: block; height: 100%; background: var(--acc); }
+.sc-signals table { width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+.sc-signals th, .sc-signals td { padding: 8px 0 8px 12px; text-align: left; vertical-align: top; border-top: 1px solid var(--line); color: var(--ink); }
+.sc-signals th:first-child, .sc-signals td:first-child { padding-left: 0; }
+.sc-signals thead th { border-top: none; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.sg-time { white-space: nowrap; }
+.sg-coin { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-weight: 650; }
+.sg-side.long { color: var(--ok); font-weight: 650; }
+.sg-side.short { color: var(--bad); font-weight: 650; }
+.sg-result.opened { font-weight: 700; }
+.sg-result.skipped { color: var(--mm); }
+.sg-reason { color: var(--soft); overflow-wrap: anywhere; }
+.sc-foot { display: flex; flex-wrap: wrap; gap: 12px 48px; padding-top: 12px; border-top: 1px solid var(--line); }
+.sc-foot code { font: 600 12.5px/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--ink); overflow-wrap: anywhere; }
+@media (max-width: 900px) {
+  .sc-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 600px) {
+  .card[data-style="scanner"] { padding: 16px 12px 14px; }
+  .sc-part { padding: 10px 8px; }
+  .sc-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .sc-full { display: none; }
+  .sc-short { display: inline; }
+  .sc-grid { border-spacing: 2px; }
+  .sc-grid thead th { font-size: 9.5px; letter-spacing: 0; padding: 0 1px 4px; }
+  .sc-grid thead th.sc-coin-h { width: 64px; }
+  .sc-grid tbody th { font-size: 11.5px; padding-right: 2px; }
+  .sc-cell span { padding: 5px 1px; font-size: 10.5px; line-height: 1.15; white-space: normal; border-radius: 6px; }
+  .sc-progress li { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; }
+  .sc-progress .sc-bar { grid-column: 1 / -1; grid-row: 2; }
+  .sc-signals thead { display: none; }
+  .sc-signals table, .sc-signals tbody { display: block; }
+  .sc-signals tr { display: flex; flex-wrap: wrap; gap: 2px 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .sc-signals td { padding: 0; border: 0; font-size: 13px; }
+  .sc-signals td.sg-reason { flex-basis: 100%; }
+}
+@media (max-width: 360px) {
+  .sc-grid thead th.sc-coin-h { width: 50px; }
+  .sc-grid thead th { text-transform: none; }
+  .sc-grid tbody th { font-size: 10.5px; }
+  .sc-cell span { font-size: 10px; }
+}
+"""
+
+
+def scanner_status_part(status: dict, read_ms: int | None) -> str:
+    """The status line: running, stopped or data too old, last check, coins, open trades."""
+    opening = '<section class="sc-part" aria-label="Status"><div class="sc-top"><h3>Status</h3></div>'
+    if status.get("file") == "missing":
+        return f'{opening}<p class="sc-line">{SCANNER_PART_LINES["status"]}</p></section>'
+    if status.get("file") != "ok":
+        return f'{opening}<p class="sc-line">Status file not read</p></section>'
+    checked = status.get("checked_ms")
+    interval = status.get("interval_s")
+    stale_after = max(SCANNER_STALE_AFTER_S, 3 * interval) if interval else SCANNER_STALE_AFTER_S
+    age_s = (read_ms - checked) / 1000 if checked is not None and read_ms is not None else None
+    stale = age_s is not None and age_s > stale_after
+    if status.get("state") == "stopped":
+        pill = '<span class="pill wait">Stopped</span>'
+    elif stale:
+        pill = '<span class="pill bad">Data too old</span>'
+    elif status.get("state") == "running":
+        pill = '<span class="pill ok">Running</span>'
+    else:
+        pill = '<span class="pill other">Not in the status file</span>'
+    coins = status.get("coins")
+
+    def stat(label: str, value: str | None) -> str:
+        if value is None:
+            return f'<div><dt>{label}</dt><dd class="none">&mdash;</dd></div>'
+        return f"<div><dt>{label}</dt><dd>{value}</dd></div>"
+
+    if coins is None:
+        watched = open_count = sides = None
+    else:
+        cells = [state for coin in coins for state in coin["cells"].values()]
+        longs, shorts = cells.count("long_open"), cells.count("short_open")
+        watched, open_count = str(len(coins)), str(longs + shorts)
+        sides = f"{longs} long &middot; {shorts} short"
+    parts = [
+        opening,
+        '<dl class="sc-stats">',
+        stat("State", pill),
+        stat("Last check", html.escape(manila_time(checked)) if checked is not None else None),
+        stat("Coins watched", watched),
+        stat("Open trades", open_count),
+        stat("Long vs short", sides),
+        "</dl>",
+    ]
+    if stale and status.get("state") != "stopped":
+        old = format_age(age_s).removesuffix(" ago")
+        parts.append(
+            f'<p class="sc-msg" role="status">Data too old: the last check was {html.escape(old)} old '
+            "when the page read the file, so the states below may have changed.</p>"
+        )
+    if checked is None:
+        parts.append('<p class="sc-note">The status file gives no time of last check.</p>')
+    parts.append("</section>")
+    return "".join(parts)
+
+
+def scanner_grid_part(status: dict) -> str:
+    """Coins as rows and the five strategies as columns, each cell one state in words and colour."""
+    heads = "".join(
+        f'<th scope="col" title="{html.escape(name)}"><span class="sc-full">{html.escape(name)}</span>'
+        f'<span class="sc-short">{html.escape(short)}</span></th>'
+        for _slug, name, short in SCANNER_STRATEGIES
+    )
+    head = f'<thead><tr><th scope="col" class="sc-coin-h">Coin</th>{heads}</tr></thead>'
+    legend = (
+        '<ul class="sc-legend" aria-label="Cell states">'
+        + "".join(
+            f'<li><span class="sc-chip" data-state="{key}">{label}</span>{SCANNER_STATE_MEANINGS[key]}</li>'
+            for key, label in SCANNER_CELL_STATES.items()
+        )
+        + "</ul>"
+    )
+    opening = '<section class="sc-part" aria-label="Coins and strategies"><div class="sc-top"><h3>Coins and strategies</h3></div>'
+    coins = status.get("coins") if status.get("file") == "ok" else None
+    if not coins:
+        if status.get("file") == "missing":
+            line = SCANNER_PART_LINES["grid"]
+        elif status.get("file") != "ok":
+            line = "Status file not read"
+        elif coins is None:
+            line = "Coins not in the status file"
+        else:
+            line = "No coins in the status file"
+        table = f'<div class="sc-grid-wrap"><table class="sc-grid">{head}</table></div>'
+        return f'{opening}{table}<p class="sc-line">{line}</p>{legend}</section>'
+    rows = []
+    for coin in coins:
+        cells = []
+        for slug, _name, _short in SCANNER_STRATEGIES:
+            state = coin["cells"].get(slug)
+            if state:
+                cells.append(f'<td class="sc-cell" data-state="{state}"><span>{SCANNER_CELL_STATES[state]}</span></td>')
+            else:
+                why = "Not in the status file" if state is None else "State not known to this page"
+                cells.append(f'<td class="sc-cell" data-state="none"><span title="{why}">&mdash;</span></td>')
+        rows.append(f'<tr><th scope="row">{html.escape(coin["coin"])}</th>{"".join(cells)}</tr>')
+    table = f'<div class="sc-grid-wrap"><table class="sc-grid">{head}<tbody>{"".join(rows)}</tbody></table></div>'
+    return f"{opening}{table}{legend}</section>"
+
+
+def scanner_progress_part(status: dict) -> str:
+    """One bar per switched-on strategy, counting its closed paper trades to the target."""
+    title = f"Progress to {SCANNER_TRADES_TARGET} closed trades"
+    opening = f'<section class="sc-part" aria-label="{title}"><div class="sc-top"><h3>{title}</h3></div>'
+    if status.get("file") == "missing":
+        return f'{opening}<p class="sc-line">{SCANNER_PART_LINES["progress"]}</p></section>'
+    if status.get("file") != "ok":
+        return f'{opening}<p class="sc-line">Status file not read</p></section>'
+    strategies = status.get("strategies")
+    if strategies is None:
+        return f'{opening}<p class="sc-line">Strategies not in the status file</p></section>'
+    rows = []
+    for slug, name, _short in SCANNER_STRATEGIES:
+        item = strategies.get(slug)
+        if not item or item["enabled"] is not True:
+            continue
+        closed = item["closed"]
+        safe = html.escape(name)
+        if closed is None:
+            count, width = "&mdash; closed trades not in the status file", 0
+            aria = f'aria-label="{safe}: closed trades not read"'
+        else:
+            count = f"{closed} of {SCANNER_TRADES_TARGET}"
+            width = min(100, closed * 100 // SCANNER_TRADES_TARGET)
+            aria = (
+                f'aria-label="{safe}: {closed} of {SCANNER_TRADES_TARGET} closed trades" '
+                f'aria-valuenow="{min(closed, SCANNER_TRADES_TARGET)}"'
+            )
+        rows.append(
+            f'<li><span class="sc-pname">{safe}</span>'
+            f'<span class="sc-bar" role="progressbar" aria-valuemin="0" aria-valuemax="{SCANNER_TRADES_TARGET}" {aria}>'
+            f'<span style="width: {width}%"></span></span>'
+            f'<span class="sc-pcount">{count}</span></li>'
+        )
+    if not rows:
+        return f'{opening}<p class="sc-line">No strategy is switched on yet</p></section>'
+    return f'{opening}<ul class="sc-progress">{"".join(rows)}</ul></section>'
+
+
+def scanner_signals_part(signals: dict, started: bool) -> str:
+    """The latest signals, newest first: time, coin, strategy, side, opened or skipped, reason."""
+    head = "<thead><tr>" + "".join(f'<th scope="col">{name}</th>' for name in SCANNER_SIGNAL_COLUMNS) + "</tr></thead>"
+    opening = '<section class="sc-part sc-signals" aria-label="Latest signals"><div class="sc-top"><h3>Latest signals</h3>'
+    rows = signals.get("rows") if signals.get("file") == "ok" else None
+    if not rows:
+        if signals.get("file") not in {"ok", "missing"}:
+            line = "The signals file was not read"
+        elif not started:
+            line = SCANNER_PART_LINES["signals"]
+        else:
+            line = "No signals yet"
+        table = f"<table>{head}</table>" if not started else ""
+        note = ""
+        if signals.get("unread"):
+            note = f'<p class="sc-note">{signals["unread"]} unreadable lines left out.</p>'
+        return f'{opening}</div>{table}<p class="sc-line">{line}</p>{note}</section>'
+    count = f"{len(rows)} signal{'' if len(rows) == 1 else 's'} &middot; newest first, Manila time"
+    if len(rows) > SCANNER_SIGNALS_SHOWN:
+        count += f" &middot; latest {SCANNER_SIGNALS_SHOWN} shown"
+    body = []
+    dash = "&mdash;"
+    for row in rows[:SCANNER_SIGNALS_SHOWN]:
+        strategy = SCANNER_STRATEGY_NAMES.get(row["strategy"]) or row["strategy"]
+        side = SCANNER_SIDES.get(row["side"])
+        action = SCANNER_ACTIONS.get(row["action"])
+        body.append(
+            "<tr>"
+            f'<td class="sg-time">{html.escape(manila_time(row["ms"])) if row["ms"] is not None else dash}</td>'
+            f'<td class="sg-coin">{html.escape(row["coin"]) or dash}</td>'
+            f'<td class="sg-strategy">{html.escape(strategy) or dash}</td>'
+            f'<td class="sg-side {row["side"]}">{side or dash}</td>'
+            f'<td class="sg-result {row["action"]}">{action or dash}</td>'
+            f'<td class="sg-reason">{html.escape(row["reason"]) or dash}</td>'
+            "</tr>"
+        )
+    note = ""
+    if signals.get("unread"):
+        note = f'<p class="sc-note">{signals["unread"]} unreadable lines left out.</p>'
+    return (
+        f'{opening}<p class="sc-note">{count}</p></div>'
+        f'<table>{head}<tbody>{"".join(body)}</tbody></table>{note}</section>'
+    )
+
+
+def scanner_card(scanner: dict) -> str:
+    """The Scanner tab's one card: status line, coin grid, progress and latest signals."""
+    status = scanner.get("status") if isinstance(scanner.get("status"), dict) else {"file": "unreadable"}
+    signals = scanner.get("signals") if isinstance(scanner.get("signals"), dict) else {"file": "failed"}
+    started = status.get("file") != "missing"
+    parts = ['<article class="card sc-card" data-style="scanner">']
+    if not started:
+        parts.append(f'<div class="dry-note" role="status">{SCANNER_NOT_STARTED}</div>')
+    elif status.get("file") != "ok":
+        parts.append(f'<div class="dry-note" role="status">{SCANNER_STATUS_NOT_READ}</div>')
+    parts.append(
+        '<header class="btc-head"><div class="btc-id">'
+        f"<h2>{SCANNER_NAME}</h2>"
+        '<div class="tags"><span class="chip chip-paper">Paper</span></div>'
+        f'<div class="btc-venue"><b>{html.escape(DRY_RUN_VENUE)}</b></div>'
+        "</div></header>"
+    )
+    if not started:
+        parts.append(
+            '<p class="sc-intro">A paper-only program that will watch Binance perps coins and check the '
+            "rules of all five strategies. Until its files exist this page shows no coins, signals or "
+            f"numbers, and it picks the scanner up by itself once its {SCANNER_STATUS_FILE} appears.</p>"
+        )
+    parts.append(scanner_status_part(status, scanner.get("read_ms")))
+    parts.append(scanner_grid_part(status))
+    parts.append(scanner_progress_part(status))
+    parts.append(scanner_signals_part(signals, started))
+    parts.append(
+        '<footer class="sc-foot">'
+        f'<div><h3>Files</h3><code>{SCANNER_STATUS_FILE}</code> &middot; <code>{SCANNER_SIGNALS_FILE}</code></div>'
+        f'<div><h3>Folder in the practice box</h3><code>{html.escape(SCANNER_FOLDER)}/</code></div>'
+        "</footer></article>"
+    )
+    return "".join(parts)
+
+
+def scanner_body(snapshot: dict, problem: str = "", built_at: float | None = None) -> str:
+    scanner = snapshot.get("scanner") if isinstance(snapshot.get("scanner"), dict) else {"status": {"file": "missing"}}
+    body = [f'<header class="head"><div><h1>{SCANNER_NAME}</h1>']
+    body.append("<p>Read only. This page cannot trade, start, or stop a bot. It refreshes every 10 minutes.</p>")
+    age = data_age_caption(built_at)
+    if age:
+        body.append(f'<p class="acct">{html.escape(age)}</p>')
+    body.append("</div></header>")
+    if problem:
+        body.append(f"<p class='problem'>{html.escape(problem)}</p>")
+    body.append(f'<div class="grid btc-grid">{scanner_card(scanner)}</div>')
+    return "".join(body)
+
+
+def scanner_page(snapshot: dict, problem: str = "", built_at: float | None = None) -> bytes:
+    """The Scanner tab, first under the Dry Runs rail icon; it only displays the scanner's files."""
+    return document(
+        f"{SCANNER_NAME} · Hummingbot",
+        "dryruns",
+        scanner_body(snapshot, problem=problem, built_at=built_at),
+        tabs=dry_run_tabs(SCANNER_SLUG),
+        extra_css=DRY_RUN_CSS + SCANNER_CSS,
     )
 
 
@@ -8896,6 +9457,24 @@ def serve_dry_run(slug: str) -> bytes:
     return dry_run_page(slug, runs or {}, problem=problem, built_at=built_at)
 
 
+def serve_scanner() -> bytes:
+    """Last known Dry Runs snapshot's Scanner part at once; the file reads stay in the background."""
+    schedule_page_refresh("dryruns")
+    with PAGE_CACHE_LOCK:
+        runs = PAGE_STATE["dryruns"]["runs"]
+        problem = PAGE_STATE["dryruns"]["problem"]
+        built_at = PAGE_STATE["dryruns"]["built_at"]
+    if runs is None and not problem:
+        return loading_page(
+            "dryruns",
+            f"{SCANNER_NAME} · Hummingbot",
+            SCANNER_NAME,
+            "Loading the scanner…",
+            tabs=dry_run_tabs(SCANNER_SLUG),
+        )
+    return scanner_page(runs or {}, problem=problem, built_at=built_at)
+
+
 TYPE_PATHS = {"/" + slug: slug for slug, _name in BOT_TYPES}
 TYPE_PATHS["/" + UNLABELED_SLUG] = UNLABELED_SLUG
 
@@ -8979,6 +9558,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in TYPE_PATHS:
             self._send_html(serve_type(TYPE_PATHS[path]))
+            return
+        if path == SCANNER_PATH:
+            self._send_html(serve_scanner())
             return
         if path in DRY_RUN_PATHS:
             self._send_html(serve_dry_run(DRY_RUN_PATHS[path]))

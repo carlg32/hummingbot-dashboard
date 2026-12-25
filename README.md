@@ -7,7 +7,7 @@ A left rail of large icons (a top bar on a phone) switches between six sections,
 - **Dashboard** (the default at `/`): stat tiles only, no bot cards. It shows Total Balance and the account count equal to the Accounts page, each with a Spot, Perps and Vault split; the Running, With data and On standby bot counts; and one P&L tile for each of the six bot types in the order Perps XEMM, Spot XEMM, Arbitrage, Market Making, Perps Directional, BTC Spot Directional, each with its bot count and linking to its page. A run whose P&L the review left null (or whose trading numbers could not be read) is skipped and the tile says how many. An Unlabeled strip appears only when an untyped bot exists, and opens `/unlabeled`. A Dashboard visit schedules both the Dashboard and Accounts snapshots; account figures say Loading until the Accounts snapshot exists.
 - **Bots**: one rail icon marked current on every type page, with named tabs for the six types at `/perps-xemm`, `/spot-xemm`, `/arbitrage`, `/market-making`, `/perps-directional` and `/btc-spot-directional`, plus `/unlabeled` for untyped bots. Each type page shows today's bot cards, unchanged, for bots of that type, a header with the type name, bot count and the same P&L as its Dashboard tile, any skipped-run count, that type's standby bots by name, and the wallet line. The exception is `BTC Spot Directional` bots, which use the full-width card described below. A type with no bots says so and names the labels file (`/var/lib/openbot/bot-labels.yml`). Type comes from the labels file's `style` line, ignoring case; `Directional` reads as Perps Directional, `BTC Spot Directional` is its own type, and anything outside the six types (`Unlabeled`, `XEMM`, or no label) is untyped and listed at `/unlabeled`. `bot-labels.example.yml` lists the six names.
 - **Profit and leftovers** at `/spot-xemm/leftovers`, under the Spot XEMM tab: what the bots earned from trading, what the coins left over from those runs earned or lost, and the two added together. `/spot-xemm` shows the same four headline numbers above its bot cards and links here. See Leftover coins below.
-- **Dry Runs**: one flask icon, after Bots, marked current on every Dry Runs page, with five named tabs: Session Breakout at `/dry-runs/session-breakout` (the icon opens it), Squeeze Breakout at `/dry-runs/squeeze-breakout`, AMD Po3 at `/dry-runs/amd-po3`, Adaptive Volatility Trend at `/dry-runs/adaptive-volatility-trend` and Kalman SuperTrend Sentinel at `/dry-runs/kalman-supertrend`. Each page shows one paper run's full-width card, read only. See Dry Runs below.
+- **Dry Runs**: one flask icon, after Bots, marked current on every Dry Runs page, with six named tabs: Scanner at `/dry-runs/scanner` (the icon opens it), then Session Breakout at `/dry-runs/session-breakout`, Squeeze Breakout at `/dry-runs/squeeze-breakout`, AMD Po3 at `/dry-runs/amd-po3`, Adaptive Volatility Trend at `/dry-runs/adaptive-volatility-trend` and Kalman SuperTrend Sentinel at `/dry-runs/kalman-supertrend`. Scanner shows the planned scanner's status, coin grid, progress and signals, and says Scanner not started yet until its files exist; each other page shows one paper run's full-width card, read only. See Dry Runs below.
 - **Accounts** at `/accounts`: every connector Hummingbot has keys for except KuCoin, such as Binance, Hyperliquid, Evedex, GRVT, Lighter, dYdX and Derive, with the balances each exchange reports as a USDT total and a pie chart, split into Spot, Perps and Vault sections (bot keys by market from the connector; `_perpetual` is perps); a Vault wallet with a public address shows the chain balances last saved for it
 - **Notes** at `/notes`: one searchable grid of notes (words and `#tag`, focused with `/`), tag chips with counts, and Manage tags to add, rename, merge or delete tags. New note (or the `n` key) opens an editor with title, body, tags and pin; Ctrl+Enter saves, and Escape asks before dropping edits. Pinned notes sit above Others, and a 2 or 4 column switch is remembered by the browser.
 - **Tasks** at `/tasks`: two fixed cards, Hummingbot first and Duma second, side by side on a wide screen and stacked on a phone. Each has its open count, an add row that clears after saving, open tasks with dated ones earliest first then undated newest first, Overdue/Today/date chips by Manila date, a WIP toggle chip, Edit (title, due date, list), Delete with a confirm, and a Done section with Clear done and a confirm. Ticking a task moves it to Done.
@@ -100,7 +100,7 @@ The table has the columns Run, Date, Net P&L, Pair, Venues and Volume. It reads 
 
 ## Dry Runs
 
-The five Dry Runs pages show paper runs of perps strategies that trade with paper money inside a separate practice machine (the Incus instance `openrig-sandbox`, which runs its own Docker). They are read only: they cannot trade, start, or stop a bot, and they write nothing to the run's files. Each page says so and refreshes every 10 minutes.
+The five strategy pages under Dry Runs show paper runs of perps strategies that trade with paper money inside a separate practice machine (the Incus instance `openrig-sandbox`, which runs its own Docker). They are read only: they cannot trade, start, or stop a bot, and they write nothing to the run's files. Each page says so and refreshes every 10 minutes.
 
 Each page has one card in the BTC Spot Directional card's layout:
 
@@ -125,13 +125,63 @@ A run has not started until its `state.json` exists: until then, and when its fo
 
 The container's state comes from `docker inspect` inside the practice machine; a container that does not exist yet reads No container yet. Bot running means the container's process list (`docker top`) includes the paper runner, `run_dry.py`. The page service runs as root and calls `incus` directly; anyone else calls it through `sudo -n`. No connector login file is opened.
 
-The candles are daily SOL-USDT perps candles from Binance's public `fapi/v1/klines` endpoint, with no key. They are cached in memory for ten minutes, and the last good candles stay in use if a later fetch fails. When no candles were read, the chart says Chart unavailable right now and the rest of the card stays. All five pages share one snapshot, built in the background like the other pages, so a page request never waits on the practice machine.
+The candles are daily SOL-USDT perps candles from Binance's public `fapi/v1/klines` endpoint, with no key. They are cached in memory for ten minutes, and the last good candles stay in use if a later fetch fails. When no candles were read, the chart says Chart unavailable right now and the rest of the card stays. All six Dry Runs pages share one snapshot, built in the background like the other pages, so a page request never waits on the practice machine; the snapshot also reads the Scanner's two files (see Scanner below).
 
 ### Paper transactions
 
 The table is built from the same three files. A runner writes an `entry` event to `events.jsonl` when it opens a paper position, keeps the position in `state.json` while it is open, and appends one `trades.jsonl` row when it closes it; an entry found in more than one of them is one row, matched by side and time. Each closed trade gives an exit row at `exit_ts_utc` and `exit_price`, and its entry row at `entry_ts_utc` and `entry_price` when no event already gave it; an open position gives its entry row. The SOL amount is the event's `qty`, the trade's `quantity` or the position's `qty`.
 
 Total value is the paper balance after the row, explained in a note under the table. Every runner moves the paper balance only when a trade closes, by that trade's net P&L, and saves the result as `virtual_balance_after_usdt`, which is the exit row's Total value. An entry leaves the balance where the last close, or Start capital, left it, so its row shows that balance. Fee is the trade's `fees_usdt`, its entry and exit fees together, on the exit row; the runners record no separate entry fee, so entry rows show a dash. Any other value the files do not hold, such as a missing quantity, also shows a dash, and nothing is estimated. Like the BTC table, the Fee column is hidden on phones. A run that has not started says No paper trades yet; an unreadable `state.json` or `trades.jsonl` says Paper trades unavailable right now.
+
+### Scanner
+
+`/dry-runs/scanner`, the first Dry Runs tab and the page the flask icon opens, shows the scanner: one planned paper-only program that watches Binance perps coins and checks the rules of all five strategies. The page only displays; it has no button that starts, stops or trades, and it does not run the scanner. One full-width card shows, top to bottom:
+
+- **Status**: Running, Stopped or Data too old; the Manila time of the last check; coins watched; open trades; and how many are long and short. Open trades, long and short are counted from the grid's Long open and Short open cells.
+- **Coins and strategies**: one row per coin and one column per strategy, in the order Squeeze Breakout, Kalman SuperTrend, AMD Po3, Session Breakout, Adaptive Volatility Trend. Each cell is one state in words and colour: Off, Quiet, Forming, Long open, Short open or Skipped, with a key under the grid. On a phone the columns take short names (Squeeze, Kalman, AMD Po3, Session, Adaptive Vol) and the cell words wrap.
+- **Progress to 30 closed trades**: one bar per strategy that is switched on.
+- **Latest signals**: newest first, the latest 50, each with its Manila time, coin, strategy, side, Opened or Skipped, and the reason. On a phone each signal is a block with the reason on its own line.
+
+Profit per strategy, profit per coin and a candle chart are left out until there are closed trades.
+
+Until `status.json` exists, and while the folder does not exist, the card says Scanner not started yet. It still shows the four parts, each with one line on what it will show, the grid's column names and the state key, but no coin, signal or number. A later snapshot picks the scanner up by itself.
+
+The page reads two files from `/home/team/hummingbot/scanner/data/dry_run/scanner/v1/` in the practice machine with `incus file pull`, in the same snapshot as the strategy pages. The folder, the file names and every field name and value sit together near the top of `server.py` (`SCANNER_FOLDER`, `SCANNER_FIELDS` and the value tables after it), so a change to the format is made there.
+
+`status.json` is one object, rewritten after each check:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema` | number | `1`; any other value reads as a file not read |
+| `state` | text | `running` or `stopped` |
+| `checked_at` | text or number | time of the last check: ISO 8601 with a zone, such as `2026-12-25T03:05:00Z`, or Unix seconds or milliseconds |
+| `check_interval_s` | number, optional | seconds between checks; see Data too old below |
+| `coins` | list | one object per coin watched, in the grid's row order |
+| `coins[].coin` | text | the coin as shown, such as `BTC` or `1000PEPE` |
+| `coins[].cells` | object | one state per strategy id: `off`, `quiet`, `forming`, `long_open`, `short_open` or `skipped` |
+| `strategies` | object | one object per strategy id |
+| `strategies.<id>.enabled` | true or false | switched on; only these get a progress bar |
+| `strategies.<id>.closed_trades` | whole number | closed paper trades so far |
+
+The strategy ids are `squeeze-breakout`, `kalman-supertrend`, `amd-po3`, `session-breakout` and `adaptive-volatility-trend`.
+
+`signals.jsonl` holds one object per line, appended for every signal, skipped ones included:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `ts` | text or number | the signal's time, written like `checked_at` |
+| `coin` | text | as in `coins[].coin` |
+| `strategy` | text | a strategy id |
+| `side` | text | `long` or `short` |
+| `action` | text | `opened` or `skipped` |
+| `reason` | text | the reason in plain words, shown as written (the first 300 characters) |
+
+Missing, partial or old files never break the page:
+
+- **Data too old**: the last check is more than 30 minutes behind the moment the page read the file, or more than three `check_interval_s` when that is longer. The grid, progress and signals still show, under a line saying the states may have changed. A `stopped` scanner reads Stopped however old its last check.
+- **Not read**: a `status.json` that is not valid JSON, or not schema 1, makes the card say The scanner's status file was not read, and the status, grid and progress parts say Status file not read; the signals still show.
+- **Missing fields**: each part says what it lacks, such as a dash in the status line, Coins not in the status file, Strategies not in the status file, or a dash for a missing closed-trade count. A cell that is missing or holds a state the page does not know shows a dash.
+- **Signals**: a missing `signals.jsonl` after the scanner started says No signals yet. An unreadable line is left out and counted under the table. A file over 1 MiB is read from its newest whole lines.
 
 ## Account balances
 

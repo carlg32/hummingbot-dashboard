@@ -129,7 +129,7 @@ Intents:
   Spot XEMM run summaries, with money format, not-read values, pair halves shown once,
   venue names, escaped values and bad files skipped and logged once.
 - Dry Runs captain's ask: a Dry Runs rail icon right after Bots (current on both its pages,
-  opening Session Breakout), two named tabs at /dry-runs/session-breakout and
+  opening Session Breakout until the Scanner ask below), two named tabs at /dry-runs/session-breakout and
   /dry-runs/squeeze-breakout, and read-only full-width cards in the BTC Spot Directional
   layout: container and bot state, a Paper chip and never Real orders, Binance perps
   SOL-USDT, daily candles from Binance public klines only (30D default, 90D, 1Y remembered),
@@ -146,6 +146,16 @@ Intents:
   A run says Dry run has not started until its state.json exists and then picks it up by
   itself, and a missing folder or field does not break the page. Squeeze Breakout, whose
   paper run in hb-squeeze-breakout started at 12:37 AM Manila on Dec 25, shows its real state.
+- Scanner captain's ask: a Scanner tab first in Dry Runs at /dry-runs/scanner, which the Dry Runs
+  icon opens instead of Session Breakout; the five strategy tabs and their addresses stay. The page
+  only displays, top to bottom: a status line (running, stopped or data too old, last check, coins
+  watched, open trades, long vs short), a coins by five strategies grid whose cells each read one
+  state in words and colour (Off, Quiet, Forming, Long open, Short open, Skipped), progress to 30
+  closed trades per switched-on strategy, and the latest signals newest first (time, coin,
+  strategy, side, opened or skipped, reason). Until its status.json exists it says Scanner not
+  started yet with the layout and one line per part, and never sample data; missing, partial or
+  old files show a plain message. It reads status.json and signals.jsonl from
+  home/team/hummingbot/scanner/data/dry_run/scanner/v1/ the same read-only way as the paper runs.
 """
 
 import http.client
@@ -376,13 +386,14 @@ def expected_tabs(current_slug):
     return [(f"/{slug}", name, slug == current_slug) for slug, name in BOT_TYPE_ORDER]
 
 
-# The rail in order: HUD-87's Notes and Tasks behind the divider, and the Dry Runs captain's
-# ask placing Dry Runs right after Bots. test_rail_has_six_items_behind_a_divider_on_every_page_
-# and_phone_bar owns this order; the other rail checks read it from here.
+# The rail in order: HUD-87's Notes and Tasks behind the divider, the Dry Runs captain's ask
+# placing Dry Runs right after Bots, and the Scanner captain's ask making its icon open Scanner.
+# test_rail_has_six_items_behind_a_divider_on_every_page_and_phone_bar owns this order; the
+# other rail checks read it from here.
 RAIL = (
     ("/", "Dashboard"),
     ("/perps-xemm", "Bots"),
-    ("/dry-runs/session-breakout", "Dry Runs"),
+    ("/dry-runs/scanner", "Dry Runs"),
     ("/accounts", "Accounts"),
     ("/notes", "Notes"),
     ("/tasks", "Tasks"),
@@ -5881,6 +5892,7 @@ class NotesTasksTest(unittest.TestCase):
         pages = {
             "dashboard": (server.page([], []), "Dashboard"),
             "bots": (server.type_page("spot-xemm", [], ""), "Bots"),
+            "scanner": (server.scanner_page({}), "Dry Runs"),
             "session breakout": (server.dry_run_page("session-breakout", {}), "Dry Runs"),
             "squeeze breakout": (server.dry_run_page("squeeze-breakout", {}), "Dry Runs"),
             "amd po3": (server.dry_run_page("amd-po3", {}), "Dry Runs"),
@@ -5903,7 +5915,7 @@ class NotesTasksTest(unittest.TestCase):
                 self.assertEqual(
                     shell.rail_sequence,
                     [
-                        "a:/", "a:/perps-xemm", "a:/dry-runs/session-breakout", "a:/accounts",
+                        "a:/", "a:/perps-xemm", "a:/dry-runs/scanner", "a:/accounts",
                         "divider", "a:/notes", "a:/tasks",
                     ],
                 )
@@ -6475,6 +6487,75 @@ DRY_RUN_TABS = (
 # The one folder each paper run is read from, as the captain named it.
 DRY_RUN_PULL_RE = re.compile(r"openrig-sandbox/home/team/hummingbot/([a-z0-9-]+)/data/dry_run/\1/v1/([a-z.]+)")
 
+# The Scanner's two files in the format the Scanner captain's ask proposed. The scanner is not
+# built yet, so this is sample data, kept to tests: 20 Binance USDT perps, Squeeze Breakout and
+# Kalman SuperTrend switched on (in that order), the other three off, checked at 11:05 AM Manila.
+SCANNER_COINS = (
+    "BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "AVAX", "LINK", "SUI",
+    "LTC", "DOT", "TRX", "BCH", "NEAR", "APT", "ARB", "OP", "1000PEPE", "WIF",
+)
+SCANNER_LIVE_CELLS = {
+    "BTC": ("forming", "long_open"),
+    "ETH": ("long_open", "quiet"),
+    "SOL": ("short_open", "forming"),
+    "DOGE": ("skipped", "quiet"),
+    "AVAX": ("skipped", "quiet"),
+}
+
+
+def scanner_status(**changes):
+    body = {
+        "schema": 1,
+        "state": "running",
+        "checked_at": "2026-12-25T03:05:00Z",
+        "check_interval_s": 300,
+        "coins": [
+            {
+                "coin": coin,
+                "cells": {
+                    "squeeze-breakout": SCANNER_LIVE_CELLS.get(coin, ("quiet", "quiet"))[0],
+                    "kalman-supertrend": SCANNER_LIVE_CELLS.get(coin, ("quiet", "quiet"))[1],
+                    "amd-po3": "off",
+                    "session-breakout": "off",
+                    "adaptive-volatility-trend": "off",
+                },
+            }
+            for coin in SCANNER_COINS
+        ],
+        "strategies": {
+            "squeeze-breakout": {"enabled": True, "closed_trades": 4},
+            "kalman-supertrend": {"enabled": True, "closed_trades": 1},
+            "amd-po3": {"enabled": False, "closed_trades": 0},
+            "session-breakout": {"enabled": False, "closed_trades": 0},
+            "adaptive-volatility-trend": {"enabled": False, "closed_trades": 0},
+        },
+    }
+    body.update(changes)
+    return json.dumps(body).encode()
+
+
+SCANNER_STATUS = scanner_status()
+# Oldest first, as the scanner appends them.
+SCANNER_SIGNALS = b"".join(
+    json.dumps(line).encode() + b"\n"
+    for line in (
+        {"ts": "2026-12-24T22:15:00Z", "coin": "ETH", "strategy": "squeeze-breakout", "side": "long",
+         "action": "opened", "reason": "Bands were inside the Keltner channel for 22 bars, then a 15m close "
+         "broke above the upper band on 1.9x average volume"},
+        {"ts": "2026-12-25T00:45:00Z", "coin": "SOL", "strategy": "squeeze-breakout", "side": "short",
+         "action": "opened", "reason": "15m close broke below the lower band after a 17-bar squeeze"},
+        {"ts": "2026-12-25T01:30:00Z", "coin": "DOGE", "strategy": "squeeze-breakout", "side": "long",
+         "action": "skipped", "reason": "Spread was 4.1 bps, above the 3 bps limit"},
+        {"ts": "2026-12-25T02:00:00Z", "coin": "BTC", "strategy": "kalman-supertrend", "side": "long",
+         "action": "opened", "reason": "Price closed above the Kalman SuperTrend line and the filter turned up"},
+        {"ts": "2026-12-25T02:50:00Z", "coin": "AVAX", "strategy": "squeeze-breakout", "side": "short",
+         "action": "skipped", "reason": "Already 3 open trades, the most allowed at once"},
+    )
+)
+SCANNER_FOLDER_PULLED = "openrig-sandbox/home/team/hummingbot/scanner/data/dry_run/scanner/v1"
+# The page read the files 95 seconds after that 11:05 AM check.
+SCANNER_READ_AT = datetime(2026, 12, 25, 3, 6, 35, tzinfo=timezone.utc).timestamp()
+
 
 class FakePracticeBox:
     """Stands in for incus: answers file pulls from each paper run's folder, by run, and the
@@ -6609,15 +6690,18 @@ class DryRunsTest(unittest.TestCase):
                 mock.patch.object(server.urllib.request, "urlopen", side_effect=klines):
             return server.build_dry_runs()
 
-    def test_dry_runs_icon_stays_current_on_every_page_with_five_named_tabs(self):
-        for slug, _name in DRY_RUN_TABS:
+    def test_dry_runs_icon_stays_current_on_every_page_with_scanner_first_then_five_named_tabs(self):
+        pages = [("scanner", server.scanner_page({}))]
+        pages += [(slug, server.dry_run_page(slug, {})) for slug, _name in DRY_RUN_TABS]
+        for slug, payload in pages:
             with self.subTest(slug=slug):
-                page = server.dry_run_page(slug, {}).decode()
+                page = payload.decode()
                 shell = parse_shell(page)
                 self.assertEqual([item["label"] for item in shell.nav if item["current"]], ["Dry Runs"])
                 self.assertEqual(
                     [(tab["href"], tab["label"], tab["current"]) for tab in shell.tabs],
                     [
+                        ("/dry-runs/scanner", "Scanner", slug == "scanner"),
                         ("/dry-runs/session-breakout", "Session Breakout", slug == "session-breakout"),
                         ("/dry-runs/squeeze-breakout", "Squeeze Breakout", slug == "squeeze-breakout"),
                         ("/dry-runs/amd-po3", "AMD Po3", slug == "amd-po3"),
@@ -6631,7 +6715,7 @@ class DryRunsTest(unittest.TestCase):
                 )
                 self.assertNotIn("perp-trial", page.lower())
                 self.assertNotIn('href="/sb', page)
-                icon = re.search(r'<a href="/dry-runs/session-breakout"[^>]*>(.*?)</a>', page).group(1)
+                icon = re.search(r'<a href="/dry-runs/scanner" aria-label="Dry Runs"[^>]*>(.*?)</a>', page).group(1)
                 self.assertIn('viewBox="0 0 24 24"', icon)
                 self.assertNotEqual(icon, server.rail_icon("bots"))
         # The Bots pages keep their own six type tabs, with no Dry Runs tab among them.
@@ -6671,11 +6755,21 @@ class DryRunsTest(unittest.TestCase):
             self.assertIn("Loading the dry run", visible_text(body))
             self.assertEqual(parse_shell(body).heading, "Squeeze Breakout")
 
+            status, ctype, body = get("/dry-runs/scanner")
+            self.assertEqual((status, ctype), (200, "text/html; charset=utf-8"))
+            self.assertIn("Loading the scanner", visible_text(body))
+            self.assertEqual(parse_shell(body).heading, "Scanner")
+
             server.PAGE_STATE["dryruns"].update(runs=self.snapshot(), problem="", built_at=time.monotonic())
-            # Clicking the rail icon opens Session Breakout.
+            # Clicking the rail icon opens Scanner, the first Dry Runs tab.
             _, _, dashboard = get("/")
             href = next(item["href"] for item in parse_shell(dashboard).nav if item["label"] == "Dry Runs")
-            self.assertEqual(href, "/dry-runs/session-breakout")
+            self.assertEqual(href, "/dry-runs/scanner")
+            status, ctype, body = get(href)
+            self.assertEqual((status, ctype), (200, "text/html; charset=utf-8"))
+            self.assertEqual(parse_shell(body).heading, "Scanner")
+            self.assertIn('<article class="card sc-card" data-style="scanner">', body.decode())
+            self.assertIn("Scanner not started yet", visible_text(body))
             for slug, name in DRY_RUN_TABS:
                 path = f"/dry-runs/{slug}"
                 status, ctype, body = get(path)
@@ -7166,6 +7260,283 @@ class DryRunsTest(unittest.TestCase):
         self.assertEqual(
             btc_text(parse_btc(page), "p", cls="tx-empty", anc_cls="dry-tx"), ["Paper trades unavailable right now"]
         )
+
+
+class ScannerTest(unittest.TestCase):
+    """Scanner captain's ask: the Scanner tab's page, read only, from the scanner's own files."""
+
+    def setUp(self):
+        server.reset_page_cache()
+        server.reset_dry_run_candles_cache()
+        self.addCleanup(server.reset_page_cache)
+        self.addCleanup(server.reset_dry_run_candles_cache)
+
+    def snapshot(self, scanner=None, box=None):
+        """A Dry Runs snapshot whose scanner folder holds `scanner` (no folder when None)."""
+        if box is None:
+            files = dict(FakePracticeBox().files)
+            if scanner is not None:
+                files["scanner"] = scanner
+            box = FakePracticeBox(files=files)
+        self.box = box
+        with mock.patch.object(server.subprocess, "run", side_effect=box), \
+                mock.patch.object(server.urllib.request, "urlopen", side_effect=FakeKlines()), \
+                mock.patch.object(server.time, "time", return_value=SCANNER_READ_AT):
+            return server.build_dry_runs()
+
+    def page(self, scanner=None, box=None):
+        return server.scanner_page(self.snapshot(scanner, box))
+
+    def grid(self, page):
+        """The grid's strategy names (full and phone), and each row's cells with their state."""
+        parser = parse_btc(page)
+        full = btc_text(parser, "span", cls="sc-full", anc_cls="sc-grid")
+        short = btc_text(parser, "span", cls="sc-short", anc_cls="sc-grid")
+        rows = []
+        for line in btc_find(parser, "tr", anc_tag="tbody", anc_cls=None):
+            if not any("sc-grid" in a["classes"] for a in line["ancestors"]):
+                continue
+            cells = [e for e in parser.elements if e["tag"] in {"th", "td"} and any(a is line for a in e["ancestors"])]
+            rows.append([(clean(cell["text"]), cell["attrs"].get("data-state")) for cell in cells])
+        return full, short, rows
+
+    def signals(self, page):
+        """The Latest signals rows as shown, and the line above them."""
+        parser = parse_btc(page)
+        rows = []
+        for line in btc_find(parser, "tr", anc_cls="sc-signals"):
+            cells = [e for e in parser.elements if e["tag"] == "td" and any(a is line for a in e["ancestors"])]
+            if cells:
+                rows.append([clean(cell["text"]) for cell in cells])
+        return rows, btc_text(parser, "p", cls="sc-note", anc_cls="sc-signals")
+
+    def lines(self, page):
+        return btc_text(parse_btc(page), "p", cls="sc-line")
+
+    def test_before_its_files_exist_it_says_not_started_and_shows_only_the_layout(self):
+        page = self.page()
+        markup = page.decode()
+        text = visible_text(page)
+        self.assertIn("Scanner not started yet Scanner Paper Binance perps", text)
+        self.assertIn(
+            "A paper-only program that will watch Binance perps coins and check the rules of all five "
+            "strategies. Until its files exist this page shows no coins, signals or numbers, and it picks "
+            "the scanner up by itself once its status.json appears.",
+            text,
+        )
+        # The four parts in order, each with one line on what it will show.
+        self.assertEqual(
+            re.findall(r'<section class="sc-part[^"]*" aria-label="([^"]+)">', markup),
+            ["Status", "Coins and strategies", "Progress to 30 closed trades", "Latest signals"],
+        )
+        self.assertEqual(
+            self.lines(page),
+            [
+                "Will show whether the scanner is running, stopped or its data is too old, the time of its "
+                "last check, how many coins it watches, its open trades, and how many are long and short.",
+                "Will show one row per coin and one column per strategy, each cell one state in words and colour.",
+                "Will show one bar per switched-on strategy, counting its closed paper trades up to 30.",
+                "Will list every signal, newest first: its time, coin, strategy, side, whether a trade opened "
+                "or was skipped, and the reason in plain words.",
+            ],
+        )
+        full, short, rows = self.grid(page)
+        self.assertEqual(
+            full, ["Squeeze Breakout", "Kalman SuperTrend", "AMD Po3", "Session Breakout", "Adaptive Volatility Trend"]
+        )
+        self.assertEqual(short, ["Squeeze", "Kalman", "AMD Po3", "Session", "Adaptive Vol"])
+        self.assertEqual(
+            btc_text(parse_btc(page), "span", cls="sc-chip"),
+            ["Off", "Quiet", "Forming", "Long open", "Short open", "Skipped"],
+        )
+        self.assertEqual(
+            btc_text(parse_btc(page), "th", anc_cls="sc-signals"),
+            ["Time", "Coin", "Strategy", "Side", "Result", "Reason"],
+        )
+        # No coin, signal or number of any kind: no rows, no figures, no bars.
+        self.assertEqual(rows, [])
+        self.assertNotIn("<tbody", markup)
+        self.assertNotIn('class="sc-stats"', markup)
+        self.assertNotIn('role="progressbar"', markup)
+        self.assertNotRegex(markup, r"<(form|button|input|select|textarea)\b")
+        self.assertIn(
+            "Files status.json · signals.jsonl Folder in the practice box "
+            "/home/team/hummingbot/scanner/data/dry_run/scanner/v1/",
+            text,
+        )
+        # It pulled just the two files from the agreed folder, and found neither.
+        self.assertEqual(
+            [path for path in self.box.pulled() if "/scanner/" in path],
+            [f"{SCANNER_FOLDER_PULLED}/status.json", f"{SCANNER_FOLDER_PULLED}/signals.jsonl"],
+        )
+
+        # The scanner writes its files: the next snapshot shows them with no change to the page.
+        page = self.page({"status.json": SCANNER_STATUS, "signals.jsonl": SCANNER_SIGNALS})
+        self.assertNotIn("Scanner not started yet", visible_text(page))
+        self.assertIn("State Running", section_text(page, "Status"))
+
+    def test_the_status_line_grid_and_progress_show_the_status_file(self):
+        page = self.page({"status.json": SCANNER_STATUS, "signals.jsonl": SCANNER_SIGNALS})
+        markup = page.decode()
+        # Three open cells: BTC's Kalman long, ETH's Squeeze long and SOL's Squeeze short.
+        self.assertEqual(
+            section_text(page, "Status"),
+            "Status State Running Last check Dec 25, 11:05 AM Coins watched 20 Open trades 3 "
+            "Long vs short 2 long · 1 short",
+        )
+        _full, _short, rows = self.grid(page)
+        off = [("Off", "off")] * 3
+        self.assertEqual(len(rows), 20)
+        self.assertEqual(rows[0], [("BTC", None), ("Forming", "forming"), ("Long open", "long_open")] + off)
+        self.assertEqual(rows[1], [("ETH", None), ("Long open", "long_open"), ("Quiet", "quiet")] + off)
+        self.assertEqual(rows[2], [("SOL", None), ("Short open", "short_open"), ("Forming", "forming")] + off)
+        self.assertEqual(rows[5], [("DOGE", None), ("Skipped", "skipped"), ("Quiet", "quiet")] + off)
+        self.assertEqual(rows[18], [("1000PEPE", None), ("Quiet", "quiet"), ("Quiet", "quiet")] + off)
+        self.assertEqual([row[0][0] for row in rows], list(SCANNER_COINS))
+        # One bar per switched-on strategy: 4 of 30 fills 13%, 1 of 30 fills 3%.
+        self.assertEqual(
+            section_text(page, "Progress to 30 closed trades"),
+            "Progress to 30 closed trades Squeeze Breakout 4 of 30 Kalman SuperTrend 1 of 30",
+        )
+        self.assertEqual(
+            re.findall(r'aria-label="([^"]+)" aria-valuenow="(\d+)"><span style="width: (\d+)%">', markup),
+            [("Squeeze Breakout: 4 of 30 closed trades", "4", "13"), ("Kalman SuperTrend: 1 of 30 closed trades", "1", "3")],
+        )
+        self.assertNotRegex(markup, r"<(form|button|input|select|textarea)\b")
+
+    def test_latest_signals_are_newest_first_with_the_reason_in_words(self):
+        page = self.page({"status.json": SCANNER_STATUS, "signals.jsonl": SCANNER_SIGNALS})
+        rows, notes = self.signals(page)
+        self.assertEqual(notes, ["5 signals · newest first, Manila time"])
+        self.assertEqual(
+            rows,
+            [
+                ["Dec 25, 10:50 AM", "AVAX", "Squeeze Breakout", "Short", "Skipped",
+                 "Already 3 open trades, the most allowed at once"],
+                ["Dec 25, 10:00 AM", "BTC", "Kalman SuperTrend", "Long", "Opened",
+                 "Price closed above the Kalman SuperTrend line and the filter turned up"],
+                ["Dec 25, 9:30 AM", "DOGE", "Squeeze Breakout", "Long", "Skipped",
+                 "Spread was 4.1 bps, above the 3 bps limit"],
+                ["Dec 25, 8:45 AM", "SOL", "Squeeze Breakout", "Short", "Opened",
+                 "15m close broke below the lower band after a 17-bar squeeze"],
+                ["Dec 25, 6:15 AM", "ETH", "Squeeze Breakout", "Long", "Opened",
+                 "Bands were inside the Keltner channel for 22 bars, then a 15m close broke above the upper "
+                 "band on 1.9x average volume"],
+            ],
+        )
+
+    def test_old_or_stopped_files_say_so_and_keep_the_page(self):
+        too_old = (
+            "Data too old: the last check was {} old when the page read the file, "
+            "so the states below may have changed."
+        )
+        cases = {
+            # Read at 11:06:35 AM Manila; the default limit is 30 minutes.
+            "two hours old": ({"checked_at": "2026-12-25T01:05:00Z"}, "Data too old", too_old.format("2h")),
+            "31 minutes old": ({"checked_at": "2026-12-25T02:35:35Z"}, "Data too old", too_old.format("31 min")),
+            "29 minutes old": ({"checked_at": "2026-12-25T02:37:35Z"}, "Running", None),
+            # Checking hourly, three intervals make three hours.
+            "two hours, hourly checks": (
+                {"checked_at": "2026-12-25T01:05:00Z", "check_interval_s": 3600}, "Running", None,
+            ),
+            "stopped": ({"state": "stopped", "checked_at": "2026-12-25T01:05:00Z"}, "Stopped", None),
+        }
+        for name, (changes, state, message) in cases.items():
+            with self.subTest(case=name):
+                page = self.page({"status.json": scanner_status(**changes), "signals.jsonl": SCANNER_SIGNALS})
+                parser = parse_btc(page)
+                self.assertEqual(btc_text(parser, "span", cls="pill", anc_cls="sc-stats"), [state])
+                self.assertEqual(btc_text(parser, "p", cls="sc-msg"), [message] if message else [])
+                # The grid, progress and signals still show what the file holds.
+                self.assertEqual(len(self.grid(page)[2]), 20)
+                self.assertIn("Squeeze Breakout 4 of 30", section_text(page, "Progress to 30 closed trades"))
+                self.assertEqual(len(self.signals(page)[0]), 5)
+
+    def test_missing_partial_or_unreadable_files_show_a_plain_message(self):
+        not_read = "The scanner's status file was not read"
+        for name, raw in {
+            "cut off mid-write": b'{"schema": 1, "state": "running", "coins": [',
+            "another schema": scanner_status(schema=2),
+        }.items():
+            with self.subTest(case=name):
+                page = self.page({"status.json": raw, "signals.jsonl": SCANNER_SIGNALS})
+                self.assertIn(f"{not_read} Scanner Paper", visible_text(page))
+                self.assertEqual(self.lines(page), ["Status file not read"] * 3)
+                self.assertEqual(len(self.signals(page)[0]), 5)
+
+        with self.subTest(case="only the schema"):
+            page = self.page({"status.json": b'{"schema": 1}'})
+            self.assertEqual(
+                section_text(page, "Status"),
+                "Status State Not in the status file Last check — Coins watched — Open trades — "
+                "Long vs short — The status file gives no time of last check.",
+            )
+            self.assertEqual(
+                self.lines(page), ["Coins not in the status file", "Strategies not in the status file", "No signals yet"]
+            )
+
+        with self.subTest(case="cells and counts missing"):
+            status = scanner_status(
+                coins=[{"coin": "BTC", "cells": {"squeeze-breakout": "warming", "kalman-supertrend": "long_open"}}],
+                strategies={"squeeze-breakout": {"enabled": True}, "kalman-supertrend": {"enabled": False}},
+            )
+            page = self.page({"status.json": status})
+            dash = ("—", "none")
+            self.assertEqual(self.grid(page)[2], [[("BTC", None), dash, ("Long open", "long_open"), dash, dash, dash]])
+            self.assertIn("Open trades 1 Long vs short 1 long · 0 short", section_text(page, "Status"))
+            self.assertEqual(
+                section_text(page, "Progress to 30 closed trades"),
+                "Progress to 30 closed trades Squeeze Breakout — closed trades not in the status file",
+            )
+
+        with self.subTest(case="nothing switched on and no coins yet"):
+            status = scanner_status(coins=[], strategies={"squeeze-breakout": {"enabled": False, "closed_trades": 0}})
+            page = self.page({"status.json": status})
+            self.assertEqual(
+                self.lines(page), ["No coins in the status file", "No strategy is switched on yet", "No signals yet"]
+            )
+
+        with self.subTest(case="unreadable signal lines"):
+            signals = (
+                SCANNER_SIGNALS
+                + b'["not", "a", "signal"]\n'
+                + b'{"ts": "2026-12-25T03:01:00Z", "coin": "SUI", "strategy": "squeeze-breakout", '
+                b'"side": "long", "action": "skipped", "reason": "<b>Volume</b> below 1.5x average"}\n'
+                + b'{"ts": "2026-12-25T03:04:00Z", "coin": "LINK", "strat'
+            )
+            page = self.page({"status.json": SCANNER_STATUS, "signals.jsonl": signals})
+            rows, notes = self.signals(page)
+            self.assertEqual(
+                rows[0], ["Dec 25, 11:01 AM", "SUI", "Squeeze Breakout", "Long", "Skipped", "<b>Volume</b> below 1.5x average"]
+            )
+            self.assertEqual(len(rows), 6)
+            self.assertEqual(notes, ["6 signals · newest first, Manila time", "2 unreadable lines left out."])
+            self.assertIn("&lt;b&gt;Volume&lt;/b&gt;", page.decode())
+
+        with self.subTest(case="the practice box refuses every read"):
+            page = self.page(box=FakePracticeBox(fail_pulls=True))
+            self.assertIn(f"{not_read} Scanner Paper", visible_text(page))
+            self.assertEqual(self.lines(page), ["Status file not read"] * 3 + ["The signals file was not read"])
+
+    def test_a_signals_file_past_the_read_limit_shows_its_newest_lines(self):
+        # 7,000 skipped signals a minute apart from Dec 20, 00:00 UTC, past the 1 MiB read limit.
+        start = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        signals = b"".join(
+            json.dumps({
+                "ts": (start + timedelta(minutes=i)).isoformat(), "coin": "SOL", "strategy": "squeeze-breakout",
+                "side": "long", "action": "skipped", "reason": "Already 3 open trades, the most allowed at once",
+            }).encode() + b"\n"
+            for i in range(7000)
+        )
+        self.assertGreater(len(signals), server.DRY_RUN_MAX_BYTES)
+        page = self.page({"status.json": SCANNER_STATUS, "signals.jsonl": signals})
+        rows, notes = self.signals(page)
+        # The newest, 6,999 minutes after the start, is Dec 24, 20:39 UTC: 4:39 AM Manila.
+        self.assertEqual(rows[0][0], "Dec 25, 4:39 AM")
+        self.assertEqual(rows[1][0], "Dec 25, 4:38 AM")
+        self.assertEqual(len(rows), 50)
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(notes[0].endswith(" signals · newest first, Manila time · latest 50 shown"), notes[0])
 
 
 if __name__ == "__main__":
