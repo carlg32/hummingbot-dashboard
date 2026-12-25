@@ -5708,8 +5708,8 @@ def dry_run_tile(run: dict, entry: dict, now_ms: int) -> dict:
 
 
 DRY_ROW_NOTE = (
-    "Paper money in the practice box. Not counted in Total Balance, Accounts, "
-    "P&L by bot type or the bot counts."
+    "Paper money in the practice box. Not counted in Total Balance, Accounts "
+    "or P&L by bot type."
 )
 
 
@@ -5998,10 +5998,8 @@ def dashboard_body(
     dry_built_at: float | None = None,
     server_stats: dict | None = None,
 ) -> str:
-    """Stats only: account balances, bot counts and one P&L tile per bot type, then the paper
-    Dry Runs row and the server row, which none of the figures above count."""
-    with_data = [row for row in rows if not on_standby(row)]
-    standby = [row for row in rows if on_standby(row)]
+    """Stats only: account balances and one P&L tile per bot type, then the paper Dry Runs row
+    and the server row, which none of the figures above count."""
     untyped = rows_for_type(rows, UNLABELED_SLUG)
     body = ['<header class="head"><div><h1>Dashboard</h1>']
     body.append("<p>Read only. This page cannot trade, start, or stop a bot. It refreshes every 10 minutes.</p>")
@@ -6013,13 +6011,6 @@ def dashboard_body(
         body.append(f"<p class='problem'>{html.escape(problem)}</p>")
     if not rows and not problem:
         body.append("<p>No bot containers are running.</p>")
-    body.append(
-        '<dl class="stats">'
-        f"<div><dt>Running</dt><dd>{len(rows)}</dd></div>"
-        f'<div class="s-ok"><dt>With data</dt><dd>{len(with_data)}</dd></div>'
-        f'<div class="s-idle"><dt>On standby</dt><dd>{len(standby)}</dd></div>'
-        "</dl>"
-    )
 
     accounts_ready = accounts is not None and not accounts_problem
     if accounts_ready:

@@ -83,10 +83,10 @@ Intents:
   Market Making and Perps Directional has its own page of today's bot cards unchanged,
   typed from the labels file's style ignoring case (Directional reads Perps Directional;
   anything else is untyped at /unlabeled). Dashboard is stats only: Total Balance and
-  account count equal to Accounts with Spot, Perps and Vault splits, Running/With data/
-  On standby counts, and five P&L tiles linking to their pages using each bot's latest
-  run P&L, skipping and counting runs whose P&L was not read; an Unlabeled strip shows
-  only when an untyped bot exists. Navigation is one Bots rail icon with named type tabs.
+  account count equal to Accounts with Spot, Perps and Vault splits, and five P&L tiles
+  linking to their pages using each bot's latest run P&L, skipping and counting runs whose
+  P&L was not read; an Unlabeled strip shows only when an untyped bot exists. Navigation is
+  one Bots rail icon with named type tabs.
 - Remove the KuCoin cards from Accounts: no KuCoin card in any section, and the Total
   Balance, Connected count and Dashboard account tiles leave KuCoin out and still agree.
 - Port the live perps one-off rule: a card without a run summary still counts later
@@ -159,12 +159,14 @@ Intents:
 - Dashboard rows captain's ask: below P&L by bot type the Dashboard gains a Dry Runs row marked
   as paper money, one tile per paper run (state, paper P&L after costs, closed trades of 30,
   open position, time left of its 7 days when it reads safely) opening its tab, with the heading
-  opening Dry Runs and none of it counted in Total Balance, Accounts, P&L by bot type or the bot
-  counts; and a server stats row (memory available, CPU busy and load of 12 cores, disk
-  free, the practice box's memory of its limit and disk free, containers running and unhealthy
+  opening Dry Runs and none of it counted in Total Balance, Accounts or P&L by bot type; and a
+  server stats row (memory available, CPU busy and load of 12 cores, disk free, the practice box's memory of its limit and disk free, containers running and unhealthy
   or restarting, uptime and a restart needed note) with OK, Watch and Act words at limits kept
   in one place, read in the background about once a minute, refreshed without reloading the
   page with its last read time, and not available for a failed or old reading.
+- Bot-count cards captain's ask: the Dashboard at / loses its Running, With data and On standby
+  cards and any wording about those counts, so Total Balance and Accounts sit right under the
+  title with no gap; the rest of the page stays, and other pages keep their own small cards.
 """
 
 import http.client
@@ -4997,7 +4999,7 @@ def dashboard_accounts():
 
 
 class DashboardParser(HTMLParser):
-    """Reads the HUD-80 stats-only Dashboard: account tiles, bot counts, P&L tiles and strip."""
+    """Reads the HUD-80 stats-only Dashboard: account tiles, P&L tiles and strip, and any stat cards."""
 
     def __init__(self):
         super().__init__()
@@ -5551,7 +5553,7 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         server.reset_page_cache()
         self.addCleanup(server.reset_page_cache)
 
-    def test_dashboard_shows_account_splits_counts_and_a_pnl_tile_per_type(self):
+    def test_dashboard_shows_account_splits_and_a_pnl_tile_per_type(self):
         accounts = dashboard_accounts()
         dash = parse_dashboard(server.page(DASHBOARD_ROWS, accounts, built_at=time.monotonic()))
 
@@ -5574,7 +5576,6 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         accounts_shell = parse_shell(server.accounts_page(accounts, ""))
         self.assertEqual(accounts_shell.total_value, clean(tiles["Total balance"]["value"]))
         self.assertEqual(str(len(accounts_shell.accounts)), clean(tiles["Accounts"]["value"]))
-        self.assertEqual(dash.stats, {"Running": "5", "With data": "4", "On standby": "1"})
 
         self.assertEqual(
             [(tile["type"], tile["name"], tile["href"]) for tile in dash.tiles],
@@ -5599,7 +5600,7 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         self.assertEqual(clean(tiles["Total balance"]["value"]), "Loading")
         self.assertEqual(clean(tiles["Accounts"]["value"]), "Loading")
         self.assertEqual(tiles["Total balance"]["splits"], [])
-        self.assertEqual(dash.stats["Running"], "5")
+        self.assertEqual([clean(tile["meta"]) for tile in dash.tiles][:2], ["1 bot", "3 bots"])
 
     def test_unlabeled_strip_appears_only_when_an_untyped_bot_exists(self):
         typed = [row for row in DASHBOARD_ROWS if row["bot"] != "hb4"]
@@ -5771,7 +5772,6 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         )
         self.assertEqual(clean(tile["value"]), "+$1.23")
         self.assertEqual(clean(tile["meta"]), "1 bot")
-        self.assertEqual(dash.stats["Running"], "6")
         self.assertIn("Unlabeled \u00b7 1 bot on standby: hb4", clean(dash.strip["text"]))
 
         seen = []
@@ -5882,7 +5882,7 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         tiles = {tile["aria"]: tile for tile in dash.dash_tiles}
         self.assertEqual(clean(tiles["Total balance"]["value"]), "Loading")
         self.assertEqual(clean(tiles["Accounts"]["value"]), "Loading")
-        self.assertEqual(dash.stats["Running"], "5")
+        self.assertEqual([clean(tile["meta"]) for tile in dash.tiles][:2], ["1 bot", "3 bots"])
 
 
 class NotesTasksTest(unittest.TestCase):
@@ -7896,8 +7896,8 @@ class DashboardRowsTest(unittest.TestCase):
             '<h2 class="pnl-heading"><a href="/dry-runs/scanner">Dry runs &middot; paper money</a></h2>', markup
         )
         self.assertIn(
-            "Paper money in the practice box. Not counted in Total Balance, Accounts, P&L by bot type or "
-            "the bot counts. Updated just now.",
+            "Paper money in the practice box. Not counted in Total Balance, Accounts or P&L by bot type. "
+            "Updated just now.",
             visible_text(markup),
         )
         not_started = "Not started — Paper P&L after costs 0 of 30 trades Position: none"
@@ -7979,7 +7979,6 @@ class DashboardRowsTest(unittest.TestCase):
                 server_stats=server.server_stats_snapshot(),
             ).decode()
         plain, both = parse_dashboard(without), parse_dashboard(with_rows)
-        self.assertEqual(both.stats, {"Running": "5", "With data": "4", "On standby": "1"})
         self.assertEqual(
             [(tile["aria"], clean(tile["value"])) for tile in both.dash_tiles],
             [("Total balance", "$6,322.17"), ("Accounts", "3")],
@@ -7989,11 +7988,35 @@ class DashboardRowsTest(unittest.TestCase):
             ["$0.0000", "+$0.4846", "—", "—", "—", "—"],
         )
         self.assertEqual(
-            (both.stats, both.dash_tiles, both.tiles, both.strip),
-            (plain.stats, plain.dash_tiles, plain.tiles, plain.strip),
+            (both.dash_tiles, both.tiles, both.strip),
+            (plain.dash_tiles, plain.tiles, plain.strip),
         )
         order = [with_rows.index(f'aria-label="{label}"') for label in ("P&amp;L by bot type", "Dry runs", "Server stats")]
         self.assertEqual(order, sorted(order))
+
+    def test_front_page_drops_the_bot_count_cards_and_starts_with_total_balance(self):
+        # Bot-count cards captain's ask: no Running, With data or On standby cards and no words about
+        # those counts on the Dashboard; Accounts keeps its own Connected card.
+        accounts = dashboard_accounts()
+        self.take_readings()
+        with mock.patch.object(server.time, "time", return_value=SERVER_READ_AT):
+            markup = server.page(
+                DASHBOARD_ROWS, accounts, built_at=time.monotonic(),
+                dry_runs=self.dry_snapshot(), dry_built_at=time.monotonic(),
+                server_stats=server.server_stats_snapshot(),
+            ).decode()
+        dash = parse_dashboard(markup)
+        self.assertEqual(dash.stats, {})
+        self.assertNotIn('<dl class="stats">', markup)
+        text = visible_text(markup)
+        for words in ("With data", "On standby", "bot counts"):
+            self.assertNotIn(words, text)
+        # Nothing sits between the title block and the two account tiles, so no gap is left.
+        self.assertIn(
+            '</header><div class="dash-cards"><section class="dash-tile" aria-label="Total balance">', markup
+        )
+        self.assertEqual([tile["aria"] for tile in dash.dash_tiles], ["Total balance", "Accounts"])
+        self.assertEqual(parse_dashboard(server.accounts_page(accounts, "")).stats, {"Connected": "3"})
 
 
 if __name__ == "__main__":
