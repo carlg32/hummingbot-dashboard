@@ -7899,6 +7899,34 @@ SCANNER_LIVE_CONFIG = (
 SCANNER_LIVE_READ_AT = datetime(2026, 12, 25, 12, 23, 50, tzinfo=timezone.utc).timestamp()
 
 
+# Scanner v2's own Session Breakout ETH long, its state.json pair record as read in the practice
+# box at 9:30 PM Manila on Dec 25. Session Breakout's controller keeps the trade's stop in its
+# position's stop_level, where Squeeze Breakout's and Kalman SuperTrend's keep it in their trade.
+SCANNER_V2_SESSION_ETH = (
+    b'{"balance_start_usdt": "100", "controller": {"ambiguous_losses": [], "bucket_high": {"__dec__": '
+    b'"1586.045"}, "bucket_low": {"__dec__": "1585.105"}, "bucket_start": 1798205400.0, "completed_pro'
+    b'cessed_until": null, "config_sha256": "0c17a565c5b7ecd09dd0180a9d9c3692bfccbe6b4a211b7f52be81f14'
+    b'337b475", "controller_sha256": "639d4789e9b26b86a777c3e522288dcf715ceec95c2b41c202ade5ff21898f41'
+    b'", "day": "2026-12-25", "day_outcome": "entered", "day_start": 1798156800.0, "guard_consumed": t'
+    b'rue, "position": {"break_level": {"__dec__": "1581.52"}, "close_reason": null, "close_ts": 17982'
+    b'28800.0, "entry_candle_ts": 1798203600.0, "entry_price": {"__dec__": "1591.15"}, "entry_timestam'
+    b'p": 1798204234.524559, "executor_id": "C4apVncdQxZnC8W8YctjVT7KHpKqqqsMhT213K3e7t3J", "seen": tr'
+    b'ue, "side": {"__trade__": "BUY"}, "stop_level": {"__dec__": "1575.2385"}, "stop_sent": false, "v'
+    b'ersion_b_skip": false}, "range_candles": 28, "range_high": {"__dec__": "1581.52"}, "range_low": '
+    b'{"__dec__": "1553.62"}, "range_warned_day": null, "started_at": 1798204234.524559, "state_schema'
+    b'": 1, "stops": [], "version_b_skips": []}, "executors_info": {"custom_info": {"close_price": nul'
+    b'l, "current_position_average_price": "1591.15", "open_order_last_update": "1798204234.524559", "'
+    b'side": "BUY"}, "filled_amount_quote": "20", "id": "C4apVncdQxZnC8W8YctjVT7KHpKqqqsMhT213K3e7t3J"'
+    b', "is_active": true, "is_done": false, "is_trading": true, "side": "BUY", "timestamp": 179820423'
+    b'4.524559}, "last_processed_ts": 1798205424.7577295, "last_quote": ["1586.04", "1586.05"], "last_'
+    b'signal": [1798204234.524559, "opened"], "last_tick_ts": 1798205424.7577295, "loss_recorded": fal'
+    b'se, "open_position": {"entry_ask": "1591.15", "entry_bid": "1591.14", "entry_price": "1591.15", '
+    b'"entry_ts": 1798204234.524559, "executor_id": "C4apVncdQxZnC8W8YctjVT7KHpKqqqsMhT213K3e7t3J", "f'
+    b'unding": [], "open_funding_usdt": "0", "qty": "0.01256952518618609182038148509", "side": "BUY"},'
+    b' "outage": null, "state_schema": 1, "virtual_balance_usdt": "100"}'
+)
+
+
 def scanner_live_files(
     version="v1", status=SCANNER_LIVE_STATUS, state=SCANNER_LIVE_STATE, signals=SCANNER_LIVE_SIGNALS, **more
 ):
@@ -9197,6 +9225,29 @@ class ScannerTradesTest(unittest.TestCase):
             self.assertIn('id="scanner-v1"', card)
             tab_rows = {row[0]: row for row in self.rows(card, "sc-open")}
             self.assertEqual(next(row[1:] for row in rows if row[1] == coin and row[0] == _name), tab_rows[coin])
+
+    def test_a_session_breakout_trade_shows_the_stop_its_controller_holds(self):
+        def session_on(body):
+            body["strategies"]["session-breakout"] = {"closed_trades": 0, "enabled": True}
+            for item in body["coins"]:
+                item["cells"]["session-breakout"] = "long_open" if item["coin"] == "ETH" else "quiet"
+
+        def eth_long(body):
+            body["pairs"] = {"session-breakout:ETH": json.loads(SCANNER_V2_SESSION_ETH)}
+
+        snapshot = self.snapshot({
+            "scanner/v2": scanner_live_files(
+                "v2", status=scanner_edit(SCANNER_LIVE_STATUS, session_on),
+                state=scanner_edit(SCANNER_LIVE_STATE, eth_long), signals=None,
+            ),
+        })
+        # Worked by hand from the record: 0.0125695 ETH at 1591.15 is $20.00; the bid, 1586.04,
+        # is 5.11 under entry, −$0.06 and −0.32%; stop_level 1575.2385 shows as 1,575.24; it
+        # opened at 13:10 UTC.
+        self.assertEqual(
+            self.rows(self.cards(server.dry_run_page("session-breakout", snapshot))[0], "sc-open"),
+            [["ETH", "Long", "$20.00", "1,591.15", "1,586.04", "−$0.06 −0.32%", "1,575.24", "Dec 25, 9:10 PM"]],
+        )
 
     def test_the_scanners_balance_results_and_count_stay_apart_from_the_runs(self):
         # The scanner closes the SKYAI Squeeze short on an opposite signal: status.json counts the

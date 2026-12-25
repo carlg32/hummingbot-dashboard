@@ -225,6 +225,7 @@ The page names the strategy ids `squeeze-breakout`, `kalman-supertrend`, `amd-po
 | `pairs` | object | one object per `<strategy id>:<coin>`, such as `kalman-supertrend:ETH` |
 | `pairs.*.open_position` | object or null | the open paper trade: `side` (`BUY` long, `SELL` short), `entry_price`, `qty`, `entry_ts` (Unix seconds) and `levels.stop`, the stop set at entry |
 | `pairs.*.controller.trade` | object | `stop`, the stop now, and `breakeven`, true once the stop has moved to the entry price |
+| `pairs.*.controller.position` | object | `stop_level`, the stop now for Session Breakout, whose controller keeps no `trade` |
 | `pairs.*.last_quote` | list | the last `[bid, ask]` the scanner read |
 | `pairs.*.last_tick_ts` | number | Unix seconds of that quote |
 | `results` | object | per strategy id once a trade has closed: `closed_trades`, `net_pnl_usdt` after fees and funding, and `virtual_balance_usdt` |
