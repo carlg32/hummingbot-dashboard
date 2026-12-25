@@ -6689,13 +6689,26 @@ def inventory_age(inventory: dict, now: datetime) -> str:
     return f'<p class="acct">Leftover tracker updated {age}</p>'
 
 
+def leftover_split(inventory: dict) -> tuple[Decimal, Decimal] | None:
+    """The leftover result as (sold, still held); None when a buy price is unknown, so no honest split."""
+    holdings = inventory["holdings"]
+    if any(lot["open"] is None for lot in holdings):
+        return None
+    held = sum((lot["open"] for lot in holdings if not lot["withdrawn"]), Decimal(0))
+    return inventory["sums"]["leftover"] - held, held
+
+
 def leftover_tiles(inventory: dict) -> str:
     """Trading profit, leftover result, their sum, and coins held against the buying limit."""
     sums = inventory["sums"]
+    split = leftover_split(inventory)
+    leftover_note = "Coins already sold and coins still held" if split is None else (
+        f"Sold {cents(split[0], signed=True)} \u00b7 Still held {cents(split[1], signed=True)}"
+    )
     tiles = []
     for label, key, note in (
         ("Trading profit", "trading", "Matched buys and sells, after fees"),
-        ("Leftover coins", "leftover", "Coins already sold and coins still held"),
+        ("Leftover coins", "leftover", leftover_note),
         ("Real total", "total", "The number to judge by"),
     ):
         tone = tone_of(sums[key])
@@ -6884,6 +6897,9 @@ LEFTOVERS_CSS = """
 .lo-table .pos, .lo-val.pos { color: var(--ok); }
 .lo-table .neg, .lo-val.neg { color: var(--bad); }
 .lo-bar { display: grid; grid-template-columns: 112px minmax(0, 1fr) 68px; gap: 10px; align-items: center; padding: 5px 0; font-size: 13px; }
+.lo-sub { grid-column: 1 / -1; margin: -7px 0 6px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.lo-more { margin-top: 10px; font-size: 13px; }
+.lo-more summary { cursor: pointer; padding: 6px 0; color: var(--soft); }
 .lo-val { text-align: right; font-weight: 650; font-variant-numeric: tabular-nums; }
 .lo-track { position: relative; height: 22px; }
 .lo-track i { position: absolute; min-width: 2px; border-radius: 2px; }
@@ -6903,65 +6919,138 @@ LEFTOVERS_CSS = """
 """
 
 
-def holdings_table(holdings: list[dict], now: datetime) -> str:
+def signed_percent(share: Decimal) -> str:
+    return f"{share:+.1f}%".replace("-", "\u2212")
+
+
+def lot_venue(lot: dict) -> str:
+    return LEFTOVER_VENUE_NAMES.get(lot["venue"], venue_name(lot["venue"]))
+
+
+def total_of(lots: list[dict], key: str) -> Decimal | None:
+    values = [lot[key] for lot in lots]
+    return None if None in values else sum(values, Decimal(0))
+
+
+def holdings_table(lots: list[dict], now: datetime, sold: bool = False, extra: tuple = ()) -> str:
+    """Every number for the coins held, or for the coins sold. extra adds (label, small, gain) total rows."""
     def cell(value: Decimal | None, text: str = "", tone: str = "") -> str:
         shown = html.escape(text) if value is not None else "not known"
         return f'<td class="{tone}">{shown}</td>' if tone else f"<td>{shown}</td>"
 
     def gain_cells(gain: Decimal | None, paid: Decimal | None) -> str:
         share = gain / paid * 100 if gain is not None and paid else None
-        percent = "" if share is None else f"{share:+.1f}%".replace("-", "\u2212")
+        percent = "" if share is None else signed_percent(share)
         dollars = "" if gain is None else cents(gain, signed=True)
         return cell(gain, dollars, tone_of(gain)) + cell(share, percent, tone_of(share))
 
-    def total_of(lots: list[dict], key: str) -> Decimal | None:
-        values = [lot[key] for lot in lots]
-        return None if None in values else sum(values, Decimal(0))
-
     lines = []
-    for withdrawn, name in ((False, "On our venues"), (True, "Sold")):
-        lots = [lot for lot in holdings if lot["withdrawn"] is withdrawn]
-        if not lots:
-            continue
-        for lot in sorted(lots, key=lambda lot: lot["value"], reverse=True):
-            venue = LEFTOVER_VENUE_NAMES.get(lot["venue"], venue_name(lot["venue"]))
-            paid, frozen = lot["paid"], lot["frozen"]
-            status = "Sold" if withdrawn else "Held"
-            lines.append(
-                f'<tr><th scope="row">{html.escape(lot["coin"])}<small>{html.escape(venue)}</small></th>'
-                f'<td>{lot["qty"]:,.{0 if abs(lot["qty"]) >= 1000 else 2}f}</td>'
-                + cell(lot["cost"], "" if lot["cost"] is None else "$" + coin_price(lot["cost"]))
-                + f'<td>${coin_price(lot["bid"])}</td>'
-                + cell(paid, "" if paid is None else cents(paid))
-                + f'<td>{html.escape(cents(lot["value"]))}</td>'
-                + gain_cells(lot["open"], paid)
-                + f'<td>{held_time(lot["since"], now, frozen)}</td><td>{status}</td></tr>'
-            )
-        paid, gain = total_of(lots, "paid"), total_of(lots, "open")
+    for lot in sorted(lots, key=lambda lot: lot["value"], reverse=True):
+        paid = lot["paid"]
         lines.append(
-            f'<tr class="lo-sum"><th scope="row">{name}</th><td></td><td></td><td></td>'
+            f'<tr><th scope="row">{html.escape(lot["coin"])}<small>{html.escape(lot_venue(lot))}</small></th>'
+            f'<td>{lot["qty"]:,.{0 if abs(lot["qty"]) >= 1000 else 2}f}</td>'
+            + cell(lot["cost"], "" if lot["cost"] is None else "$" + coin_price(lot["cost"]))
+            + f'<td>${coin_price(lot["bid"])}</td>'
             + cell(paid, "" if paid is None else cents(paid))
-            + f'<td>{html.escape(cents(total_of(lots, "value")))}</td>{gain_cells(gain, paid)}<td></td><td></td></tr>'
+            + f'<td>{html.escape(cents(lot["value"]))}</td>'
+            + gain_cells(lot["open"], paid)
+            + f'<td>{held_time(lot["since"], now, lot["frozen"])}</td></tr>'
         )
-    head = "".join(
-        f'<th scope="col">{name}</th>' for name in
-        ("Coin", "Amount", "Bought at", "Price now", "Paid", "Worth now", "P&amp;L $", "P&amp;L %", "Held for", "Status")
+    paid, gain = total_of(lots, "paid"), total_of(lots, "open")
+    name = ("Listed here" if extra else "Sold") if sold else "All held"
+    lines.append(
+        f'<tr class="lo-sum"><th scope="row">{name}</th><td></td><td></td><td></td>'
+        + cell(paid, "" if paid is None else cents(paid))
+        + f'<td>{html.escape(cents(total_of(lots, "value")))}</td>{gain_cells(gain, paid)}<td></td></tr>'
     )
+    for label, small, change in extra:
+        under = f"<small>{html.escape(small)}</small>" if small else ""
+        lines.append(
+            f'<tr class="lo-sum"><th scope="row">{html.escape(label)}{under}</th>' + "<td></td>" * 5
+            + cell(change, cents(change, signed=True), tone_of(change)) + "<td></td><td></td></tr>"
+        )
+    columns = (
+        "Coin", "Amount", "Bought at", "Last price" if sold else "Price now", "Paid", "Worth" if sold else "Worth now",
+        "P&amp;L $", "P&amp;L %", "Held for",
+    )
+    head = "".join(f'<th scope="col">{column}</th>' for column in columns)
+    region = "Sold coins" if sold else "Coins still held, all numbers"
     return (
-        '<div class="lo-scroll" tabindex="0" role="region" aria-label="Coins still held">'
+        f'<div class="lo-scroll" tabindex="0" role="region" aria-label="{region}">'
         f'<table class="lo-table"><thead><tr>{head}</tr></thead><tbody>{"".join(lines)}</tbody></table></div>'
     )
 
 
-def bar_rows(rows: list[tuple], amount=lambda value: cents(value, signed=True)) -> str:
-    """Rows of (label, [(from, to, colour)], result) drawn on one shared dollar scale."""
+def held_bars(lots: list[dict], now: datetime) -> str:
+    """One bar per coin still held: what selling it now would make or lose, best first."""
+    ranked = sorted(lots, key=lambda lot: (lot["open"] is not None, lot["open"] or Decimal(0)), reverse=True)
+    rows, under = [], []
+    for lot in ranked:
+        gain, paid = lot["open"], lot["paid"]
+        spans = [] if gain is None else [(Decimal(0), gain, "c-pos" if gain >= 0 else "c-neg")]
+        rows.append((f'{lot["coin"]} \u00b7 {lot_venue(lot)}', spans, gain))
+        facts = [signed_percent(gain / paid * 100)] if gain is not None and paid else []
+        facts += [
+            "bought " + ("not known" if lot["cost"] is None else "$" + coin_price(lot["cost"])),
+            f'now ${coin_price(lot["bid"])}',
+            f'worth {cents(lot["value"])}',
+            "held time not known" if lot["since"] is None else f'held {held_time(lot["since"], now, None)}',
+        ]
+        under.append(" \u00b7 ".join(facts))
+    return bar_rows(rows, amount=lambda value: "not known" if value is None else cents(value, signed=True), under=under)
+
+
+def held_card(lots: list[dict], now: datetime) -> str:
+    opening = '<section class="lo-card"><h2>Coins still held</h2>'
+    if not lots:
+        return f'{opening}<p class="empty-type">No coins held.</p></section>'
+    paid, gain = total_of(lots, "paid"), total_of(lots, "open")
+    together = ""
+    if paid and gain is not None:
+        together = (
+            f" Together {cents(gain, signed=True)} ({signed_percent(gain / paid * 100)}): "
+            f'paid {cents(paid)}, worth {cents(total_of(lots, "value"))} now.'
+        )
+    return (
+        f"{opening}<p>What selling each one now would make or lose, after the sale fee. Best first."
+        f'{html.escape(together)}</p>{held_bars(lots, now)}'
+        f'<details class="lo-more"><summary>All numbers in a table</summary>{holdings_table(lots, now)}</details></section>'
+    )
+
+
+def sold_card(inventory: dict, now: datetime) -> str:
+    """Coins shown as Sold, one row each, then how they add up to the Sold figure on the top card."""
+    lots = [lot for lot in inventory["holdings"] if lot["withdrawn"]]
+    if not lots:
+        return ""
+    if all(lot["frozen"] is not None for lot in lots):
+        note = "Sold coins show the last price on file, so they no longer move; their real sale prices are not on file."
+    else:
+        note = "Sold coins are valued at today's price; their real sale prices are not on file."
+    split, extra = leftover_split(inventory), ()
+    if split is not None:
+        sold = split[0]
+        extra = (("Other sales", "on our exchanges", sold - total_of(lots, "open")), ("All sold", "", sold))
+        note += " All sold is the Sold figure on the Leftover coins card."
+    return (
+        f'<section class="lo-card"><h2>Sold coins</h2><p>{note}</p>'
+        f"{holdings_table(lots, now, sold=True, extra=extra)}</section>"
+    )
+
+
+def bar_rows(rows: list[tuple], amount=lambda value: cents(value, signed=True), under: list[str] | None = None) -> str:
+    """Rows of (label, [(from, to, colour)], result) drawn on one shared dollar scale.
+
+    under gives each row one line of small print below it."""
     ends = [end for _label, spans, _result in rows for start, stop, _colour in spans for end in (start, stop)]
     low, high = min([Decimal(0), *ends]), max([Decimal(0), *ends])
     width = (high - low) or Decimal(1)
     zero = f'<i class="zero" style="left:{-low / width * 100:.2f}%"></i>'
     parts = []
-    for label, spans, result in rows:
-        height = 100 // len(spans)
+    for row, (label, spans, result) in enumerate(rows):
+        height = 100 // max(1, len(spans))
+        small = f'<small class="lo-sub">{html.escape(under[row])}</small>' if under else ""
         bars = "".join(
             f'<i class="{colour}" style="left:{(min(start, stop) - low) / width * 100:.2f}%;'
             f'width:{abs(stop - start) / width * 100:.2f}%;top:{index * height}%;height:{height - 8}%"></i>'
@@ -6969,20 +7058,20 @@ def bar_rows(rows: list[tuple], amount=lambda value: cents(value, signed=True)) 
         )
         parts.append(
             f'<div class="lo-bar"><span>{html.escape(label)}</span><div class="lo-track">{zero}{bars}</div>'
-            f'<span class="lo-val {tone_of(result)}">{html.escape(amount(result))}</span></div>'
+            f'<span class="lo-val {tone_of(result)}">{html.escape(amount(result))}</span>{small}</div>'
         )
     return "".join(parts)
 
 
 def money_steps(inventory: dict) -> str:
     """Trading profit, then what each group of leftover coins added or took, then the real total."""
-    sums, holdings = inventory["sums"], inventory["holdings"]
+    sums = inventory["sums"]
     steps = [("Trading profit", sums["trading"])]
-    if any(lot["open"] is None for lot in holdings):
+    split = leftover_split(inventory)
+    if split is None:
         steps.append(("Leftover coins", sums["leftover"]))  # no buy price, so no honest split
     else:
-        held = sum((lot["open"] for lot in holdings if not lot["withdrawn"]), Decimal(0))
-        steps += [("Already sold", sums["leftover"] - held), ("Still held", held)]
+        steps += [("Sold", split[0]), ("Still held", split[1])]
     rows, running = [], Decimal(0)
     for label, change in steps:
         rows.append((label, [(running, running + change, "c-pos" if change >= 0 else "c-neg")], change))
@@ -7064,21 +7153,10 @@ def leftovers_body(inventory: dict | None, now: datetime | None = None) -> str:
         (row["coin"], [(Decimal(0), row["trading"], "c-trading"), (Decimal(0), row["leftover"], "c-leftover")], row["total"])
         for row in shown
     ])
-    note = "P&amp;L is what selling now would give, after the sale fee."
-    gone = [lot for lot in inventory["holdings"] if lot["withdrawn"]]
-    if gone and all(lot["frozen"] is not None for lot in gone):
-        note += (
-            " Sold coins show the last price on file, so they no longer move; their real sale prices are not on file."
-        )
-    elif gone:
-        note += " Sold coins are valued at today's price; their real sale prices are not on file."
-    table = (
-        holdings_table(inventory["holdings"], now) if inventory["holdings"]
-        else '<p class="empty-type">No coins held.</p>'
-    )
+    held = [lot for lot in inventory["holdings"] if not lot["withdrawn"]]
     return (
         f"{head}{inventory_age(inventory, now)}</div></header>{leftover_tiles(inventory)}"
-        f'<section class="lo-card"><h2>Coins still held</h2><p>{note}</p>{table}</section>'
+        f"{held_card(held, now)}{sold_card(inventory, now)}"
         '<div class="lo-two"><section class="lo-card"><h2>Where the money went</h2>'
         f"<p>From trading profit down to the real total.</p>{money_steps(inventory)}</section>"
         f'<section class="lo-card"><h2>Result by coin</h2><p>Best first.{left_out}</p>'
@@ -7380,7 +7458,7 @@ def spot_scanner_link(scan: dict, now: datetime | None = None) -> str:
     else:
         verb = "clears" if count == 1 else "clear"
         state, clears = "Running", f"{routes} {verb} the {required} required edge now"
-    text = f"Spot XEMM scanner · {state} · last check {summary['when']}, {summary['age']} · {clears}"
+    text = f"Spot XEMM scanner · {state} · last check {summary['when']}, {summary['age']} · {clears} (price gap only)"
     return f"{opening}<span>{html.escape(text)}</span>{link}"
 
 
@@ -7411,7 +7489,9 @@ def spot_scanner_status(scan: dict, summary: dict) -> str:
         '<p class="sx-key">Edges are in bp (basis points): 100 bp = 1%. The required edge, '
         f"{html.escape(spot_required(scan['required']))}, comes from the scanner's own settings. "
         "A route is one coin bought or sold on a maker exchange and hedged on another; edge after "
-        f"fees is the price gap left after both exchanges' fees{html.escape(clip)}.</p></section>"
+        f"fees is the price gap left after both exchanges' fees{html.escape(clip)}. Clearing the required edge "
+        "is only the first test: before a bot starts, Spot XEMM also needs at least a 25% chance that the price "
+        "swings back so the coins return, which this page does not check.</p></section>"
     )
 
 
