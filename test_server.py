@@ -4382,13 +4382,15 @@ class AccountLabelsTest(unittest.TestCase):
         self.assertEqual(parse_dashboard(html).stats, {"Connected": "2"})
 
         dash = parse_dashboard(server.page(DASHBOARD_ROWS, accounts))
-        tiles = {tile["aria"]: tile for tile in dash.dash_tiles}
-        self.assertEqual(clean(tiles["Total balance"]["value"]), "$155.87")
-        self.assertEqual(clean(tiles["Accounts"]["value"]), "2")
+        cards = {tile["aria"]: tile for tile in dash.dash_tiles}
+        self.assertEqual(clean(cards["Current balances"]["value"]), "$155.87")
         self.assertEqual(
-            [clean(part) for part in tiles["Accounts"]["splits"]],
-            ["1 spot \u00b7 1 perps", "0 vault"],
+            [clean(part) for part in cards["Current balances"]["splits"]],
+            ["Spot $56.24 \u00b7 Perps $99.63", "Vault $0.0000 \u00b7 2 accounts"],
         )
+        # The Bots rows' balances read no legs' accounts here, and never KuCoin's.
+        (bots,) = [table for table in dash.tables if "dry-table" not in table["cls"]]
+        self.assertNotIn("KuCoin", visible_text(server.page(DASHBOARD_ROWS, accounts).decode()))
 
     def test_accounts_omits_empty_spot_or_perps_group(self):
         # Separate spot and perps bots on Accounts: a market with no cards is left out.
@@ -5026,7 +5028,7 @@ def dashboard_accounts():
 
 
 class DashboardParser(HTMLParser):
-    """Reads the HUD-80 stats-only Dashboard: account tiles, P&L tiles and strip, and any stat cards."""
+    """Reads the Dashboard: balance cards, the Bots and Dry runs tables, strip and stat cards."""
 
     def __init__(self):
         super().__init__()
@@ -5035,7 +5037,7 @@ class DashboardParser(HTMLParser):
         self.standby = False
         self.dash_tiles = []
         self.stats = {}
-        self.tiles = []
+        self.tables = []
         self.strip = None
         self.stack = []
         self.text_target = None
@@ -5043,8 +5045,11 @@ class DashboardParser(HTMLParser):
         self._stat_label = ""
         self._buf = ""
         self._dash = None
-        self._tile = None
         self._strip = None
+        self._table = None
+        self._row = None
+        self._link = None
+        self._in_thead = False
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
@@ -5056,9 +5061,10 @@ class DashboardParser(HTMLParser):
             self.cards += 1
         if tag == "section" and attributes.get("aria-label") == "Bots on Standby":
             self.standby = True
-        if tag == "section" and "dash-tile" in classes:
+        if tag in ("section", "a") and "dash-tile" in classes:
             self._dash = {
                 "aria": attributes.get("aria-label") or "",
+                "href": attributes.get("href") or "",
                 "label": "", "value": "", "splits": [],
             }
             self.dash_tiles.append(self._dash)
@@ -5076,22 +5082,39 @@ class DashboardParser(HTMLParser):
         elif tag == "dd" and any(t == "dl" and "stats" in c for t, c, _ in self.stack):
             self._buf = ""
             self.text_target = ("stat-dd",)
-        if tag == "a" and "pnl-tile" in classes:
-            self._tile = {
-                "href": attributes.get("href") or "",
-                "type": attributes.get("data-type") or "",
-                "name": "", "value": "", "meta": "", "note": "",
-            }
-            self.tiles.append(self._tile)
-        if tag == "span" and self._tile is not None:
-            if "pnl-name" in classes:
-                self.text_target = ("tile-name",)
-            elif "pnl-value" in classes:
-                self.text_target = ("tile-value",)
-            elif "pnl-meta" in classes:
-                self.text_target = ("tile-meta",)
-            elif "pnl-note" in classes:
-                self.text_target = ("tile-note",)
+        if tag == "table" and "bots-table" in classes:
+            self._table = {"cls": classes, "head": [], "rows": []}
+            self.tables.append(self._table)
+        if self._table is not None:
+            if tag == "thead":
+                self._in_thead = True
+            elif tag == "tbody":
+                self._in_thead = False
+            elif tag == "th" and self._in_thead:
+                self._table["head"].append("")
+                self.text_target = ("table-head",)
+            elif tag == "tr" and not self._in_thead:
+                self._row = {"name": "", "href": "", "pill": "", "meta": [], "links": [], "note": "", "cells": []}
+                self._table["rows"].append(self._row)
+            elif tag == "td" and self._row is not None:
+                self._row["cells"].append({"label": attributes.get("data-label") or "", "text": ""})
+                self.text_target = ("table-cell",)
+            elif tag == "a" and self._row is not None:
+                if "bt-name" in classes:
+                    self._row["href"] = attributes.get("href") or ""
+                    self.text_target = ("row-name",)
+                elif "bt-link" in classes:
+                    self._link = {"text": "", "href": attributes.get("href") or ""}
+                    self._row["links"].append(self._link)
+                    self.text_target = ("row-link",)
+            elif tag == "span" and self._row is not None:
+                if "pill" in classes:
+                    self.text_target = ("row-pill",)
+                elif "bt-meta" in classes:
+                    self._row["meta"].append("")
+                    self.text_target = ("row-meta",)
+                elif "pnl-note" in classes:
+                    self.text_target = ("row-note",)
         if tag == "a" and "unlabeled-strip" in classes:
             self._strip = {"href": attributes.get("href") or "", "text": ""}
             self.strip = self._strip
@@ -5112,16 +5135,25 @@ class DashboardParser(HTMLParser):
         if tag == "dd" and self.text_target == ("stat-dd",):
             self.stats[self._stat_label] = " ".join(self._buf.split())
             self.text_target = None
-        if tag == "span" and self.text_target and self.text_target[0].startswith("tile-"):
+        if tag == "span" and self._row is not None and self.text_target == ("table-cell",):
+            self._row["cells"][-1]["text"] += " "
+        if tag in ("th", "td") and self.text_target and self.text_target[0].startswith("table-"):
             self.text_target = None
+        if tag == "span" and self.text_target and self.text_target[0].startswith("row-"):
+            self.text_target = None
+        if tag == "a" and self.text_target and self.text_target[0].startswith("row-"):
+            self.text_target = None
+            self._link = None
+        if tag == "tr" and self._row is not None:
+            self._row = None
+        if tag == "table" and self._table is not None:
+            self._table = None
+            self._in_thead = False
         if tag == "a" and self._strip is not None:
             self._strip = None
             self.text_target = None
-        if tag == "a" and self._tile is not None:
-            if not any(t == "a" and "pnl-tile" in c for t, c, _ in self.stack):
-                self._tile = None
-        if tag == "section" and self._dash is not None:
-            if not any(t == "section" and "dash-tile" in c for t, c, _ in self.stack):
+        if tag in ("section", "a") and self._dash is not None:
+            if not any(t in ("section", "a") and "dash-tile" in c for t, c, _ in self.stack):
                 self._dash = None
 
     def handle_data(self, data):
@@ -5139,8 +5171,20 @@ class DashboardParser(HTMLParser):
             self._dash["value"] += data
         elif kind == "dash-split":
             self._dash["splits"][-1] += data
-        elif kind.startswith("tile-"):
-            self._tile[kind[len("tile-"):]] += data
+        elif kind == "table-head":
+            self._table["head"][-1] += data
+        elif kind == "table-cell":
+            self._row["cells"][-1]["text"] += data
+        elif kind == "row-name":
+            self._row["name"] += data
+        elif kind == "row-link":
+            self._link["text"] += data
+        elif kind == "row-pill":
+            self._row["pill"] += data
+        elif kind == "row-meta":
+            self._row["meta"][-1] += data
+        elif kind == "row-note":
+            self._row["note"] += data
         elif kind == "strip":
             self._strip["text"] += data
 
@@ -5153,6 +5197,13 @@ def parse_dashboard(html_bytes):
 
 def clean(text):
     return " ".join((text or "").split())
+
+
+def dry_rows(markup):
+    """The Dashboard Dry runs card's table rows, keyed by each strategy link's href."""
+    dash = parse_dashboard(markup)
+    (table,) = [item for item in dash.tables if "dry-table" in item["cls"]]
+    return {row["href"]: row for row in table["rows"]}
 
 
 TRACKER_NOW = datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc)
@@ -5210,10 +5261,13 @@ class LeftoversTest(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def spot_tile(self, markup):
-        return next(tile for tile in parse_dashboard(markup).tiles if tile["type"] == "spot-xemm")
+    def spot_row(self, markup):
+        """The Dashboard Bots table's Spot XEMM row."""
+        dash = parse_dashboard(markup)
+        (bots,) = [table for table in dash.tables if "dry-table" not in table["cls"]]
+        return next(row for row in bots["rows"] if row["href"] == "/spot-xemm")
 
-    def test_dashboard_spot_tile_shows_the_tracker_total_not_the_latest_runs(self):
+    def test_dashboard_spot_row_shows_the_tracker_total_not_the_latest_runs(self):
         self.files(json.dumps(tracker_file()))
         server.reset_page_cache()
         self.addCleanup(server.reset_page_cache)
@@ -5222,24 +5276,26 @@ class LeftoversTest(unittest.TestCase):
             built_at=time.monotonic(),
         )
         with mock.patch.object(server, "schedule_page_refresh"):
-            tile = self.spot_tile(server.serve_dashboard())
-        self.assertEqual(clean(tile["value"]), "+$2.00")
-        self.assertIn("All runs: trading +$5.00 \u00b7 leftover \u2212$3.00", clean(tile["note"]))
-        self.assertIn("Old numbers", clean(tile["note"]))
+            row = self.spot_row(server.serve_dashboard())
+        self.assertEqual(clean(row["cells"][3]["text"]), "+$2.00")
+        self.assertIn("All runs: trading +$5.00 \u00b7 leftover \u2212$3.00", clean(row["note"]))
+        self.assertIn("Old numbers", clean(row["note"]))
         self.assertIn("+$2.00</p>", server.leftover_summary(server.load_inventory()))
 
-    def test_dashboard_spot_tile_has_no_old_note_while_the_tracker_is_current(self):
+    def test_dashboard_spot_total_has_no_old_note_while_the_tracker_is_current(self):
         markup = server.page([], [], inventory=self.inventory(), now=TRACKER_NOW)
-        tile = self.spot_tile(markup)
-        self.assertEqual(clean(tile["value"]), "+$2.00")
-        self.assertEqual(clean(tile["meta"]), "No bots yet")
-        self.assertNotIn("Old numbers", clean(tile["note"]))
+        dash = parse_dashboard(markup)
+        cards = {tile["aria"]: tile for tile in dash.dash_tiles}
+        # With no bots at all, the tracker's Real total stands in the Current P&L card.
+        self.assertEqual(clean(cards["Current P&L"]["value"]), "+$2.00")
+        self.assertNotIn("Old numbers", visible_text(markup))
+        self.assertIn("No bot type has a connected bot right now.", visible_text(markup))
 
-    def test_dashboard_spot_tile_without_a_tracker_shows_a_dash_not_the_latest_runs(self):
+    def test_dashboard_spot_row_without_a_tracker_shows_a_dash_not_the_latest_runs(self):
         rows = [make_row("hb2", style="Spot XEMM", script="a.py", trading=summary_trading(Decimal("0.1210")))]
-        tile = self.spot_tile(server.page(rows, []))
-        self.assertEqual(clean(tile["value"]), "\u2014")
-        self.assertEqual(clean(tile["note"]), "Leftover tracker numbers not available")
+        row = self.spot_row(server.page(rows, []))
+        self.assertEqual(clean(row["cells"][3]["text"]), "\u2014")
+        self.assertEqual(clean(row["note"]), "Leftover tracker numbers not available")
 
     def test_tiles_show_profit_leftovers_total_and_the_limit(self):
         tiles = server.leftover_tiles(self.inventory())
@@ -6660,56 +6716,105 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         server.reset_page_cache()
         self.addCleanup(server.reset_page_cache)
 
-    def test_dashboard_shows_account_splits_and_a_pnl_tile_per_type(self):
+    def test_dashboard_shows_the_balance_cards_and_the_bots_rows(self):
         accounts = dashboard_accounts()
         inventory = server.parse_inventory(tracker_file())
+        rows = [
+            make_row(
+                "hb1", phase="Live Run Test", style="Perps XEMM", script="a.py",
+                legs=(("Binance", "binance", "BTC-USDT"), ("GRVT", "grvt_perpetual", "BTC-USDT")),
+                trading=summary_trading(Decimal("0.25")),
+            ),
+            make_row(
+                "hb2", phase="Live Run Test", style="Spot XEMM", script="b.py",
+                legs=(("Binance", "binance", "BTC-USDT"),),
+                trading=summary_trading(Decimal("0.10")),
+            ),
+            make_row("hb4", style="Unlabeled", note="bot program not started"),
+        ]
         dash = parse_dashboard(server.page(
-            DASHBOARD_ROWS, accounts, built_at=time.monotonic(), inventory=inventory, now=TRACKER_NOW))
+            rows, accounts, built_at=time.monotonic(), inventory=inventory, now=TRACKER_NOW))
 
         self.assertEqual(dash.cards, 0)
         self.assertFalse(dash.standby)
-        tiles = {tile["aria"]: tile for tile in dash.dash_tiles}
-        self.assertEqual(clean(tiles["Total balance"]["label"]), "Total Balance")
-        self.assertEqual(clean(tiles["Total balance"]["value"]), "$6,322.17")
+        cards = {tile["aria"]: tile for tile in dash.dash_tiles}
+        # Start Balance: $6,322.17 of current balances less Spot XEMM's $2.00 Real total.
+        self.assertEqual(clean(cards["Start balance"]["label"]), "Start Balance")
+        self.assertEqual(clean(cards["Start balance"]["value"]), "$6,320.17")
         self.assertEqual(
-            [clean(part) for part in tiles["Total balance"]["splits"]],
-            ["Spot $847.60 \u00b7 Perps $711.04", "Vault $4,763.53"],
+            [clean(part) for part in cards["Start balance"]["splits"]],
+            ["Current balance \u2212 $2.00", "BTC Spot $0.00 \u00b7 Spot XEMM +$2.00"],
         )
-        self.assertEqual(clean(tiles["Accounts"]["label"]), "Accounts")
-        self.assertEqual(clean(tiles["Accounts"]["value"]), "3")
+        # Current Balances opens the Accounts page and reveals its rail icon.
+        self.assertEqual(clean(cards["Current balances"]["label"]), "Current Balances Accounts \u203a")
+        self.assertEqual(clean(cards["Current balances"]["value"]), "$6,322.17")
+        self.assertEqual(cards["Current balances"]["href"], "/accounts")
         self.assertEqual(
-            [clean(part) for part in tiles["Accounts"]["splits"]],
-            ["1 spot \u00b7 1 perps", "1 vault"],
+            [clean(part) for part in cards["Current balances"]["splits"]],
+            ["Spot $847.60 \u00b7 Perps $711.04", "Vault $4,763.53 \u00b7 3 accounts"],
         )
-        # The Accounts page reports the same Total Balance and Connected count.
+        # Current P&L: the two profit-making strategies together, in USDT and percent.
+        self.assertEqual(clean(cards["Current P&L"]["label"]), "Current P&L")
+        self.assertEqual(clean(cards["Current P&L"]["value"]), "+$2.00")
+        self.assertEqual(
+            [clean(part) for part in cards["Current P&L"]["splits"]],
+            ["+0.03% of Start Balance", "BTC Spot + Spot XEMM"],
+        )
+        # The Accounts page reports the same total and count.
         accounts_shell = parse_shell(server.accounts_page(accounts, ""))
-        self.assertEqual(accounts_shell.total_value, clean(tiles["Total balance"]["value"]))
-        self.assertEqual(str(len(accounts_shell.accounts)), clean(tiles["Accounts"]["value"]))
+        self.assertEqual(accounts_shell.total_value, "$6,322.17")
+        self.assertEqual(str(len(accounts_shell.accounts)), "3")
 
+        # Bots: one row per connected type; the three empty types are left out.
+        (bots,) = [table for table in dash.tables if "dry-table" not in table["cls"]]
+        self.assertEqual([clean(row["name"]) for row in bots["rows"]], ["Perps XEMM", "Spot XEMM"])
+        self.assertEqual([row["href"] for row in bots["rows"]], ["/perps-xemm", "/spot-xemm"])
+        perps, spot = bots["rows"]
+        self.assertEqual(clean(perps["meta"][0]), "1 bot")
         self.assertEqual(
-            [(tile["type"], tile["name"], tile["href"]) for tile in dash.tiles],
-            [(slug, name, f"/{slug}") for slug, name in BOT_TYPE_ORDER],
+            [(clean(link["text"]), link["href"]) for link in perps["links"]],
+            [("Scanner \u203a", "/perps-xemm/scanner"), ("Profit and positions \u203a", "/perps-xemm/positions")],
         )
+        # 847.60 + 711.04 = $1,558.64; less the $0.25 P&L leaves $1,558.39, so +0.02%.
         self.assertEqual(
-            [clean(tile["value"]) for tile in dash.tiles],
-            ["$0.0000", "+$2.00", "\u2014", "\u2014", "\u2014", "\u2014"],
+            [clean(cell["text"]) for cell in perps["cells"][1:]],
+            ["$1,558.39", "$1,558.64", "+$0.25"],
         )
+        self.assertEqual(clean(perps["meta"][1]), "+0.02% of Start Balance")
         self.assertEqual(
-            [clean(tile["meta"]) for tile in dash.tiles],
-            ["1 bot", "3 bots", "No bots yet", "No bots yet", "No bots yet", "No bots yet"],
+            [(clean(link["text"]), link["href"]) for link in spot["links"]],
+            [
+                ("Scanner \u203a", "/spot-xemm/scanner"),
+                ("Leftovers \u203a", "/spot-xemm/leftovers"),
+                ("Runs \u203a", "/spot-xemm/runs"),
+            ],
         )
-        self.assertIsNotNone(dash.strip)
-        self.assertEqual(dash.strip["href"], "/unlabeled")
-        self.assertIn("Unlabeled", clean(dash.strip["text"]))
-        self.assertIn("1 bot on standby: hb4", clean(dash.strip["text"]))
+        self.assertEqual(clean(spot["note"]), "All runs: trading +$5.00 \u00b7 leftover \u2212$3.00")
+        # The Spot XEMM row's balances are the tracker Real total's Binance account alone.
+        self.assertEqual(
+            [clean(cell["text"]) for cell in spot["cells"][1:]],
+            ["$845.60", "$847.60", "+$2.00"],
+        )
+        self.assertEqual(clean(spot["meta"][1]), "+0.24% of Start Balance")
+        # The strip keeps the standby bot, and no per-type P&L tiles remain.
+        self.assertIn("Unlabeled \u00b7 1 bot on standby: hb4", clean(dash.strip["text"]))
+        self.assertNotIn('class="pnl-tile"', server.page(rows, accounts).decode())
 
     def test_dashboard_shows_loading_until_accounts_snapshot_exists(self):
         dash = parse_dashboard(server.page(DASHBOARD_ROWS, None))
-        tiles = {tile["aria"]: tile for tile in dash.dash_tiles}
-        self.assertEqual(clean(tiles["Total balance"]["value"]), "Loading")
-        self.assertEqual(clean(tiles["Accounts"]["value"]), "Loading")
-        self.assertEqual(tiles["Total balance"]["splits"], [])
-        self.assertEqual([clean(tile["meta"]) for tile in dash.tiles][:2], ["1 bot", "3 bots"])
+        cards = {tile["aria"]: tile for tile in dash.dash_tiles}
+        self.assertEqual(clean(cards["Start balance"]["value"]), "Loading")
+        self.assertEqual(clean(cards["Current balances"]["value"]), "Loading")
+        self.assertEqual(clean(cards["Current P&L"]["value"]), "Loading")
+        self.assertEqual(clean(cards["Start balance"]["splits"][0]), "Spot XEMM tracker not available")
+        self.assertEqual(cards["Current balances"]["href"], "/accounts")
+        # The Bots rows keep their types, bot counts and P&L while every balance loads.
+        (bots,) = [table for table in dash.tables if "dry-table" not in table["cls"]]
+        self.assertEqual([clean(row["name"]) for row in bots["rows"]], ["Perps XEMM", "Spot XEMM"])
+        self.assertEqual([clean(row["meta"][0]) for row in bots["rows"]], ["1 bot", "3 bots"])
+        for row in bots["rows"]:
+            with self.subTest(row=clean(row["name"])):
+                self.assertEqual([clean(cell["text"]) for cell in row["cells"][1:3]], ["Loading", "Loading"])
 
     def test_unlabeled_strip_appears_only_when_an_untyped_bot_exists(self):
         typed = [row for row in DASHBOARD_ROWS if row["bot"] != "hb4"]
@@ -6825,11 +6930,23 @@ class DashboardAndTypePagesTest(unittest.TestCase):
             ),
         ]
         dash = parse_dashboard(server.page(rows, []))
-        tiles = {tile["type"]: tile for tile in dash.tiles}
-        self.assertEqual(clean(tiles["perps-xemm"]["value"]), "+$0.2500")
-        self.assertEqual(clean(tiles["perps-xemm"]["meta"]), "4 bots")
-        self.assertEqual(clean(tiles["perps-xemm"]["note"]), "2 runs not read, left out")
-        self.assertEqual(clean(tiles["spot-xemm"]["meta"]), "4 bots")
+        (bots,) = [table for table in dash.tables if "dry-table" not in table["cls"]]
+        perps, spot, arbitrage = bots["rows"]
+        # Each row sums its own type's latest readable runs and names the ones left out.
+        self.assertEqual(clean(perps["meta"][0]), "4 bots")
+        self.assertEqual(clean(perps["note"]), "2 runs not read, left out")
+        self.assertEqual([clean(cell["text"]) for cell in perps["cells"][1:]], [
+            "\u2212$0.2500", "$0.0000", "+$0.25",
+        ])
+        self.assertEqual(perps["meta"][1:], [])
+        self.assertEqual(clean(spot["meta"][0]), "4 bots")
+        self.assertEqual(clean(spot["note"]), "Leftover tracker numbers not available")
+        self.assertEqual([clean(cell["text"]) for cell in spot["cells"][1:]], ["\u2014", "$0.0000", "\u2014"])
+        self.assertEqual(clean(arbitrage["meta"][0]), "2 bots")
+        self.assertEqual(clean(arbitrage["note"]), "1 run not read, left out")
+        self.assertEqual([clean(cell["text"]) for cell in arbitrage["cells"][1:]], [
+            "\u2212$0.1000", "$0.0000", "+$0.10",
+        ])
         self.assertEqual(server.pnl_sum(server.rows_for_type(rows, "spot-xemm")), (Decimal("0.4846"), 1))
 
         arbitrage_shell = parse_shell(server.type_page("arbitrage", rows, ""))
@@ -6886,7 +7003,7 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         self.assertEqual(server.bot_type(server.label_for("hb5", loaded)[1]), "btc-spot-directional")
 
     def test_btc_spot_directional_bot_gets_its_page_and_dashboard_tile(self):
-        # HUD-92: a BTC Spot Directional bot leaves Unlabeled for its own tab, page and tile.
+        # HUD-92: a BTC Spot Directional bot leaves Unlabeled for its own tab, page and row.
         btc = make_row(
             "hb5", phase="Live Run Test", style="BTC Spot Directional",
             legs=[("Binance", "binance", "BTC-USDT")], script="btc_spot_directional.py",
@@ -6895,13 +7012,11 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         rows = DASHBOARD_ROWS + [btc]
 
         dash = parse_dashboard(server.page(rows, dashboard_accounts()))
-        tile = dash.tiles[-1]
-        self.assertEqual(
-            (tile["type"], tile["name"], tile["href"]),
-            ("btc-spot-directional", "BTC Spot Directional", "/btc-spot-directional"),
-        )
-        self.assertEqual(clean(tile["value"]), "+$1.23")
-        self.assertEqual(clean(tile["meta"]), "1 bot")
+        (bots,) = [table for table in dash.tables if "dry-table" not in table["cls"]]
+        row = bots["rows"][-1]
+        self.assertEqual((row["href"], clean(row["name"])), ("/btc-spot-directional", "BTC Spot Directional"))
+        self.assertEqual(clean(row["meta"][0]), "1 bot")
+        self.assertEqual(clean(row["cells"][3]["text"]), "+$1.23")
         self.assertIn("Unlabeled \u00b7 1 bot on standby: hb4", clean(dash.strip["text"]))
 
         seen = []
@@ -7009,11 +7124,12 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         )
         dash = parse_dashboard(seen[-1])
         self.assertEqual(dash.cards, 0)
-        tiles = {tile["aria"]: tile for tile in dash.dash_tiles}
-        self.assertEqual(clean(tiles["Total balance"]["value"]), "Loading")
-        self.assertEqual(clean(tiles["Accounts"]["value"]), "Loading")
-        self.assertEqual([clean(tile["meta"]) for tile in dash.tiles][:2], ["1 bot", "3 bots"])
-
+        cards = {tile["aria"]: tile for tile in dash.dash_tiles}
+        self.assertEqual(clean(cards["Start balance"]["value"]), "Loading")
+        self.assertEqual(clean(cards["Current balances"]["value"]), "Loading")
+        self.assertEqual(clean(cards["Current P&L"]["value"]), "Loading")
+        (bots,) = [table for table in dash.tables if "dry-table" not in table["cls"]]
+        self.assertEqual([clean(row["meta"][0]) for row in bots["rows"]], ["1 bot", "3 bots"])
 
 class NotesTasksTest(unittest.TestCase):
     """HUD-87: Notes and Tasks pages, data/notes.db and its backup, and the write guard."""
@@ -8948,7 +9064,8 @@ class ScannerTest(unittest.TestCase):
         self.assertEqual(
             section_text(page, "Status"),
             "Status State Running Last check Dec 25, 11:05 AM Coins watched 20 Open trades 3 "
-            "Long vs short 2 long · 1 short",
+            "Long vs short 2 long · 1 short Total unrealised — Realised P&L — "
+            "Paper balance — Return of start balance —",
         )
         _full, _short, rows = self.grid(page)
         off = [("Off", "off")] * 3
@@ -9110,25 +9227,50 @@ class ScannerTest(unittest.TestCase):
             for i in range(7000)
         )
         self.assertGreater(len(signals), server.DRY_RUN_MAX_BYTES)
-        page = self.page({"status.json": SCANNER_STATUS, "signals.jsonl": signals})
+        snapshot = self.snapshot({"status.json": SCANNER_STATUS, "signals.jsonl": signals})
+        page = server.scanner_page(snapshot)
         rows, notes = self.signals(page)
         # The newest, 6,999 minutes after the start, is Dec 24, 20:39 UTC: 4:39 AM Manila.
         self.assertEqual(rows[0][0], "Dec 25, 4:39 AM")
         self.assertEqual(rows[1][0], "Dec 25, 4:38 AM")
-        self.assertEqual(len(rows), 50)
+        # Ten rows a page by default, whatever the file holds.
+        self.assertEqual(len(rows), 10)
         self.assertEqual(len(notes), 1)
-        self.assertTrue(notes[0].endswith(" signals · newest first, Manila time · latest 50 shown"), notes[0])
-
+        markup = page.decode()
+        total = int(notes[0].split()[0])
+        # The 1 MiB read limit keeps the newest 5,793 of the 7,000 lines.
+        self.assertEqual(total, 5793)
+        # Rows per page: 10 is current; 50 and 100 are links the server itself answers.
+        self.assertIn('<span class="sg-size sg-cur" aria-current="true">10</span>', markup)
+        self.assertEqual(
+            re.findall(r'<a class="sg-size" href="/dry-runs/scanner\?signals=(\d+)&amp;page=1">(\d+)</a>', markup),
+            [("50", "50"), ("100", "100")],
+        )
+        self.assertIn(f'<span class="sg-pages">Page 1 of {-(-total // 10)}</span>', markup)
+        self.assertIn('<span class="sg-prev sg-off">&lsaquo; Prev</span>', markup)
+        self.assertIn('<a class="sg-next" href="/dry-runs/scanner?signals=10&amp;page=2">Next &rsaquo;</a>', markup)
+        # Page 2 shows the next ten; a size of 100 shows a hundred rows on each of its pages.
+        rows2, _notes = self.signals(server.scanner_page(snapshot, signals_size=10, signals_page=2))
+        self.assertEqual(rows2[0][0], "Dec 25, 4:29 AM")
+        self.assertEqual(len(rows2), 10)
+        wide = server.scanner_page(snapshot, signals_size=100, signals_page=2)
+        rows3, _notes = self.signals(wide)
+        self.assertEqual(len(rows3), 100)
+        self.assertEqual(
+            re.findall(r'<span class="sg-pages">Page (\d+) of (\d+)</span>', wide.decode()),
+            [("2", str(-(-total // 100)))],
+        )
 
 class ScannerTradesTest(unittest.TestCase):
     """Scanner trades captain's ask: on each Dry Runs strategy tab, a clearly labelled Scanner
-    section beside the tab's own run, with that strategy's open trades (coin, side, size in USDT,
-    entry price, price now, unrealised result before fees and funding, stop-loss, opened time in
-    Manila), closed trades, and recent signals with each skipped one's reason; the scanner's
-    balance, results and 30-trade count kept apart from the run's, never added together; "not used
-    by the scanner" for a strategy it has switched off; its strategies and versions read from its
-    records, not fixed in the code; and on the Scanner tab an Open trades table with the same
-    columns plus strategy, each row linked to its strategy's tab."""
+    section, with that strategy's open trades (coin, side, size in USDT, entry price, price now,
+    unrealised result before fees and funding, stop-loss, opened time in Manila), each coin opening
+    its own hidden daily-chart accordion, closed trades with the whole fee and the paper balance
+    after the close, and no recent-signals section; the scanner's balance, results and 30-trade
+    count kept apart from the run's, never added together; "not used by the scanner" for a strategy
+    it has switched off; its strategies and versions read from its records, not fixed in the code;
+    and on the Scanner tab an Open trades table with the same columns plus strategy, each row
+    linked to its strategy's tab."""
 
     def setUp(self):
         server.reset_page_cache()
@@ -9153,16 +9295,18 @@ class ScannerTradesTest(unittest.TestCase):
         return re.findall(r'<article class="card sc-card sc-strategy".*?</article>', markup, re.S)
 
     def rows(self, markup, table):
-        """The shown cells of each body row of the tables with class table."""
+        """The shown cells of each body row of the tables with class table, charts left out."""
         parser = parse_btc(markup)
         found = []
         for line in btc_find(parser, "tr", anc_cls=table):
+            if "ot-chart-row" in line["classes"]:
+                continue
             cells = [e for e in parser.elements if e["tag"] == "td" and any(a is line for a in e["ancestors"])]
             if cells:
                 found.append([clean(cell["text"]) for cell in cells])
         return found
 
-    def test_switched_on_tabs_show_the_scanners_trades_and_signals_beside_their_own_run(self):
+    def test_switched_on_tabs_show_the_scanners_trades_alone(self):
         snapshot = self.snapshot({"scanner/v2": scanner_live_files("v2")})
         # Worked by hand from state.json: size is quantity times entry price; price now is the bid
         # for a long and the ask for a short, where a close would fill; unrealised is price now
@@ -9172,72 +9316,37 @@ class ScannerTradesTest(unittest.TestCase):
             "kalman-supertrend": (
                 "Kalman SuperTrend Sentinel",
                 [
-                    ["ETH", "Long", "$20.00", "1,612.13", "1,609.32", "−$0.03 −0.17%", "1,587.12", "Dec 25, 7:00 PM"],
-                    ["PUMP", "Short", "$20.00", "0.003112", "0.003115", "−$0.02 −0.10%", "0.0032021", "Dec 25, 7:00 PM"],
-                    ["BNB", "Long", "$20.00", "473.49", "471.49", "−$0.08 −0.42%", "468.20", "Dec 25, 7:00 PM"],
+                    ["ETH", "Long", "$20.00", "1,612.13", "1,609.32", "\u2212$0.03 \u22120.17%", "1,587.12", "Dec 25, 7:00 PM"],
+                    ["PUMP", "Short", "$20.00", "0.003112", "0.003115", "\u2212$0.02 \u22120.10%", "0.0032021", "Dec 25, 7:00 PM"],
+                    ["BNB", "Long", "$20.00", "473.49", "471.49", "\u2212$0.08 \u22120.42%", "468.20", "Dec 25, 7:00 PM"],
                     ["1000PEPE", "Long", "$20.00", "0.0039583", "0.0040044", "+$0.23 +1.16%", "0.0039583 at entry",
                      "Dec 25, 6:00 PM"],
-                    ["ZIL", "Short", "$20.00", "0.0010206", "0.0010641", "−$0.85 −4.26%", "0.001089", "Dec 25, 3:00 PM"],
+                    ["ZIL", "Short", "$20.00", "0.0010206", "0.0010641", "\u2212$0.85 \u22124.26%", "0.001089", "Dec 25, 3:00 PM"],
                 ],
-                "Open trades 5 −$0.76 unrealised, before fees and funding",
-                # Signals newest first; of two at the same time, the later line in the file first.
-                [
-                    ["Dec 25, 8:00 PM", "INIT", "Long", "Skipped",
-                     "Kalman SuperTrend flip: the bar closed at 0.17809, above the upper band 0.176643; the Chop or "
-                     "Expansion filter was on and there was no trade to reverse"],
-                    ["Dec 25, 7:00 PM", "PUMP", "Short", "Opened",
-                     "Kalman SuperTrend flip: the bar closed at 0.003114, below the lower band 0.00311539; entered at "
-                     "the public quote"],
-                    ["Dec 25, 7:00 PM", "SOL", "Long", "Skipped",
-                     "Kalman SuperTrend flip: the bar closed at 62.33, above the upper band 62.0897; the Chop or "
-                     "Expansion filter was on and there was no trade to reverse"],
-                    ["Dec 25, 7:00 PM", "ETH", "Long", "Opened",
-                     "Kalman SuperTrend flip: the bar closed at 1610.89, above the upper band 1599.03; entered at the "
-                     "public quote"],
-                    ["Dec 25, 7:00 PM", "BNB", "Long", "Opened",
-                     "Kalman SuperTrend flip: the bar closed at 473.36, above the upper band 472.454; entered at the "
-                     "public quote"],
-                    ["Dec 25, 6:00 PM", "1000PEPE", "Long", "Opened",
-                     "Kalman SuperTrend flip: the bar closed at 0.003955, above the upper band 0.00395418; entered at "
-                     "the public quote"],
-                    ["Dec 25, 3:00 PM", "ZIL", "Short", "Opened",
-                     "Kalman SuperTrend flip: the bar closed at 0.0010222, below the lower band 0.0010567; entered at "
-                     "the public quote"],
-                ],
-                "7 signals, 2 skipped · newest first, Manila time",
+                "Open trades 5 \u2212$0.76 unrealised, before fees and funding",
             ),
             "squeeze-breakout": (
                 "Squeeze Breakout",
                 [
-                    ["1000PEPE", "Long", "$20.00", "0.0040612", "0.0040044", "−$0.28 −1.40%", "0.0038324", "Dec 25, 7:00 PM"],
-                    ["SKYAI", "Short", "$20.00", "0.07321", "0.08587", "−$3.46 −17.29%", "0.095196", "Dec 25, 4:00 PM"],
+                    ["1000PEPE", "Long", "$20.00", "0.0040612", "0.0040044", "\u2212$0.28 \u22121.40%", "0.0038324", "Dec 25, 7:00 PM"],
+                    ["SKYAI", "Short", "$20.00", "0.07321", "0.08587", "\u2212$3.46 \u221217.29%", "0.095196", "Dec 25, 4:00 PM"],
                 ],
-                "Open trades 2 −$3.74 unrealised, before fees and funding",
-                [
-                    ["Dec 25, 7:00 PM", "1000PEPE", "Long", "Opened",
-                     "squeeze box breakout: the bar closed at 0.0040542, above the box high 0.0039812; entered at the "
-                     "public quote"],
-                    ["Dec 25, 4:00 PM", "SKYAI", "Short", "Opened",
-                     "squeeze box breakout: the bar closed at 0.07304, below the box low 0.07467; entered at the "
-                     "public quote"],
-                ],
-                "2 signals, 0 skipped · newest first, Manila time",
+                "Open trades 2 \u2212$3.74 unrealised, before fees and funding",
             ),
         }
-        for slug, (name, open_rows, held, signal_rows, signal_note) in cases.items():
+        for slug, (name, open_rows, held) in cases.items():
             with self.subTest(tab=slug):
                 page = server.dry_run_page(slug, snapshot).decode()
                 cards = self.cards(page)
+                # The strategy's own v1 run is retired, so the Scanner section is the tab's only card.
                 self.assertEqual(len(cards), 1)
                 card = cards[0]
-                # Below the tab's own paper-run card, in the same column of cards.
-                self.assertLess(page.index(f'data-style="dry" data-run="{slug}"'), page.index(card))
+                self.assertNotRegex(page, r'<article class="card btc-card')
                 self.assertTrue(
                     visible_text(card).startswith(
-                        f"Scanner · {name} Running Paper v2 Binance perps The scanner's own paper trades for "
-                        f"{name}, on every coin it watches. They are separate from this tab's paper run above: the "
-                        "scanner's balance, results and closed-trade count are its own and are never added to the "
-                        "run's."
+                        f"Scanner \u00b7 {name} Running Paper v2 Binance perps The scanner's own paper trades for "
+                        f"{name}, on every coin it watches. The scanner's balance, results and closed-trade count "
+                        "are its own and are never added to a paper run's."
                     ),
                     visible_text(card)[:300],
                 )
@@ -9250,15 +9359,28 @@ class ScannerTradesTest(unittest.TestCase):
                 self.assertIn(
                     "Unrealised is before fees and funding: the price move since entry, at the scanner's last quote "
                     "on the side a close would fill (the bid for a long, the ask for a short). Prices are from its "
-                    "check at Dec 25, 8:23 PM. Prices are in USDT.",
+                    "check at Dec 25, 8:23 PM. Prices are in USDT. Click a coin to open its daily chart.",
                     section_text(card, "Scanner open trades"),
                 )
                 self.assertTrue(section_text(card, "Scanner figures").endswith(held))
                 self.assertEqual(section_text(card, "Scanner closed trades"), "Closed trades No closed trades yet")
-                self.assertEqual(self.rows(card, "sc-recent"), signal_rows)
-                self.assertEqual(btc_text(parser, "p", cls="sc-note", anc_attrs={"aria-label": "Scanner signals"}),
-                                 [signal_note])
-                self.assertNotRegex(card, r"<(form|button|input|select|textarea)\b")
+                # The retired Recent signals section is gone from every strategy tab.
+                self.assertNotIn("Scanner signals", card)
+                self.assertNotIn("Recent signals", visible_text(card))
+                # Each open row's coin opens its own hidden daily-chart row under it.
+                toggles = re.findall(
+                    r'<button type="button" class="ot-toggle" data-target="(otc-v2-\d+)" '
+                    r'aria-expanded="false" aria-controls="\1" title="Daily chart">([^<]+)</button>', card)
+                self.assertEqual([coin for _dom_id, coin in toggles], [row[0] for row in open_rows])
+                for dom_id, coin in toggles:
+                    chart = re.search(rf'<tr class="ot-chart-row" id="{dom_id}" hidden>.*?</tr>', card, re.S)
+                    self.assertIn(f'aria-label="{coin}-USDT daily chart"', chart.group(0))
+                    if coin == "1000PEPE":  # the one coin FakeKlines has candles for
+                        self.assertIn("Paper buy", chart.group(0))
+                        self.assertNotIn("Chart unavailable right now", chart.group(0))
+                    else:
+                        self.assertIn("Chart unavailable right now", chart.group(0))
+                self.assertNotRegex(card, r"<(form|input|select|textarea)\b")
 
     def test_tabs_of_strategies_the_scanner_has_switched_off_say_it_is_not_used(self):
         snapshot = self.snapshot({"scanner/v2": scanner_live_files("v2")})
@@ -9305,6 +9427,11 @@ class ScannerTradesTest(unittest.TestCase):
         ]
         rows = self.rows(part, "sc-open")
         self.assertEqual([(row[0], row[1]) for row in rows], [(name, coin) for _slug, name, coin in expected])
+        # Every open row's coin opens a hidden chart row of its own, one per trade.
+        self.assertEqual(len(re.findall(r'<tr class="ot-chart-row"', part)), len(expected))
+        self.assertEqual(
+            len(re.findall(r'<button type="button" class="ot-toggle"', part)), len(expected)
+        )
         self.assertEqual(
             re.findall(r'<tr class="ot-row"><td class="ot-strategy" data-label="Strategy">'
                        r'<a class="ot-link" href="([^"]+)">([^<]+)</a>', part),
@@ -9370,11 +9497,27 @@ class ScannerTradesTest(unittest.TestCase):
         )
         self.assertEqual(
             self.rows(card, "sc-closed"),
-            [["Dec 25, 8:23 PM", "SKYAI", "Short", "$20.00", "0.07321", "0.08587", "−$3.49", "Opposite signal"]],
+            [["Dec 25, 8:23 PM", "SKYAI", "Short", "$20.00", "0.07321", "0.08587", "$0.02", "$96.51",
+              "\u2212$3.49", "Opposite signal"]],
         )
         self.assertEqual(
             btc_text(parse_btc(card), "th", anc_cls="sc-closed"),
-            ["Closed", "Coin", "Side", "Size", "Entry price", "Exit price", "Result", "Why it closed"],
+            ["Closed", "Coin", "Side", "Size", "Entry price", "Exit price", "Fee", "Total value", "Result",
+             "Why it closed"],
+        )
+        self.assertIn(
+            "Fee is the trade's whole fees, entry and exit together. Total value is the paper balance after the "
+            "close. Result is after fees and funding, as the scanner books each trade when it closes. Prices are "
+            "in USDT.",
+            visible_text(card),
+        )
+        # The Scanner tab's Status line carries the same figures over both switched-on strategies:
+        # Squeeze Breakout's balance 96.51 plus Kalman SuperTrend's start 100.00, realised \u2212$3.49.
+        self.assertEqual(
+            section_text(server.scanner_page(closed), "Status"),
+            "Status State Running Last check Dec 25, 8:23 PM Coins watched 20 Open trades 6 "
+            "Long vs short 4 long \u00b7 2 short Total unrealised \u2212$1.04 Realised P&L \u2212$3.49 "
+            "Paper balance $196.51 Return of start balance \u22121.74%",
         )
 
         # The run's own card and its Dashboard tile read the same with or without the scanner's
@@ -9440,7 +9583,8 @@ class ScannerTradesTest(unittest.TestCase):
                 "Open trades 0 None open",
             )
             self.assertEqual(section_text(v3, "Scanner open trades"), "Open trades No open trades")
-            self.assertEqual(section_text(v3, "Scanner signals"), "Recent signals No signals yet")
+            self.assertNotIn("Recent signals", visible_text(v3))
+            self.assertNotIn("Scanner signals", v3)
             self.assertIn("Session Breakout is switched off in scanner v2", visible_text(v2))
             # A tab both versions use shows each version's own section, newest first.
             kalman_v3, kalman_v2 = self.cards(server.dry_run_page("kalman-supertrend", snapshot))
@@ -9539,9 +9683,10 @@ DRY_ROW_READ_AT = 1798162420.0
 class DryRunVersionsTest(unittest.TestCase):
     """Follow-up captain's ask: the Dry Runs pages read version 2 once it runs. Follower runs
     live in containers hb-<strategy>-v2 with records in data/dry_run/<strategy>/v2/, and each
-    trades whichever coin the scanner signals, so its strategy tab shows that coin. The v1 runs
-    of the strategies with a v2 are retired (DryRunsV1RemovedTest); a strategy whose v1 is not
-    shows it until a v2 run exists."""
+    trades whichever coin the scanner signals, so the Dashboard's Dry runs row names that coin.
+    The v1 runs of the strategies with a v2 are retired (DryRunsV1RemovedTest); their tabs show
+    only their Scanner sections (HUD-121), while a strategy whose v1 is not retired shows its
+    own run card until a v2 run exists."""
 
     def setUp(self):
         server.reset_dry_run_candles_cache()
@@ -9570,54 +9715,40 @@ class DryRunVersionsTest(unittest.TestCase):
         markup = page.decode() if isinstance(page, bytes) else page
         return re.findall(r'<article class="card btc-card dry-card".*?</article>', markup, re.S)
 
-    def test_a_follower_tab_shows_its_v2_run_and_coin(self):
+    def test_a_follower_v2_run_shows_on_the_dashboard_row_and_its_tab_keeps_the_scanner(self):
         box = self.box(squeeze_breakout=FOLLOWER_FILES)
-        page = server.dry_run_page("squeeze-breakout", self.snapshot(box))
-        (v2,) = self.own_cards(page)
-        self.assertIn('data-run="squeeze-breakout" data-version="v2">', v2)
-        self.assertIn("Container hb-squeeze-breakout-v2", visible_text(v2))
+        snapshot = self.snapshot(box)
+
+        # The strategy's own paper-run card is retired, so its tab holds the Scanner section alone.
+        page = server.dry_run_page("squeeze-breakout", snapshot).decode()
+        self.assertEqual(self.own_cards(page), [])
+        self.assertIn("Scanner not started yet", visible_text(page))
+
+        # The Dashboard's Dry runs card shows the v2 run's own figures, never v1's.
+        row = server.dry_runs_row(snapshot, now_ms=int(SCANNER_LIVE_READ_AT * 1000))
+        squeeze = dry_rows(row)["/dry-runs/squeeze-breakout"]
+        self.assertEqual(clean(squeeze["pill"]), "Running")
+        self.assertEqual(clean(squeeze["meta"][0]), "Run v2 \u00b7 1000PEPE-USDT")
+        # One closed trade at \u2212$3.49: $100.00 start less it leaves a $96.51 paper balance.
+        self.assertEqual(
+            [clean(cell["text"]) for cell in squeeze["cells"][1:5]],
+            ["\u2212$3.49", "$100.00", "$96.51", "1 of 30 trades"],
+        )
+        self.assertEqual(clean(squeeze["meta"][1]), "\u22123.49% of start")
+        # The open 1000PEPE long is \u2212$0.38 unrealised at the daily candle's close.
+        self.assertEqual(clean(squeeze["cells"][5]["text"]), "Long \u2212$0.38")
+        self.assertEqual(clean(squeeze["meta"][2]), "unrealised, before fees and funding")
         self.assertIn(
-            "Records /home/team/hummingbot/squeeze-breakout/data/dry_run/squeeze-breakout/v2", visible_text(v2)
+            "Total paper balance $96.51 \u00b7 Paper P&amp;L \u2212$3.49 "
+            "\u00b7 1 of 90 closed trades \u00b7 1 open position",
+            row,
         )
-        self.assertEqual(btc_text(parse_btc(v2), "span", cls="chip", anc_cls="tags"), ["Paper", "v2"])
-
         # The coin is the one its state names, with its own daily candles.
-        self.assertEqual(btc_text(parse_btc(v2), "span", cls="pair"), [FOLLOWER_PAIR])
         self.assertEqual(sorted(self.klines.symbols()), ["1000PEPEUSDT", "SOLUSDT"])
-        self.assertIn('aria-label="1000PEPE-USDT daily chart"', v2)
-        # Dec 25's candle opened at 0.0039118 and was at 0.0039848 when read: up 1.866%.
-        self.assertEqual(
-            visible_text(re.search(r'<div class="btc-price">.*?</div>', v2).group(0)),
-            "1000PEPE price now $0.0039848 ▲ 1.87% since the 8:00 AM Manila daily open",
-        )
-        # Opened Dec 25, 11:00 UTC; $20.00 is the executor's filled amount.
-        self.assertEqual(
-            section_text(v2, "Position"),
-            "Position · paper Side Buy (long) Size 4924.7134 1000PEPE · $20.00 "
-            "Entry 0.0040612 · bid 0.0040611 ask 0.0040612 Opened Dec 25, 7:00 PM Funding $0.00 · 0 payments",
-        )
-        # The SKYAI close moved $100 to $96.514…; 4924.7134 x (0.0039848 - 0.0040612) = −$0.376.
-        self.assertEqual(
-            section_text(v2, "P&amp;L"),
-            "P&L −$3.49 1 closed trade · Paper balance minus Start capital Unrealized −$0.38 "
-            "Entry 0.0040612 · price used 0.0039848 · before fees and funding",
-        )
-        # Two coins traded, so each size names its coin; USDT is size times price.
-        tx = parse_btc(v2)
-        self.assertEqual(
-            btc_text(tx, "th", anc_cls="dry-tx"), ["Time", "Side", "Price", "Size", "USDT", "Fee", "Total value"]
-        )
-        self.assertEqual(
-            [clean(cell) for cell in btc_text(tx, "td", anc_cls="dry-tx")],
-            [
-                "Dec 25, 8:23 PM", "BUY", "$0.08587", "273.1681 SKYAI", "$23.46", "$0.02", "$96.51",
-                "Dec 25, 7:00 PM", "BUY", "$0.0040612", "4924.7134 1000PEPE", "$20.00", "—", "$100.00",
-                "Dec 25, 4:00 PM", "SELL", "$0.07321", "273.1681 SKYAI", "$20.00", "—", "$100.00",
-            ],
-        )
 
-    def test_until_a_v2_run_writes_its_state_its_tab_shows_no_v2_card(self):
-        # A v2 folder with no state.json yet: its code copied in, its runner not started.
+    def test_until_a_v2_run_writes_its_state_no_card_or_row_names_v2(self):
+        # A v2 folder with no state.json yet: its code copied in, its runner not started. The
+        # retired strategies' tabs show only their Scanner section either way.
         cases = {
             "no v2 folder": self.box(),
             "v2 folder before its first state": self.box(
@@ -9627,70 +9758,74 @@ class DryRunVersionsTest(unittest.TestCase):
         for case, box in cases.items():
             server.reset_dry_run_candles_cache()
             snapshot = self.snapshot(box)
+            row = server.dry_runs_row(snapshot, now_ms=int(SCANNER_LIVE_READ_AT * 1000))
+            self.assertNotIn("Run v2", row)
             for slug, _name in DRY_RUN_TABS:
                 with self.subTest(case=case, slug=slug):
-                    (card,) = self.own_cards(server.dry_run_page(slug, snapshot))
-                    self.assertNotIn("data-version", card)
-                    self.assertNotIn('<span class="chip">v1</span>', card)
+                    page = server.dry_run_page(slug, snapshot).decode()
+                    self.assertNotIn("data-version", page)
                     if slug in {"session-breakout", "squeeze-breakout", "kalman-supertrend"}:
+                        self.assertEqual(self.own_cards(page), [])
                         self.assertEqual(
-                            visible_text(card), "No paper run to show: no started run was read from the practice box"
+                            re.findall(r'<article class="card[^"]*" data-style="scanner" id="([^"]+)"', page),
+                            ["scanner-none"],
                         )
                     else:
+                        (card,) = self.own_cards(page)
+                        self.assertNotIn('<span class="chip">v1</span>', card)
                         self.assertIn(f"Script run_dry.py config_{slug}_v1.yml", visible_text(card))
             inspected = [argv[argv.index("container") + 1] for argv in box.calls if "inspect" in argv]
             self.assertFalse([name for name in inspected if name.endswith("-v2")], case)
             self.assertEqual(self.klines.symbols(), ["SOLUSDT"])
 
     def test_a_v2_run_whose_records_name_no_coin_yet_says_so(self):
-        # A signal the run skipped names a coin it never traded, so the card does not take it.
+        # A signal the run skipped names a coin it never traded, so the row does not take it.
         events = KALMAN_V2_EVENTS + KALMAN_V2_SKIPPED
         box = self.box(kalman_supertrend={"state.json": KALMAN_V2_STATE, "events.jsonl": events})
-        v2 = self.own_cards(server.dry_run_page("kalman-supertrend", self.snapshot(box)))[0]
-        self.assertIn('data-run="kalman-supertrend" data-version="v2">', v2)
-        self.assertEqual(btc_text(parse_btc(v2), "span", cls="pair"), ["No coin yet"])
-        self.assertIn("Price now — No price until the run names a coin", visible_text(v2))
-        self.assertIn("No chart until the run names a coin", visible_text(v2))
-        self.assertNotIn("INIT", visible_text(v2))
-        self.assertNotIn("SOL", visible_text(v2))
+        snapshot = self.snapshot(box)
+        row = server.dry_runs_row(snapshot, now_ms=int(SCANNER_LIVE_READ_AT * 1000))
+        kalman = dry_rows(row)["/dry-runs/kalman-supertrend"]
+        self.assertIn("Run v2 \u00b7 No coin yet", clean(kalman["meta"][0]))
+        kalman_text = " ".join(
+            clean(part) for part in [kalman["pill"]] + kalman["meta"] + [cell["text"] for cell in kalman["cells"]]
+        )
+        self.assertNotIn("INIT", kalman_text)
+        self.assertNotIn("SOL", kalman_text)
         self.assertEqual(self.klines.symbols(), ["SOLUSDT"])
+        # Its tab shows only the Scanner section, like every retired strategy's.
+        page = server.dry_run_page("kalman-supertrend", snapshot).decode()
+        self.assertEqual(self.own_cards(page), [])
 
-    def test_the_dashboard_tile_shows_the_newest_run_on_its_own(self):
+    def test_the_dashboard_row_shows_the_newest_run_on_its_own(self):
         snapshot = self.snapshot(self.box(v1=SQUEEZE_CLOSED_FILES, squeeze_breakout=FOLLOWER_FILES))
         now_ms = int(SCANNER_LIVE_READ_AT * 1000)
-        tiles = dict(
-            (href, visible_text(inner))
-            for href, inner in re.findall(
-                r'<a class="dry-tile" href="([^"]+)" data-run="[^"]+">(.*?)</a>',
-                server.dry_runs_row(snapshot, now_ms=now_ms),
-            )
+        with_rows = server.dry_runs_row(snapshot, now_ms=now_ms)
+        rows = dry_rows(with_rows)
+        # v2's own \u2212$3.49 close, start and balance: v1's \u2212$0.24 is not added in.
+        self.assertEqual(clean(rows["/dry-runs/squeeze-breakout"]["meta"][0]), "Run v2 \u00b7 1000PEPE-USDT")
+        self.assertEqual(clean(rows["/dry-runs/squeeze-breakout"]["cells"][1]["text"]), "\u2212$3.49")
+        # The other strategies' rows read as they do with no v2 run.
+        alone_row = server.dry_runs_row(
+            self.snapshot(self.box(v1=SQUEEZE_CLOSED_FILES)), now_ms=now_ms
         )
-        # v2's own −$3.49 and one trade: v1's −$0.24 and its trade are not added in.
-        self.assertEqual(
-            tiles["/dry-runs/squeeze-breakout"],
-            "Squeeze Breakout Running −$3.49 Paper P&L after costs Run v2 · 1000PEPE-USDT 1 of 30 trades "
-            "Position: long",
-        )
-        # The other tiles read as they do with no v2 run.
-        alone = server.dry_runs_row(self.snapshot(self.box(v1=SQUEEZE_CLOSED_FILES)), now_ms=now_ms)
-        self.assertNotIn("Run v2", alone)
+        alone = dry_rows(alone_row)
+        self.assertNotIn("Run v2", alone_row)
+        self.assertIn("Run v1", clean(alone["/dry-runs/squeeze-breakout"]["meta"][0]))
+        # With no v2, the v1 folder's records do not read as a started run, and nothing is summed in.
+        self.assertEqual(clean(alone["/dry-runs/squeeze-breakout"]["cells"][1]["text"]), "\u2014")
         for slug, _name in DRY_RUN_TABS:
             if slug != "squeeze-breakout":
                 with self.subTest(slug=slug):
-                    pattern = rf'<a class="dry-tile" href="/dry-runs/{slug}".*?</a>'
-                    self.assertEqual(
-                        re.search(pattern, server.dry_runs_row(snapshot, now_ms=now_ms)).group(0),
-                        re.search(pattern, alone).group(0),
-                    )
-
+                    self.assertEqual(rows[f"/dry-runs/{slug}"], alone[f"/dry-runs/{slug}"])
 
 class DryRunsV1RemovedTest(unittest.TestCase):
     """Scanner v1 removal captain's ask (Dec 26), widened the same day: Dry Runs shows no scanner
     v1 anywhere (no Scanner tab card, no strategy tab section, no #scanner-v1 link) and reads
     none of its records, while scanner v2 still shows and updates; and Session Breakout, Squeeze
-    Breakout and Kalman SuperTrend show only their v2 runs, their own v1 runs' records and
-    containers never read, so the page copes with those containers gone. AMD Po3 and Adaptive
-    Volatility Trend, which have no v2, keep their v1."""
+    Breakout and Kalman SuperTrend never read their v1 runs' records or containers, so the page
+    copes with those containers gone. Their tabs show only their Scanner sections (HUD-121),
+    with the v2 runs' figures on the Dashboard's Dry runs card. AMD Po3 and Adaptive Volatility
+    Trend, which have no v2, keep their v1 run cards."""
 
     def setUp(self):
         server.reset_page_cache()
@@ -9782,15 +9917,14 @@ class DryRunsV1RemovedTest(unittest.TestCase):
 
         pages = self.pages(snapshot)
         own = re.compile(r'<article class="card btc-card dry-card".*?</article>', re.S)
-        for slug in ("squeeze-breakout", "kalman-supertrend"):
-            with self.subTest(slug=slug):
-                (card,) = own.findall(pages[slug])
-                self.assertIn(f'data-run="{slug}" data-version="v2">', card)
-                self.assertIn(f"Container hb-{slug}-v2", visible_text(card))
-        (card,) = own.findall(pages["session-breakout"])
-        self.assertEqual(visible_text(card), "No paper run to show: no started run was read from the practice box")
+        # The retired strategies' tabs show only their Scanner section, v2 runs included.
         for slug in retired:
             with self.subTest(slug=slug):
+                self.assertEqual(own.findall(pages[slug]), [])
+                self.assertEqual(
+                    re.findall(r'<article class="card[^"]*" data-style="scanner" id="([^"]+)"', pages[slug]),
+                    ["scanner-none"],
+                )
                 self.assertNotIn(f"config_{slug}_v1.yml", pages[slug])
                 self.assertNotIn('<span class="chip">v1</span>', pages[slug])
                 self.assertNotRegex(visible_text(pages[slug]), rf"Container hb-{slug}(?!-v2)")
@@ -9800,22 +9934,13 @@ class DryRunsV1RemovedTest(unittest.TestCase):
                 (card,) = own.findall(pages[slug])
                 self.assertIn(f"Script run_dry.py config_{slug}_v1.yml Container hb-{slug}", visible_text(card))
 
-        tiles = dict(
-            (href, visible_text(inner))
-            for href, inner in re.findall(r'<a class="dry-tile" href="([^"]+)" data-run="[^"]+">(.*?)</a>', pages["dashboard"])
-        )
-        # Squeeze Breakout's v2 alone: its −$3.49 close, not v1's −$0.24.
-        self.assertEqual(
-            tiles["/dry-runs/squeeze-breakout"],
-            "Squeeze Breakout Running −$3.49 Paper P&L after costs Run v2 · 1000PEPE-USDT 1 of 30 trades "
-            "Position: long",
-        )
-        self.assertIn("Run v2 · No coin yet", tiles["/dry-runs/kalman-supertrend"])
-        self.assertEqual(
-            tiles["/dry-runs/session-breakout"],
-            "Session Breakout State unknown — Paper P&L after costs Dry-run file not read Position not read",
-        )
-
+        # The Dashboard's Dry runs card still shows each newest run, v2 over v1, on its own.
+        rows = dry_rows(pages["dashboard"])
+        self.assertEqual(clean(rows["/dry-runs/squeeze-breakout"]["meta"][0]), "Run v2 \u00b7 1000PEPE-USDT")
+        self.assertEqual(clean(rows["/dry-runs/squeeze-breakout"]["cells"][1]["text"]), "\u2212$3.49")
+        self.assertIn("Run v2 \u00b7 No coin yet", clean(rows["/dry-runs/kalman-supertrend"]["meta"][0]))
+        self.assertEqual(clean(rows["/dry-runs/session-breakout"]["pill"]), "State unknown")
+        self.assertEqual(clean(rows["/dry-runs/session-breakout"]["cells"][4]["text"]), "Dry-run file not read")
 
 class FakeServer:
     """Stands in for the host's docker and the practice box's incus, answering the way they
@@ -9868,17 +9993,18 @@ def server_tiles(markup):
 
 
 class DashboardRowsTest(unittest.TestCase):
-    """Dashboard rows captain's ask: below P&L by bot type, a Dry Runs row clearly labelled paper
-    money, one tile per paper run in the P&L tiles' style (name and state of running, stopped,
-    not started or data too old; paper profit or loss after costs; closed trades out of 30; open
-    position long, short or none; time left of its 7 days only when it reads safely), each
-    opening its strategy's tab and the heading opening Dry Runs, counted in no other figure; and
-    a server stats row (memory available, CPU busy and 5-minute load of 12 cores, disk
-    free, the practice box's memory of its limit and disk free, containers running and
-    unhealthy or restarting for each, uptime and a restart needed note) with OK, Watch or Act
-    words at the captain's limits kept in one place, read in the background about once a
-    minute, refreshed without reloading the page, and not available for a failed or old
-    reading, never 0 or an old number."""
+    """Dashboard rows captain's ask, in the HUD-121 shape: below Bots, a Dry Runs card clearly
+    labelled paper money with one row per strategy (name and state of running, stopped, not
+    started or data too old; paper profit or loss after costs and its percent of start; start
+    capital and paper balance; closed trades out of 30; open position long, short or none with its
+    unrealised result; time left of its 7 days only when it reads safely), each row opening its
+    strategy's tab, the heading opening the Scanner tab, and a totals line adding only what the
+    rows read, counted in no other figure; and a server stats row (memory available, CPU busy and
+    5-minute load of 12 cores, disk free, the practice box's memory of its limit and disk free,
+    containers running and unhealthy or restarting for each, uptime and a restart needed note)
+    with OK, Watch or Act words at the captain's limits kept in one place, read in the background
+    about once a minute, refreshed without reloading the page, and not available for a failed or
+    old reading, never 0 or an old number."""
 
     def setUp(self):
         server.reset_page_cache()
@@ -9935,9 +10061,9 @@ class DashboardRowsTest(unittest.TestCase):
             return server.build_dry_runs()
 
     def dry_tiles(self, snapshot, now=DRY_ROW_READ_AT):
+        """The Dashboard Dry runs card's markup and its rows, keyed by strategy link."""
         markup = server.dry_runs_row(snapshot, built_at=time.monotonic(), now_ms=int(now * 1000))
-        tiles = re.findall(r'<a class="dry-tile" href="([^"]+)" data-run="[^"]+">(.*?)</a>', markup)
-        return markup, [(href, visible_text(inner)) for href, inner in tiles]
+        return markup, dry_rows(markup)
 
     def test_server_row_shows_each_reading_as_the_server_reported_it(self):
         self.take_readings()
@@ -10071,44 +10197,61 @@ class DashboardRowsTest(unittest.TestCase):
         self.assertEqual({key: text for key, (text, _level) in server_tiles(fragment).items()}, SERVER_ROW_TILES)
 
     def test_dry_runs_row_shows_each_paper_run_from_its_own_files(self):
-        markup, tiles = self.dry_tiles(self.dry_snapshot())
+        markup, rows = self.dry_tiles(self.dry_snapshot())
         self.assertIn(
             '<h2 class="pnl-heading"><a href="/dry-runs/scanner">Dry runs &middot; paper money</a></h2>', markup
         )
         self.assertIn(
-            "Paper money in the practice box. Not counted in Total Balance, Accounts or P&L by bot type. "
-            "Updated just now.",
+            "Paper money in the practice box. Not counted in Start Balance, Current Balances, Current P&L, "
+            "Accounts or Bots. Updated just now.",
             visible_text(markup),
         )
-        not_started = "Not started — Paper P&L after costs 0 of 30 trades Position: none"
+        session = rows["/dry-runs/session-breakout"]
+        # Paper balance $99.769 less Start capital $100; the deadline is 6 days 8 hours away.
+        self.assertEqual(clean(session["pill"]), "Running")
+        self.assertEqual(clean(session["meta"][0]), "Run v1 \u00b7 SOL-USDT")
         self.assertEqual(
-            tiles,
-            [
-                # Paper balance $99.769 less Start capital $100; the deadline is 6 days 8 hours away.
-                ("/dry-runs/session-breakout",
-                 "Session Breakout Running −$0.23 Paper P&L after costs 1 of 30 trades Position: none "
-                 "6d 8h left of 7 days"),
-                # Its newest tick, 5:21 PM Manila on Dec 24, is seven and a half hours before the read.
-                ("/dry-runs/squeeze-breakout",
-                 "Squeeze Breakout Data too old No closed trade yet Paper P&L after costs 0 of 30 trades "
-                 "Position: none 6d 15h left of 7 days"),
-                ("/dry-runs/amd-po3", f"AMD Po3 {not_started}"),
-                ("/dry-runs/adaptive-volatility-trend", f"Adaptive Volatility Trend {not_started}"),
-                ("/dry-runs/kalman-supertrend", f"Kalman SuperTrend Sentinel {not_started}"),
-            ],
+            [clean(cell["text"]) for cell in session["cells"][1:]],
+            ["\u2212$0.23", "$100.00", "$99.77", "1 of 30 trades", "", "6d 8h left of 7 days"],
+        )
+        self.assertEqual(clean(session["meta"][1]), "\u22120.23% of start")
+        self.assertEqual(clean(session["meta"][2]), "None")
+        # Its newest tick, 5:21 PM Manila on Dec 24, is seven and a half hours before the read.
+        squeeze = rows["/dry-runs/squeeze-breakout"]
+        self.assertEqual(clean(squeeze["pill"]), "Data too old")
+        self.assertEqual(
+            [clean(cell["text"]) for cell in squeeze["cells"][1:]],
+            ["No closed trade yet", "$100.00", "$100.00", "0 of 30 trades", "", "6d 15h left of 7 days"],
+        )
+        for slug in ("amd-po3", "adaptive-volatility-trend", "kalman-supertrend"):
+            with self.subTest(slug=slug):
+                row = rows[f"/dry-runs/{slug}"]
+                self.assertEqual(clean(row["pill"]), "Not started")
+                self.assertEqual(
+                    [clean(cell["text"]) for cell in row["cells"][1:]],
+                    ["\u2014", "\u2014", "\u2014", "0 of 30 trades", "", "\u2014"],
+                )
+        # The totals line adds only what the rows read.
+        self.assertIn(
+            "Total paper balance $199.77 \u00b7 Paper P&amp;L \u2212$0.23 \u00b7 1 of 150 closed trades", markup
         )
 
-    def test_dry_run_tiles_show_an_open_position_and_a_stopped_or_ended_run(self):
+    def test_dry_run_rows_show_an_open_position_and_a_stopped_or_ended_run(self):
         open_long = self.dry_snapshot(
             FakePracticeBox(files={"session-breakout": {"state.json": DRY_RUN_STATE, "events.jsonl": DRY_RUN_EVENTS}}),
             read_at=1798123600.0,
         )
-        tiles = dict(self.dry_tiles(open_long, now=1798123600.0)[1])
-        self.assertEqual(
-            tiles["/dry-runs/session-breakout"],
-            "Session Breakout Running No closed trade yet Paper P&L after costs 0 of 30 trades Position: long "
-            "6d 18h left of 7 days",
-        )
+        markup, rows = self.dry_tiles(open_long, now=1798123600.0)
+        session = rows["/dry-runs/session-breakout"]
+        self.assertEqual(clean(session["pill"]), "Running")
+        self.assertEqual(clean(session["cells"][1]["text"]), "No closed trade yet")
+        self.assertEqual(clean(session["cells"][4]["text"]), "0 of 30 trades")
+        # The open long reads its unrealised result at the daily candle's close.
+        self.assertEqual(clean(session["cells"][5]["text"]), "Long +$0.09")
+        self.assertEqual(clean(session["meta"][1]), "unrealised, before fees and funding")
+        self.assertEqual(clean(session["cells"][6]["text"]), "6d 18h left of 7 days")
+        self.assertIn("1 open position", markup)
+
         short_state = DRY_RUN_STATE.replace(b'"qty": "0.3313452617627567925778661365", "side": "BUY"',
                                             b'"qty": "0.3313452617627567925778661365", "side": "SELL"')
         self.assertNotEqual(short_state, DRY_RUN_STATE)
@@ -10116,7 +10259,8 @@ class DashboardRowsTest(unittest.TestCase):
             FakePracticeBox(files={"session-breakout": {"state.json": short_state, "events.jsonl": DRY_RUN_EVENTS}}),
             read_at=1798123600.0,
         )
-        self.assertIn("Position: short", dict(self.dry_tiles(open_short, now=1798123600.0)[1])["/dry-runs/session-breakout"])
+        session = self.dry_tiles(open_short, now=1798123600.0)[1]["/dry-runs/session-breakout"]
+        self.assertEqual(clean(session["cells"][5]["text"]), "Short \u2212$0.09")
 
         stopped = self.dry_snapshot(FakePracticeBox(
             files={"session-breakout": {
@@ -10125,10 +10269,11 @@ class DashboardRowsTest(unittest.TestCase):
             containers={"hb-session-breakout": (NEW_RUN_INSPECT, "")},
         ))
         # One minute after its deadline, Jan 1, 5:15 AM Manila.
-        tiles = dict(self.dry_tiles(stopped, now=1798709708.0 + 60)[1])
+        session = self.dry_tiles(stopped, now=1798709708.0 + 60)[1]["/dry-runs/session-breakout"]
+        self.assertEqual(clean(session["pill"]), "Stopped")
         self.assertEqual(
-            tiles["/dry-runs/session-breakout"],
-            "Session Breakout Stopped −$0.23 Paper P&L after costs 1 of 30 trades Position: none 7 days ended",
+            [clean(cell["text"]) for cell in session["cells"][1:]],
+            ["\u2212$0.23", "$100.00", "$99.77", "1 of 30 trades", "", "7 days ended"],
         )
 
     def test_time_left_is_left_out_unless_the_deadline_reads_as_a_7_day_runs(self):
@@ -10143,12 +10288,14 @@ class DashboardRowsTest(unittest.TestCase):
         snapshot = self.dry_snapshot(FakePracticeBox(files={"session-breakout": {
             "state.json": no_deadline, "events.jsonl": SESSION_CLOSED_EVENTS, "trades.jsonl": SESSION_TRADES,
         }}))
+        session = self.dry_tiles(snapshot)[1]["/dry-runs/session-breakout"]
+        self.assertEqual(clean(session["pill"]), "Running")
         self.assertEqual(
-            dict(self.dry_tiles(snapshot)[1])["/dry-runs/session-breakout"],
-            "Session Breakout Running −$0.23 Paper P&L after costs 1 of 30 trades Position: none",
+            [clean(cell["text"]) for cell in session["cells"][1:]],
+            ["\u2212$0.23", "$100.00", "$99.77", "1 of 30 trades", "", "\u2014"],
         )
 
-    def test_paper_money_changes_no_other_figure_and_both_rows_sit_below_pnl_by_bot_type(self):
+    def test_paper_money_changes_no_other_figure_and_both_rows_sit_below_bots(self):
         accounts = dashboard_accounts()
         self.take_readings()
         spot = {"inventory": server.parse_inventory(tracker_file()), "now": TRACKER_NOW}
@@ -10162,20 +10309,29 @@ class DashboardRowsTest(unittest.TestCase):
         plain, both = parse_dashboard(without), parse_dashboard(with_rows)
         self.assertEqual(
             [(tile["aria"], clean(tile["value"])) for tile in both.dash_tiles],
-            [("Total balance", "$6,322.17"), ("Accounts", "3")],
+            [("Start balance", "$6,320.17"), ("Current balances", "$6,322.17"), ("Current P&L", "+$2.00")],
         )
+
+        def bots_table(parsed):
+            return next(item for item in parsed.tables if "dry-table" not in item["cls"])
+
+        # The Bots rows keep their own figures; DASHBOARD_ROWS reads no legs, so the rows' start
+        # balances sit below zero and carry no percent.
+        perps, spot_row = bots_table(both)["rows"]
+        self.assertEqual([clean(cell["text"]) for cell in perps["cells"][1:]], ["$0.0000", "$0.0000", "$0.00"])
         self.assertEqual(
-            [clean(tile["value"]) for tile in both.tiles],
-            ["$0.0000", "+$2.00", "—", "—", "—", "—"],
+            [clean(cell["text"]) for cell in spot_row["cells"][1:]], ["\u2212$2.00", "$0.0000", "+$2.00"]
         )
+        self.assertEqual(clean(spot_row["note"]), "All runs: trading +$5.00 \u00b7 leftover \u2212$3.00")
+        # Adding the paper row changes no other figure.
         self.assertEqual(
-            (both.dash_tiles, both.tiles, both.strip),
-            (plain.dash_tiles, plain.tiles, plain.strip),
+            (both.dash_tiles, bots_table(both), both.strip),
+            (plain.dash_tiles, bots_table(plain), plain.strip),
         )
-        order = [with_rows.index(f'aria-label="{label}"') for label in ("P&amp;L by bot type", "Dry runs", "Server stats")]
+        order = [with_rows.index(f'aria-label="{label}"') for label in ("Bots", "Dry runs", "Server stats")]
         self.assertEqual(order, sorted(order))
 
-    def test_front_page_drops_the_bot_count_cards_and_starts_with_total_balance(self):
+    def test_front_page_drops_the_bot_count_cards_and_starts_with_the_balance_cards(self):
         # Bot-count cards captain's ask: no Running, With data or On standby cards and no words about
         # those counts on the Dashboard; Accounts keeps its own Connected card.
         accounts = dashboard_accounts()
@@ -10192,11 +10348,13 @@ class DashboardRowsTest(unittest.TestCase):
         text = visible_text(markup)
         for words in ("With data", "On standby", "bot counts"):
             self.assertNotIn(words, text)
-        # Nothing sits between the title block and the two account tiles, so no gap is left.
+        # Nothing sits between the title block and the balance cards, so no gap is left.
         self.assertIn(
-            '</header><div class="dash-cards"><section class="dash-tile" aria-label="Total balance">', markup
+            '</header><div class="dash-cards"><section class="dash-tile" aria-label="Start balance">', markup
         )
-        self.assertEqual([tile["aria"] for tile in dash.dash_tiles], ["Total balance", "Accounts"])
+        self.assertEqual(
+            [tile["aria"] for tile in dash.dash_tiles], ["Start balance", "Current balances", "Current P&L"]
+        )
         self.assertEqual(parse_dashboard(server.accounts_page(accounts, "")).stats, {"Connected": "3"})
 
 
