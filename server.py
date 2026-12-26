@@ -6580,6 +6580,8 @@ DASHBOARD_ROWS_CSS = """
   .bots-table td { padding: 0; border: 0; white-space: normal; }
   /* Named apart: the wide layout's td.num nowrap outranks the plain td rule above. */
   .bots-table td.num { white-space: normal; }
+  /* Browsers may break a line between a minus sign and a dollar sign, splitting -$0.09. */
+  .bots-table td.num b { white-space: nowrap; }
   .bots-table td.bt-kind { grid-column: 1 / -1; }
   .bots-table td:not(.bt-kind)::before {
     content: attr(data-label); display: block; margin-bottom: 2px;
