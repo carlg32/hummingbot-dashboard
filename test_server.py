@@ -179,6 +179,12 @@ Intents:
   and early SOL files with no run summary are left out. Price now, Leverage, Distance to liquidation
   and Last checked read not available, never 0, and open positions say they come from trade records,
   not confirmed on the exchange. Display only.
+- Scanner v1 removal captain's ask (Dec 26): Dry Runs drops scanner v1 completely, its data and
+  its functionality, so only v2 (the latest) shows: no v1 card on the Scanner tab, no v1 Scanner
+  section on any strategy tab, no #scanner-v1 link, and nothing that reads or serves v1's records,
+  while v2 still updates. Widened the same day: Session Breakout, Squeeze Breakout and Kalman
+  SuperTrend drop their own v1 paper runs too, so only their v2 shows and nothing reads their v1
+  records or containers; AMD Po3 and Adaptive Volatility Trend, which have no v2, keep their v1.
 """
 
 import html
@@ -8156,6 +8162,15 @@ class FakePracticeBox:
         raise AssertionError(f"unexpected command {argv}")
 
 
+def keep_every_v1(test):
+    """Shows every strategy's own v1 run for the rest of one test. The v1 card and tile such a
+    test checks are the ones AMD Po3 and Adaptive Volatility Trend still show; it feeds them the
+    real v1 records Session Breakout and Squeeze Breakout wrote, whose v1 is otherwise retired."""
+    patcher = mock.patch.object(server, "DRY_RUN_RETIRED_V1", frozenset())
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
 class FakeKlines:
     """Stands in for urlopen against Binance's public klines: SOLUSDT's, and 1000PEPEUSDT's."""
 
@@ -8246,6 +8261,7 @@ class DryRunsTest(unittest.TestCase):
         server.reset_dry_run_candles_cache()
         self.addCleanup(server.reset_page_cache)
         self.addCleanup(server.reset_dry_run_candles_cache)
+        keep_every_v1(self)
 
     def snapshot(self, box=None, klines=None):
         box = box or FakePracticeBox()
@@ -8822,11 +8838,11 @@ class ScannerTest(unittest.TestCase):
         self.addCleanup(server.reset_dry_run_candles_cache)
 
     def snapshot(self, scanner=None, box=None):
-        """A Dry Runs snapshot whose scanner folder holds `scanner` (no folder when None)."""
+        """A Dry Runs snapshot whose scanner v2 folder holds `scanner` (no folder when None)."""
         if box is None:
             files = dict(FakePracticeBox().files)
             if scanner is not None:
-                files["scanner"] = scanner
+                files["scanner/v2"] = scanner
             box = FakePracticeBox(files=files)
         self.box = box
         with mock.patch.object(server.subprocess, "run", side_effect=box), \
@@ -9010,7 +9026,7 @@ class ScannerTest(unittest.TestCase):
         }.items():
             with self.subTest(case=name):
                 page = self.page({"status.json": raw, "signals.jsonl": SCANNER_SIGNALS})
-                self.assertIn(f"{not_read} Scanner Paper v1", visible_text(page))
+                self.assertIn(f"{not_read} Scanner Paper v2", visible_text(page))
                 self.assertEqual(
                     self.lines(page),
                     ["Status file not read", "The scanner's state file is not there yet"] + ["Status file not read"] * 2,
@@ -9122,7 +9138,7 @@ class ScannerTradesTest(unittest.TestCase):
 
     def snapshot(self, scanner=None):
         """A Dry Runs snapshot of the two runs' own files plus these scanner version folders
-        (files["scanner"] is v1), read 28 seconds after the scanner's 8:23 PM check."""
+        (files["scanner/v2"] is v2), read 28 seconds after the scanner's 8:23 PM check."""
         files = dict(FakePracticeBox().files)
         files.update(scanner or {})
         self.box = FakePracticeBox(files=files)
@@ -9147,7 +9163,7 @@ class ScannerTradesTest(unittest.TestCase):
         return found
 
     def test_switched_on_tabs_show_the_scanners_trades_and_signals_beside_their_own_run(self):
-        snapshot = self.snapshot({"scanner": scanner_live_files()})
+        snapshot = self.snapshot({"scanner/v2": scanner_live_files("v2")})
         # Worked by hand from state.json: size is quantity times entry price; price now is the bid
         # for a long and the ask for a short, where a close would fill; unrealised is price now
         # less entry, times quantity, the other way round for a short; the stop-loss is the
@@ -9218,7 +9234,7 @@ class ScannerTradesTest(unittest.TestCase):
                 self.assertLess(page.index(f'data-style="dry" data-run="{slug}"'), page.index(card))
                 self.assertTrue(
                     visible_text(card).startswith(
-                        f"Scanner · {name} Running Paper v1 Binance perps The scanner's own paper trades for "
+                        f"Scanner · {name} Running Paper v2 Binance perps The scanner's own paper trades for "
                         f"{name}, on every coin it watches. They are separate from this tab's paper run above: the "
                         "scanner's balance, results and closed-trade count are its own and are never added to the "
                         "run's."
@@ -9245,7 +9261,7 @@ class ScannerTradesTest(unittest.TestCase):
                 self.assertNotRegex(card, r"<(form|button|input|select|textarea)\b")
 
     def test_tabs_of_strategies_the_scanner_has_switched_off_say_it_is_not_used(self):
-        snapshot = self.snapshot({"scanner": scanner_live_files()})
+        snapshot = self.snapshot({"scanner/v2": scanner_live_files("v2")})
         for slug, name in (
             ("session-breakout", "Session Breakout"),
             ("amd-po3", "AMD Po3"),
@@ -9256,13 +9272,13 @@ class ScannerTradesTest(unittest.TestCase):
                 self.assertEqual(len(cards), 1)
                 self.assertEqual(
                     visible_text(cards[0]),
-                    f"Scanner · {name} Running Paper v1 Binance perps Not used by the scanner {name} is switched "
-                    "off in scanner v1, so the scanner has no trades or signals for it. Folder in the practice box "
-                    "/home/team/hummingbot/scanner/data/dry_run/scanner/v1/ Every strategy Scanner tab",
+                    f"Scanner · {name} Running Paper v2 Binance perps Not used by the scanner {name} is switched "
+                    "off in scanner v2, so the scanner has no trades or signals for it. Folder in the practice box "
+                    "/home/team/hummingbot/scanner/data/dry_run/scanner/v2/ Every strategy Scanner tab",
                 )
 
     def test_the_scanner_tabs_open_trades_name_each_strategy_and_link_to_its_tab(self):
-        snapshot = self.snapshot({"scanner": scanner_live_files()})
+        snapshot = self.snapshot({"scanner/v2": scanner_live_files("v2")})
         page = server.scanner_page(snapshot).decode()
         self.assertEqual(
             re.findall(r'<section class="sc-part[^"]*" aria-label="([^"]+)">', page),
@@ -9292,13 +9308,13 @@ class ScannerTradesTest(unittest.TestCase):
         self.assertEqual(
             re.findall(r'<tr class="ot-row"><td class="ot-strategy" data-label="Strategy">'
                        r'<a class="ot-link" href="([^"]+)">([^<]+)</a>', part),
-            [(f"/dry-runs/{slug}#scanner-v1", name) for slug, name, _coin in expected],
+            [(f"/dry-runs/{slug}#scanner-v2", name) for slug, name, _coin in expected],
         )
         # The other columns are the strategy tab's own row for that trade, and each link lands on
         # that tab's Scanner section.
         for slug, _name, coin in expected:
             card = self.cards(server.dry_run_page(slug, snapshot))[0]
-            self.assertIn('id="scanner-v1"', card)
+            self.assertIn('id="scanner-v2"', card)
             tab_rows = {row[0]: row for row in self.rows(card, "sc-open")}
             self.assertEqual(next(row[1:] for row in rows if row[1] == coin and row[0] == _name), tab_rows[coin])
 
@@ -9326,6 +9342,7 @@ class ScannerTradesTest(unittest.TestCase):
         )
 
     def test_the_scanners_balance_results_and_count_stay_apart_from_the_runs(self):
+        keep_every_v1(self)
         # The scanner closes the SKYAI Squeeze short on an opposite signal: status.json counts the
         # trade, state.json drops the position and books the result, trades.jsonl gains the row.
         def closed_status(body):
@@ -9336,7 +9353,8 @@ class ScannerTradesTest(unittest.TestCase):
             body["pairs"]["squeeze-breakout:SKYAI"]["open_position"] = None
             body["results"] = json.loads(SCANNER_SKYAI_RESULTS)
 
-        closed = self.snapshot({"scanner": scanner_live_files(
+        closed = self.snapshot({"scanner/v2": scanner_live_files(
+            "v2",
             status=scanner_edit(SCANNER_LIVE_STATUS, closed_status),
             state=scanner_edit(SCANNER_LIVE_STATE, closed_state),
             **{"trades.jsonl": SCANNER_SKYAI_TRADE},
@@ -9380,22 +9398,22 @@ class ScannerTradesTest(unittest.TestCase):
 
         with self.subTest(case="a version folder holding only its code"):
             snapshot = self.snapshot({
-                "scanner": scanner_live_files(),
-                "scanner/v2": {"code/config_scanner_v2.yml": SCANNER_LIVE_CONFIG.replace(b"v1", b"v2")},
+                "scanner/v2": scanner_live_files("v2"),
+                "scanner/v3": {"code/config_scanner_v3.yml": SCANNER_LIVE_CONFIG.replace(b"v1", b"v3")},
             })
             self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', server.scanner_page(snapshot).decode()),
-                             ["v1"])
+                             ["v2"])
             for slug, _name in DRY_RUN_TABS:
                 self.assertEqual(
-                    re.findall(r'id="(scanner-v\d+)"', server.dry_run_page(slug, snapshot).decode()), ["scanner-v1"]
+                    re.findall(r'id="(scanner-v\d+)"', server.dry_run_page(slug, snapshot).decode()), ["scanner-v2"]
                 )
-            # It looked for v2's status and state, found neither, and read nothing more there.
+            # It looked for v3's status and state, found neither, and read nothing more there.
             self.assertEqual(
-                [path for path in self.box.pulled() if "/scanner/v2/" in path],
-                [f"{SCANNER_ROOT_PULLED}/v2/status.json", f"{SCANNER_ROOT_PULLED}/v2/state.json"],
+                [path for path in self.box.pulled() if "/scanner/v3/" in path],
+                [f"{SCANNER_ROOT_PULLED}/v3/status.json", f"{SCANNER_ROOT_PULLED}/v3/state.json"],
             )
 
-        with self.subTest(case="version 2 starts with Session Breakout switched on"):
+        with self.subTest(case="version 3 starts with Session Breakout switched on"):
             def session_on(body):
                 body["strategies"]["session-breakout"] = {"closed_trades": 0, "enabled": True}
                 for item in body["coins"]:
@@ -9405,29 +9423,29 @@ class ScannerTradesTest(unittest.TestCase):
                 body["pairs"] = {}
 
             snapshot = self.snapshot({
-                "scanner": scanner_live_files(),
-                "scanner/v2": scanner_live_files(
-                    "v2", status=scanner_edit(SCANNER_LIVE_STATUS, session_on),
+                "scanner/v2": scanner_live_files("v2"),
+                "scanner/v3": scanner_live_files(
+                    "v3", status=scanner_edit(SCANNER_LIVE_STATUS, session_on),
                     state=scanner_edit(SCANNER_LIVE_STATE, fresh), signals=None,
                 ),
             })
             self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', server.scanner_page(snapshot).decode()),
-                             ["v2", "v1"])
-            v2, v1 = self.cards(server.dry_run_page("session-breakout", snapshot))
-            self.assertIn('id="scanner-v2"', v2)
+                             ["v3", "v2"])
+            v3, v2 = self.cards(server.dry_run_page("session-breakout", snapshot))
+            self.assertIn('id="scanner-v3"', v3)
             self.assertEqual(
-                section_text(v2, "Scanner figures"),
+                section_text(v3, "Scanner figures"),
                 "Scanner figures · Session Breakout Paper balance $100.00 Start balance; no trade has closed yet "
                 "Closed trades 0 of 30 Closed paper trades so far Result No closed trade yet Shows once a trade closes "
                 "Open trades 0 None open",
             )
-            self.assertEqual(section_text(v2, "Scanner open trades"), "Open trades No open trades")
-            self.assertEqual(section_text(v2, "Scanner signals"), "Recent signals No signals yet")
-            self.assertIn("Session Breakout is switched off in scanner v1", visible_text(v1))
+            self.assertEqual(section_text(v3, "Scanner open trades"), "Open trades No open trades")
+            self.assertEqual(section_text(v3, "Scanner signals"), "Recent signals No signals yet")
+            self.assertIn("Session Breakout is switched off in scanner v2", visible_text(v2))
             # A tab both versions use shows each version's own section, newest first.
-            kalman_v2, kalman_v1 = self.cards(server.dry_run_page("kalman-supertrend", snapshot))
-            self.assertEqual(section_text(kalman_v2, "Scanner open trades"), "Open trades No open trades")
-            self.assertEqual(len(self.rows(kalman_v1, "sc-open")), 5)
+            kalman_v3, kalman_v2 = self.cards(server.dry_run_page("kalman-supertrend", snapshot))
+            self.assertEqual(section_text(kalman_v3, "Scanner open trades"), "Open trades No open trades")
+            self.assertEqual(len(self.rows(kalman_v2, "sc-open")), 5)
 
 
 # Dashboard rows captain's ask: real readings from the host at 11:55:41 AM Manila on Dec 25,
@@ -9519,10 +9537,11 @@ DRY_ROW_READ_AT = 1798162420.0
 
 
 class DryRunVersionsTest(unittest.TestCase):
-    """Follow-up captain's ask: the Dry Runs pages read version 2 once it runs and keep v1's
-    history visible. Follower runs live in containers hb-<strategy>-v2 with records in
-    data/dry_run/<strategy>/v2/, and each trades whichever coin the scanner signals, so its
-    strategy tab shows that coin. Until a v2 run exists, the tab shows v1 as before."""
+    """Follow-up captain's ask: the Dry Runs pages read version 2 once it runs. Follower runs
+    live in containers hb-<strategy>-v2 with records in data/dry_run/<strategy>/v2/, and each
+    trades whichever coin the scanner signals, so its strategy tab shows that coin. The v1 runs
+    of the strategies with a v2 are retired (DryRunsV1RemovedTest); a strategy whose v1 is not
+    shows it until a v2 run exists."""
 
     def setUp(self):
         server.reset_dry_run_candles_cache()
@@ -9551,21 +9570,16 @@ class DryRunVersionsTest(unittest.TestCase):
         markup = page.decode() if isinstance(page, bytes) else page
         return re.findall(r'<article class="card btc-card dry-card".*?</article>', markup, re.S)
 
-    def test_a_follower_tab_shows_its_v2_run_and_coin_first_and_keeps_v1_below(self):
+    def test_a_follower_tab_shows_its_v2_run_and_coin(self):
         box = self.box(squeeze_breakout=FOLLOWER_FILES)
         page = server.dry_run_page("squeeze-breakout", self.snapshot(box))
-        v2, v1 = self.own_cards(page)
+        (v2,) = self.own_cards(page)
         self.assertIn('data-run="squeeze-breakout" data-version="v2">', v2)
         self.assertIn("Container hb-squeeze-breakout-v2", visible_text(v2))
         self.assertIn(
             "Records /home/team/hummingbot/squeeze-breakout/data/dry_run/squeeze-breakout/v2", visible_text(v2)
         )
-        self.assertIn("Script run_dry.py config_squeeze-breakout_v1.yml Container hb-squeeze-breakout", visible_text(v1))
-        # Both cards say which run they are; v1 keeps its SOL chart and figures.
         self.assertEqual(btc_text(parse_btc(v2), "span", cls="chip", anc_cls="tags"), ["Paper", "v2"])
-        self.assertEqual(btc_text(parse_btc(v1), "span", cls="chip", anc_cls="tags"), ["Paper", "v1"])
-        self.assertEqual(btc_text(parse_btc(v1), "span", cls="pair"), ["SOL-USDT"])
-        self.assertEqual(section_text(v1, "Position"), "Position · paper No open position")
 
         # The coin is the one its state names, with its own daily candles.
         self.assertEqual(btc_text(parse_btc(v2), "span", cls="pair"), [FOLLOWER_PAIR])
@@ -9601,12 +9615,8 @@ class DryRunVersionsTest(unittest.TestCase):
                 "Dec 25, 4:00 PM", "SELL", "$0.07321", "273.1681 SKYAI", "$20.00", "—", "$100.00",
             ],
         )
-        # The v1 card is the one the tab shows with no v2 run, but for its version chip.
-        alone = server.dry_run_page("squeeze-breakout", self.snapshot(self.box()))
-        (only,) = self.own_cards(alone)
-        self.assertEqual(v1.replace('<span class="chip">v1</span>', ""), only)
 
-    def test_until_a_v2_run_writes_its_state_every_tab_shows_v1_alone(self):
+    def test_until_a_v2_run_writes_its_state_its_tab_shows_no_v2_card(self):
         # A v2 folder with no state.json yet: its code copied in, its runner not started.
         cases = {
             "no v2 folder": self.box(),
@@ -9622,6 +9632,12 @@ class DryRunVersionsTest(unittest.TestCase):
                     (card,) = self.own_cards(server.dry_run_page(slug, snapshot))
                     self.assertNotIn("data-version", card)
                     self.assertNotIn('<span class="chip">v1</span>', card)
+                    if slug in {"session-breakout", "squeeze-breakout", "kalman-supertrend"}:
+                        self.assertEqual(
+                            visible_text(card), "No paper run to show: no started run was read from the practice box"
+                        )
+                    else:
+                        self.assertIn(f"Script run_dry.py config_{slug}_v1.yml", visible_text(card))
             inspected = [argv[argv.index("container") + 1] for argv in box.calls if "inspect" in argv]
             self.assertFalse([name for name in inspected if name.endswith("-v2")], case)
             self.assertEqual(self.klines.symbols(), ["SOLUSDT"])
@@ -9655,11 +9671,6 @@ class DryRunVersionsTest(unittest.TestCase):
             "Squeeze Breakout Running −$3.49 Paper P&L after costs Run v2 · 1000PEPE-USDT 1 of 30 trades "
             "Position: long",
         )
-        page = server.dry_run_page("squeeze-breakout", snapshot)
-        v1 = self.own_cards(page)[1]
-        self.assertEqual(
-            section_text(v1, "P&amp;L"), "P&L −$0.24 1 closed trade · Paper balance minus Start capital"
-        )
         # The other tiles read as they do with no v2 run.
         alone = server.dry_runs_row(self.snapshot(self.box(v1=SQUEEZE_CLOSED_FILES)), now_ms=now_ms)
         self.assertNotIn("Run v2", alone)
@@ -9671,6 +9682,139 @@ class DryRunVersionsTest(unittest.TestCase):
                         re.search(pattern, server.dry_runs_row(snapshot, now_ms=now_ms)).group(0),
                         re.search(pattern, alone).group(0),
                     )
+
+
+class DryRunsV1RemovedTest(unittest.TestCase):
+    """Scanner v1 removal captain's ask (Dec 26), widened the same day: Dry Runs shows no scanner
+    v1 anywhere (no Scanner tab card, no strategy tab section, no #scanner-v1 link) and reads
+    none of its records, while scanner v2 still shows and updates; and Session Breakout, Squeeze
+    Breakout and Kalman SuperTrend show only their v2 runs, their own v1 runs' records and
+    containers never read, so the page copes with those containers gone. AMD Po3 and Adaptive
+    Volatility Trend, which have no v2, keep their v1."""
+
+    def setUp(self):
+        server.reset_page_cache()
+        server.reset_dry_run_candles_cache()
+        self.addCleanup(server.reset_page_cache)
+        self.addCleanup(server.reset_dry_run_candles_cache)
+
+    def snapshot(self, box, read_at=SCANNER_LIVE_READ_AT):
+        with mock.patch.object(server.subprocess, "run", side_effect=box), \
+                mock.patch.object(server.urllib.request, "urlopen", side_effect=FakeKlines()), \
+                mock.patch.object(server.time, "time", return_value=read_at):
+            return server.build_dry_runs()
+
+    def pages(self, snapshot):
+        """Every Dry Runs page, and the Dashboard's Dry runs row, by name."""
+        pages = {"scanner": server.scanner_page(snapshot).decode()}
+        pages.update((slug, server.dry_run_page(slug, snapshot).decode()) for slug, _name in DRY_RUN_TABS)
+        pages["dashboard"] = server.dry_runs_row(snapshot, now_ms=int(SCANNER_LIVE_READ_AT * 1000))
+        return pages
+
+    def test_scanner_v1_is_never_read_shown_or_linked_and_v2_still_updates(self):
+        # The practice box as it stands: v1's folder still holds its records; v2 runs with
+        # Session Breakout switched on and its ETH long open.
+        def session_on(body):
+            body["strategies"]["session-breakout"] = {"closed_trades": 0, "enabled": True}
+            for item in body["coins"]:
+                item["cells"]["session-breakout"] = "long_open" if item["coin"] == "ETH" else "quiet"
+
+        def eth_long(body):
+            body["pairs"] = {"session-breakout:ETH": json.loads(SCANNER_V2_SESSION_ETH)}
+
+        files = dict(FakePracticeBox().files)
+        files["scanner"] = scanner_live_files()
+        files["scanner/v2"] = scanner_live_files(
+            "v2", status=scanner_edit(SCANNER_LIVE_STATUS, session_on), state=scanner_edit(SCANNER_LIVE_STATE, eth_long)
+        )
+        box = FakePracticeBox(files=files)
+        pages = self.pages(self.snapshot(box))
+
+        self.assertEqual([path for path in box.listed() if "/scanner/" in path], [SCANNER_LIST_PATH])
+        scanner_pulls = [path for path in box.pulled() if "/scanner/" in path]
+        self.assertIn(f"{SCANNER_ROOT_PULLED}/v2/status.json", scanner_pulls)
+        self.assertEqual([path for path in scanner_pulls if "/scanner/v1/" in path], [])
+        self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', pages["scanner"]), ["v2"])
+        for name, page in pages.items():
+            with self.subTest(page=name):
+                self.assertNotIn("scanner-v1", page)
+                self.assertNotIn("/scanner/v1/", page)
+                self.assertNotIn("scanner v1", visible_text(page))
+                if name in dict(DRY_RUN_TABS):
+                    self.assertEqual(re.findall(r'id="(scanner-v\d+)"', page), ["scanner-v2"])
+        # v2's own records show: its 8:23 PM check, and on Session Breakout's tab the ETH long.
+        self.assertIn("State Running Last check Dec 25, 8:23 PM", section_text(pages["scanner"], "Status"))
+        self.assertIn("ETH Long $20.00 1,591.15", section_text(pages["session-breakout"], "Scanner open trades"))
+
+        # v2 still updates: its next check, five minutes on, shows in the next snapshot.
+        files["scanner/v2"] = dict(files["scanner/v2"], **{"status.json": scanner_edit(
+            files["scanner/v2"]["status.json"], lambda body: body.update(checked_at="2026-12-25T12:28:22Z")
+        )})
+        later = self.snapshot(FakePracticeBox(files=files), read_at=SCANNER_LIVE_READ_AT + 300)
+        self.assertIn(
+            "State Running Last check Dec 25, 8:28 PM", section_text(server.scanner_page(later), "Status")
+        )
+
+    def test_three_strategies_show_only_their_v2_runs_and_never_read_their_v1(self):
+        # Session Breakout's and Squeeze Breakout's v1 folders still hold their records, but no
+        # v1 container is left. Squeeze Breakout's and Kalman SuperTrend's v2 runs have started;
+        # Session Breakout's v2 has written no state yet.
+        files = {
+            "session-breakout": {"state.json": DRY_RUN_STATE, "events.jsonl": DRY_RUN_EVENTS},
+            "squeeze-breakout": SQUEEZE_CLOSED_FILES,
+            "squeeze-breakout/v2": FOLLOWER_FILES,
+            "kalman-supertrend/v2": {"state.json": KALMAN_V2_STATE, "events.jsonl": KALMAN_V2_EVENTS},
+        }
+        box = FakePracticeBox(files=files, containers={"hb-squeeze-breakout-v2": (SQUEEZE_INSPECT, FOLLOWER_TOP)})
+        snapshot = self.snapshot(box)
+        retired = ("session-breakout", "squeeze-breakout", "kalman-supertrend")
+
+        pulled = box.pulled()
+        inspected = [argv[argv.index("container") + 1] for argv in box.calls if "inspect" in argv]
+        for slug in retired:
+            with self.subTest(slug=slug):
+                self.assertEqual([path for path in pulled if f"/{slug}/v1/" in path], [])
+                self.assertNotIn(f"hb-{slug}", inspected)
+        self.assertEqual(
+            sorted(inspected),
+            ["hb-adaptive-volatility-trend", "hb-amd-po3", "hb-kalman-supertrend-v2", "hb-squeeze-breakout-v2"],
+        )
+
+        pages = self.pages(snapshot)
+        own = re.compile(r'<article class="card btc-card dry-card".*?</article>', re.S)
+        for slug in ("squeeze-breakout", "kalman-supertrend"):
+            with self.subTest(slug=slug):
+                (card,) = own.findall(pages[slug])
+                self.assertIn(f'data-run="{slug}" data-version="v2">', card)
+                self.assertIn(f"Container hb-{slug}-v2", visible_text(card))
+        (card,) = own.findall(pages["session-breakout"])
+        self.assertEqual(visible_text(card), "No paper run to show: no started run was read from the practice box")
+        for slug in retired:
+            with self.subTest(slug=slug):
+                self.assertNotIn(f"config_{slug}_v1.yml", pages[slug])
+                self.assertNotIn('<span class="chip">v1</span>', pages[slug])
+                self.assertNotRegex(visible_text(pages[slug]), rf"Container hb-{slug}(?!-v2)")
+        for slug in ("amd-po3", "adaptive-volatility-trend"):
+            with self.subTest(slug=slug):
+                self.assertTrue([path for path in pulled if path.endswith(f"/{slug}/v1/state.json")])
+                (card,) = own.findall(pages[slug])
+                self.assertIn(f"Script run_dry.py config_{slug}_v1.yml Container hb-{slug}", visible_text(card))
+
+        tiles = dict(
+            (href, visible_text(inner))
+            for href, inner in re.findall(r'<a class="dry-tile" href="([^"]+)" data-run="[^"]+">(.*?)</a>', pages["dashboard"])
+        )
+        # Squeeze Breakout's v2 alone: its −$3.49 close, not v1's −$0.24.
+        self.assertEqual(
+            tiles["/dry-runs/squeeze-breakout"],
+            "Squeeze Breakout Running −$3.49 Paper P&L after costs Run v2 · 1000PEPE-USDT 1 of 30 trades "
+            "Position: long",
+        )
+        self.assertIn("Run v2 · No coin yet", tiles["/dry-runs/kalman-supertrend"])
+        self.assertEqual(
+            tiles["/dry-runs/session-breakout"],
+            "Session Breakout State unknown — Paper P&L after costs Dry-run file not read Position not read",
+        )
 
 
 class FakeServer:
@@ -9743,6 +9887,7 @@ class DashboardRowsTest(unittest.TestCase):
         self.addCleanup(server.reset_page_cache)
         self.addCleanup(server.reset_dry_run_candles_cache)
         self.addCleanup(server.reset_server_stats)
+        keep_every_v1(self)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.proc = Path(folder.name) / "proc"
