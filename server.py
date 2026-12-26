@@ -4464,6 +4464,9 @@ PAGE_STYLE = """
   --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.22);
 }
 * { box-sizing: border-box; }
+/* The browser's own hidden rule loses to any display set here, such as the rail's links or a
+   phone table row, so the hidden attribute is made to win everywhere. */
+[hidden] { display: none !important; }
 html { background: var(--bg); }
 body {
   margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -5986,7 +5989,7 @@ RAIL_UNLOCK_SCRIPT = """<script>
   var keys = [];
   try { keys = JSON.parse(localStorage.getItem(KEY) || "[]"); } catch (e) {}
   if (!Array.isArray(keys)) keys = [];
-  var here = document.querySelector(".rail a[aria-current=\"page\"]");
+  var here = document.querySelector('.rail a[aria-current="page"]');
   if (here) {
     var href = here.getAttribute("href") || "";
     var section = null;
@@ -6575,6 +6578,8 @@ DASHBOARD_ROWS_CSS = """
   .bots-table tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 10px; padding: 12px 0; border-top: 1px solid var(--line); }
   .bots-table tr:first-child { border-top: none; }
   .bots-table td { padding: 0; border: 0; white-space: normal; }
+  /* Named apart: the wide layout's td.num nowrap outranks the plain td rule above. */
+  .bots-table td.num { white-space: normal; }
   .bots-table td.bt-kind { grid-column: 1 / -1; }
   .bots-table td:not(.bt-kind)::before {
     content: attr(data-label); display: block; margin-bottom: 2px;
@@ -10039,8 +10044,8 @@ SCANNER_CSS = """
   color: inherit; font: inherit; font-weight: 650; cursor: pointer; text-decoration: underline dotted;
   text-underline-offset: 3px; position: relative; z-index: 1;
 }
-.ot-toggle::after { content: " \25BE"; color: var(--muted); }
-.ot-toggle[aria-expanded="true"]::after { content: " \25B8"; }
+.ot-toggle::after { content: " \\25BE"; color: var(--muted); }
+.ot-toggle[aria-expanded="true"]::after { content: " \\25B8"; }
 .ot-toggle:focus-visible { outline: 2px solid var(--mm); outline-offset: 2px; }
 .ot-chart-row > td { padding: 10px 0 2px; border-top: none; }
 .ot-chart {
