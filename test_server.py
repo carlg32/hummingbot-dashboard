@@ -193,6 +193,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -10356,6 +10357,71 @@ class DashboardRowsTest(unittest.TestCase):
             [tile["aria"] for tile in dash.dash_tiles], ["Start balance", "Current balances", "Current P&L"]
         )
         self.assertEqual(parse_dashboard(server.accounts_page(accounts, "")).stats, {"Connected": "3"})
+
+
+class ServedPagesTest(unittest.TestCase):
+    """HUD-124 bug fixes, found live after the 26 Dec revision: a backslash Python dropped made the
+    rail unlock script a syntax error on every page, so the browser never remembered a revealed
+    section; and another dropped backslash served a control character in place of the open-trade
+    coin's arrow. Each page a rail icon opens is rendered from the recorded readings and checked as
+    served."""
+
+    def setUp(self):
+        server.reset_page_cache()
+        server.reset_dry_run_candles_cache()
+        self.addCleanup(server.reset_page_cache)
+        self.addCleanup(server.reset_dry_run_candles_cache)
+
+    def pages(self):
+        """Every page a rail icon or tab opens, keyed by its address, with live open trades and
+        the dashboard's recorded bots and accounts."""
+        files = dict(FakePracticeBox().files)
+        files["scanner/v2"] = scanner_live_files("v2")
+        with mock.patch.object(server.subprocess, "run", side_effect=FakePracticeBox(files=files)), \
+                mock.patch.object(server.urllib.request, "urlopen", side_effect=FakeKlines()), \
+                mock.patch.object(server.time, "time", return_value=SCANNER_LIVE_READ_AT):
+            snapshot = server.build_dry_runs()
+        accounts = dashboard_accounts()
+        pages = {"/": server.page(DASHBOARD_ROWS, accounts, dry_runs=snapshot)}
+        for slug in TYPE_SLUGS:
+            pages[f"/{slug}"] = server.type_page(slug, DASHBOARD_ROWS, "")
+        pages[server.SCANNER_PATH] = server.scanner_page(snapshot)
+        for run in server.DRY_RUNS:
+            pages[f"/dry-runs/{run['slug']}"] = server.dry_run_page(run["slug"], snapshot)
+        pages["/accounts"] = server.accounts_page(accounts, "")
+        pages["/notes"] = server.notes_page()
+        pages["/tasks"] = server.tasks_page()
+        # The open trades and their coin buttons are on the page, so its arrow style is served.
+        self.assertIn('class="ot-toggle"', pages[server.SCANNER_PATH].decode())
+        return pages
+
+    @unittest.skipUnless(shutil.which("node"), "parsing the served scripts needs Node.js")
+    def test_every_pages_inline_scripts_parse_as_javascript(self):
+        scripts = []
+        for path, payload in self.pages().items():
+            found = re.findall(r"<script\b[^>]*>(.*?)</script>", payload.decode(), re.S)
+            self.assertTrue(found, path)
+            scripts += [[f"{path} script {n + 1}", body] for n, body in enumerate(found)]
+        checker = (
+            "const vm = require('vm');"
+            "const out = [];"
+            "for (const [name, body] of JSON.parse(require('fs').readFileSync(0, 'utf8'))) {"
+            "  try { new vm.Script(body); } catch (e) { out.push(name + ': ' + e.name + ': ' + e.message); }"
+            "}"
+            "process.stdout.write(JSON.stringify(out));"
+        )
+        result = subprocess.run(
+            ["node", "-e", checker], input=json.dumps(scripts), capture_output=True, text=True,
+            encoding="utf-8", timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [])
+
+    def test_served_pages_carry_no_control_characters(self):
+        for path, payload in self.pages().items():
+            with self.subTest(page=path):
+                text = payload.decode()
+                self.assertEqual(re.findall(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", text), [])
 
 
 if __name__ == "__main__":
