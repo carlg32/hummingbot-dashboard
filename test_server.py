@@ -185,6 +185,11 @@ Intents:
   while v2 still updates. Widened the same day: Session Breakout, Squeeze Breakout and Kalman
   SuperTrend drop their own v1 paper runs too, so only their v2 shows and nothing reads their v1
   records or containers; AMD Po3 and Adaptive Volatility Trend, which have no v2, keep their v1.
+- Rail and Start Balance captain's asks (Dec 27): the rail hides the Bots, Dry Runs and Accounts
+  icons on the Dashboard and shows them only on a Bots, Dry Runs or Accounts page, all three
+  together there, in place of the remembered click-to-reveal; Notes and Tasks pages leave them out
+  too. The Dashboard's Start Balance card shows its figure without the Current balance and
+  BTC Spot / Spot XEMM lines under it.
 """
 
 import html
@@ -3018,6 +3023,7 @@ class ShellParser(HTMLParser):
                     "title": attributes.get("title") or "",
                     "current": attributes.get("aria-current") == "page",
                     "has_svg": False,
+                    "hidden": "hidden" in attributes,
                 }
             )
         if tag == "svg" and self.nav and self.inside_rail():
@@ -6745,7 +6751,7 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         # Start Balance card captain's ask (27 Dec): the card shows its figure alone, without the
         # Current balance and BTC Spot / Spot XEMM lines under it.
         self.assertEqual(cards["Start balance"]["splits"], [])
-        # Current Balances opens the Accounts page and reveals its rail icon.
+        # Current Balances opens the Accounts page.
         self.assertEqual(clean(cards["Current balances"]["label"]), "Current Balances Accounts \u203a")
         self.assertEqual(clean(cards["Current balances"]["value"]), "$6,322.17")
         self.assertEqual(cards["Current balances"]["href"], "/accounts")
@@ -10904,11 +10910,12 @@ class DashboardRowsTest(unittest.TestCase):
 
 
 class ServedPagesTest(unittest.TestCase):
-    """HUD-124 bug fixes, found live after the 26 Dec revision: a backslash Python dropped made the
-    rail unlock script a syntax error on every page, so the browser never remembered a revealed
-    section; and another dropped backslash served a control character in place of the open-trade
-    coin's arrow. Each page a rail icon opens is rendered from the recorded readings and checked as
-    served."""
+    """HUD-124 bug fixes, found live after the 26 Dec revision: a backslash Python dropped made an
+    inline script a syntax error on every page, and another dropped backslash served a control
+    character in place of the open-trade coin's arrow. Rail captain's ask (27 Dec): the Bots, Dry
+    Runs and Accounts icons are hidden on the Dashboard and show only on a Bots, Dry Runs or
+    Accounts page, all three together there. Each page the rail, a tab or a Bots chip opens is
+    rendered from the recorded readings and checked as served."""
 
     def setUp(self):
         server.reset_page_cache()
@@ -10917,8 +10924,8 @@ class ServedPagesTest(unittest.TestCase):
         self.addCleanup(server.reset_dry_run_candles_cache)
 
     def pages(self):
-        """Every page a rail icon or tab opens, keyed by its address, with live open trades and
-        the dashboard's recorded bots and accounts."""
+        """Every page the rail, a tab or a Bots chip opens, keyed by its address, with live open
+        trades and the dashboard's recorded bots and accounts."""
         files = dict(FakePracticeBox().files)
         files["scanner/v2"] = scanner_live_files("v2")
         with mock.patch.object(server.subprocess, "run", side_effect=FakePracticeBox(files=files)), \
@@ -10935,6 +10942,13 @@ class ServedPagesTest(unittest.TestCase):
         pages["/accounts"] = server.accounts_page(accounts, "")
         pages["/notes"] = server.notes_page()
         pages["/tasks"] = server.tasks_page()
+        for path in (
+            server.SPOT_SCANNER_PATH, server.LEFTOVERS_PATH, server.RUNS_PATH,
+            server.PERP_SCANNER_PATH, server.PERP_POSITIONS_PATH,
+        ):
+            sent = []
+            direct_handler(path, sent.append).do_GET()
+            pages[path] = sent[0]
         # The open trades and their coin buttons are on the page, so its arrow style is served.
         self.assertIn('class="ot-toggle"', pages[server.SCANNER_PATH].decode())
         return pages
@@ -10944,8 +10958,8 @@ class ServedPagesTest(unittest.TestCase):
         scripts = []
         for path, payload in self.pages().items():
             found = re.findall(r"<script\b[^>]*>(.*?)</script>", payload.decode(), re.S)
-            self.assertTrue(found, path)
             scripts += [[f"{path} script {n + 1}", body] for n, body in enumerate(found)]
+        self.assertTrue(scripts)
         checker = (
             "const vm = require('vm');"
             "const out = [];"
@@ -10960,6 +10974,15 @@ class ServedPagesTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), [])
+
+    def test_bots_dry_runs_and_accounts_show_in_the_rail_only_on_their_own_pages(self):
+        for path, payload in self.pages().items():
+            with self.subTest(page=path):
+                shown = [item["label"] for item in parse_shell(payload).nav if not item["hidden"]]
+                if path in ("/", "/notes", "/tasks"):
+                    self.assertEqual(shown, ["Dashboard", "Notes", "Tasks"])
+                else:
+                    self.assertEqual(shown, ["Dashboard", "Bots", "Dry Runs", "Accounts", "Notes", "Tasks"])
 
     def test_served_pages_carry_no_control_characters(self):
         for path, payload in self.pages().items():

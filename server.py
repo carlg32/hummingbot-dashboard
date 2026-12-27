@@ -5995,54 +5995,13 @@ def rail_icon(kind: str) -> str:
     )
 
 
-# Rail sections that start invisible: a Dashboard card or a direct visit reveals each one, and
-# the browser keeps it revealed. Notes and Tasks are always visible.
-RAIL_UNLOCK_KEYS = frozenset({"bots", "dryruns", "accounts"})
-
-
-# Reveals the hidden rail sections on every page: the keys the browser keeps, the current
-# page's own section (a direct visit shows its icon), and clicks on Dashboard cards that name
-# the section they open. Server-side markup already leaves the current page's icon unhidden.
-RAIL_UNLOCK_SCRIPT = """<script>
-(function () {
-  var KEY = "infRailUnlocked";
-  var keys = [];
-  try { keys = JSON.parse(localStorage.getItem(KEY) || "[]"); } catch (e) {}
-  if (!Array.isArray(keys)) keys = [];
-  var here = document.querySelector('.rail a[aria-current="page"]');
-  if (here) {
-    var href = here.getAttribute("href") || "";
-    var section = null;
-    if (href.indexOf("/dry-runs/") === 0) section = "dryruns";
-    else if (href === "/accounts") section = "accounts";
-    else if (href !== "/" && href.indexOf("/notes") !== 0 && href.indexOf("/tasks") !== 0) section = "bots";
-    if (section && keys.indexOf(section) < 0) {
-      keys.push(section);
-      try { localStorage.setItem(KEY, JSON.stringify(keys)); } catch (e) {}
-    }
-  }
-  document.querySelectorAll(".rail a[data-unlock]").forEach(function (link) {
-    if (keys.indexOf(link.getAttribute("data-unlock")) >= 0) link.removeAttribute("hidden");
-  });
-  document.addEventListener("click", function (event) {
-    var target = event.target && event.target.closest ? event.target.closest("[data-reveal]") : null;
-    if (!target) return;
-    var show = target.getAttribute("data-reveal");
-    if (show && keys.indexOf(show) < 0) {
-      keys.push(show);
-      try { localStorage.setItem(KEY, JSON.stringify(keys)); } catch (e) {}
-    }
-  });
-})();
-</script>"""
+# Bots, Dry Runs and Accounts show in the rail only while one of their own pages is open, all three
+# together so each is one click from the others; the Dashboard, Notes and Tasks rail leaves them out.
+RAIL_SECTION_KEYS = frozenset({"bots", "dryruns", "accounts"})
 
 
 def rail_nav(current: str) -> str:
-    """Left rail (top bar on a phone): Dashboard, Bots, Dry Runs, Accounts, then Notes and Tasks.
-
-    Bots, Dry Runs and Accounts carry the hidden state until a Dashboard card or a direct visit
-    reveals them; RAIL_UNLOCK_SCRIPT reveals the ones this browser already unlocked.
-    """
+    """Left rail (top bar on a phone): Dashboard, Bots, Dry Runs, Accounts, then Notes and Tasks."""
     items = (
         ("dashboard", "/", "Dashboard"),
         ("bots", "/perps-xemm", "Bots"),
@@ -6057,7 +6016,7 @@ def rail_nav(current: str) -> str:
             links.append('<span class="rail-divider" aria-hidden="true"></span>')
         current_attr = ' aria-current="page"' if key == current else ""
         safe = html.escape(label)
-        hidden = f' data-unlock="{key}" hidden' if key in RAIL_UNLOCK_KEYS and key != current else ""
+        hidden = " hidden" if key in RAIL_SECTION_KEYS and current not in RAIL_SECTION_KEYS else ""
         links.append(
             f'<a href="{href}"{hidden} aria-label="{safe}" title="{safe}"{current_attr}>'
             f"{rail_icon(key)}</a>"
@@ -6100,7 +6059,7 @@ def document(
     refresh_s: int = 600,
 ) -> bytes:
     meta_refresh = f'<meta http-equiv="refresh" content="{refresh_s}">\n' if refresh else ""
-    tail = "\n" + RAIL_UNLOCK_SCRIPT + (("\n" + extra_body) if extra_body else "")
+    tail = ("\n" + extra_body) if extra_body else ""
     page = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -6285,7 +6244,7 @@ def dry_runs_row(snapshot: dict | None, problem: str = "", built_at: float | Non
     if age:
         note += f" {age}."
     parts = [
-        '<section class="dry-row" aria-label="Dry runs" data-reveal="dryruns">'
+        '<section class="dry-row" aria-label="Dry runs">'
         f'<div class="row-head"><h2 class="pnl-heading"><a href="{SCANNER_PATH}">Dry runs &middot; paper money</a></h2>'
         f'<p class="row-note">{html.escape(note)}</p></div>'
     ]
@@ -6307,7 +6266,7 @@ def dry_runs_row(snapshot: dict | None, problem: str = "", built_at: float | Non
         slug, name = html.escape(run["slug"]), html.escape(run["name"])
         if snapshot is None and not problem:
             parts.append(
-                f'<tr><td class="bt-kind" data-label="Strategy"><a class="bt-name" href="/dry-runs/{slug}" data-reveal="dryruns">{name}</a>'
+                f'<tr><td class="bt-kind" data-label="Strategy"><a class="bt-name" href="/dry-runs/{slug}">{name}</a>'
                 '<span class="bt-meta">Loading the paper run…</span></td>'
                 '<td class="num" data-label="Paper P&amp;L">&mdash;</td><td class="num" data-label="Start">&mdash;</td>'
                 '<td class="num" data-label="Balance">&mdash;</td><td class="num" data-label="Trades">&mdash;</td>'
@@ -6355,7 +6314,7 @@ def dry_runs_row(snapshot: dict | None, problem: str = "", built_at: float | Non
         time_cell = html.escape(tile["time_left"]) if tile["time_left"] else "&mdash;"
         parts.append(
             f'<tr><td class="bt-kind" data-label="Strategy">'
-            f'<a class="bt-name" href="/dry-runs/{slug}" data-reveal="dryruns">{name}</a>'
+            f'<a class="bt-name" href="/dry-runs/{slug}">{name}</a>'
             f'<span class="pill {tile["state_class"]} dry-state">{html.escape(tile["state"])}</span>'
             + (f'<span class="bt-meta">{version_line}</span>' if version_line else "")
             + '</td>'
@@ -6760,7 +6719,7 @@ def balance_cards_section(
         f'<p class="tb-value">{start_value}</p>'
         + note_html
         + '</section>'
-        '<a class="dash-tile" href="/accounts" data-reveal="accounts" aria-label="Current balances">'
+        '<a class="dash-tile" href="/accounts" aria-label="Current balances">'
         '<p class="tb-label">Current Balances <span class="tb-go">Accounts &rsaquo;</span></p>'
         f'<p class="tb-value">{current_value}</p>'
         + "".join(f'<p class="tb-split">{split}</p>' for split in current_splits)
@@ -6788,7 +6747,7 @@ def bots_section(
     the type's own P&L, and Current P&L is the same figure the type's page header shows.
     """
     parts = [
-        '<section class="pnl-section bots-section" aria-label="Bots" data-reveal="bots">',
+        '<section class="pnl-section bots-section" aria-label="Bots">',
         '<h2 class="pnl-heading"><a href="/perps-xemm">Bots</a></h2>',
     ]
     connected = [(slug, name, rows_for_type(rows, slug)) for slug, name in BOT_TYPES]
@@ -6835,7 +6794,7 @@ def bots_section(
         notes_html = "".join(f'<span class="pnl-note">{html.escape(note)}</span>' for note in notes)
         parts.append(
             f'<tr><td class="bt-kind" data-label="Type and links">'
-            f'<a class="bt-name" href="/{slug}" data-reveal="bots">{html.escape(name)}</a>'
+            f'<a class="bt-name" href="/{slug}">{html.escape(name)}</a>'
             f'<span class="bt-meta">{bot_count_text(len(type_rows))}</span>'
             f'<span class="bt-links">{links_html}</span>{notes_html}</td>'
             f'<td class="num" data-label="Start Balance">{start_cell}</td>'
