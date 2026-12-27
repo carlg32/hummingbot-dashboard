@@ -6742,10 +6742,9 @@ class DashboardAndTypePagesTest(unittest.TestCase):
         # Start Balance: $6,322.17 of current balances less Spot XEMM's $2.00 Real total.
         self.assertEqual(clean(cards["Start balance"]["label"]), "Start Balance")
         self.assertEqual(clean(cards["Start balance"]["value"]), "$6,320.17")
-        self.assertEqual(
-            [clean(part) for part in cards["Start balance"]["splits"]],
-            ["Current balance \u2212 $2.00", "BTC Spot $0.00 \u00b7 Spot XEMM +$2.00"],
-        )
+        # Start Balance card captain's ask (27 Dec): the card shows its figure alone, without the
+        # Current balance and BTC Spot / Spot XEMM lines under it.
+        self.assertEqual(cards["Start balance"]["splits"], [])
         # Current Balances opens the Accounts page and reveals its rail icon.
         self.assertEqual(clean(cards["Current balances"]["label"]), "Current Balances Accounts \u203a")
         self.assertEqual(clean(cards["Current balances"]["value"]), "$6,322.17")

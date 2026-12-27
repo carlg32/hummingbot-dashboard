@@ -6741,12 +6741,6 @@ def balance_cards_section(
         pnl_value = cents(pnl, signed=True) if pnl is not None else "&mdash;"
         pnl_tone = "" if pnl is None or abs(pnl) < Decimal("0.005") else ("pos" if pnl > 0 else "neg")
         pnl_pct = pnl / start * 100 if pnl is not None and start is not None and start > 0 else None
-        start_splits = []
-        if pnl is not None:
-            start_splits.append(f"Current balance \u2212 {cents(pnl)}")
-            start_splits.append(
-                f"BTC Spot {cents(btc_pnl, signed=True)} \u00b7 Spot XEMM {cents(spot_total, signed=True)}"
-            )
         current_splits = []
         if counts is not None:
             current_splits = [
@@ -6757,14 +6751,13 @@ def balance_cards_section(
         start_value = current_value = pnl_value = placeholder
         pnl_tone = ""
         pnl_pct = None
-        start_splits = current_splits = []
+        current_splits = []
     note_html = "".join(f'<p class="tb-split">{html.escape(note)}</p>' for note in notes)
     return (
         '<div class="dash-cards">'
         '<section class="dash-tile" aria-label="Start balance">'
         '<p class="tb-label">Start Balance</p>'
         f'<p class="tb-value">{start_value}</p>'
-        + "".join(f'<p class="tb-split">{html.escape(split)}</p>' for split in start_splits)
         + note_html
         + '</section>'
         '<a class="dash-tile" href="/accounts" data-reveal="accounts" aria-label="Current balances">'
