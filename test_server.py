@@ -8280,12 +8280,14 @@ class FakePracticeBox:
 
 
 def keep_every_v1(test):
-    """Shows every strategy's own v1 run for the rest of one test. The v1 card and tile such a
-    test checks are the ones AMD Po3 and Adaptive Volatility Trend still show; it feeds them the
-    real v1 records Session Breakout and Squeeze Breakout wrote, whose v1 is otherwise retired."""
-    patcher = mock.patch.object(server, "DRY_RUN_RETIRED_V1", frozenset())
-    patcher.start()
-    test.addCleanup(patcher.stop)
+    """Shows every strategy's own v1 run card for the rest of one test. Every v1 is retired now,
+    but the run card and Dashboard row these tests check are the ones each later follower run
+    still uses; the tests feed them the real v1 records Session Breakout and Squeeze Breakout
+    wrote."""
+    for name in ("DRY_RUN_RETIRED_V1", "DRY_RUN_SCANNER_ONLY"):
+        patcher = mock.patch.object(server, name, frozenset())
+        patcher.start()
+        test.addCleanup(patcher.stop)
 
 
 class FakeKlines:
@@ -9573,9 +9575,10 @@ class ScannerTradesTest(unittest.TestCase):
                     state=scanner_edit(SCANNER_LIVE_STATE, fresh), signals=None,
                 ),
             })
+            # Only the newest started version shows (Dec 27 ask), so v2's card and sections are gone.
             self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', server.scanner_page(snapshot).decode()),
-                             ["v3", "v2"])
-            v3, v2 = self.cards(server.dry_run_page("session-breakout", snapshot))
+                             ["v3"])
+            (v3,) = self.cards(server.dry_run_page("session-breakout", snapshot))
             self.assertIn('id="scanner-v3"', v3)
             self.assertEqual(
                 section_text(v3, "Scanner figures"),
@@ -9586,11 +9589,9 @@ class ScannerTradesTest(unittest.TestCase):
             self.assertEqual(section_text(v3, "Scanner open trades"), "Open trades No open trades")
             self.assertNotIn("Recent signals", visible_text(v3))
             self.assertNotIn("Scanner signals", v3)
-            self.assertIn("Session Breakout is switched off in scanner v2", visible_text(v2))
-            # A tab both versions use shows each version's own section, newest first.
-            kalman_v3, kalman_v2 = self.cards(server.dry_run_page("kalman-supertrend", snapshot))
+            # A tab both versions use shows v3's own section alone, not v2's five open trades.
+            (kalman_v3,) = self.cards(server.dry_run_page("kalman-supertrend", snapshot))
             self.assertEqual(section_text(kalman_v3, "Scanner open trades"), "Open trades No open trades")
-            self.assertEqual(len(self.rows(kalman_v2, "sc-open")), 5)
 
 
 # Dashboard rows captain's ask: real readings from the host at 11:55:41 AM Manila on Dec 25,
@@ -9685,9 +9686,9 @@ class DryRunVersionsTest(unittest.TestCase):
     """Follow-up captain's ask: the Dry Runs pages read version 2 once it runs. Follower runs
     live in containers hb-<strategy>-v2 with records in data/dry_run/<strategy>/v2/, and each
     trades whichever coin the scanner signals, so the Dashboard's Dry runs row names that coin.
-    The v1 runs of the strategies with a v2 are retired (DryRunsV1RemovedTest); their tabs show
-    only their Scanner sections (HUD-121), while a strategy whose v1 is not retired shows its
-    own run card until a v2 run exists."""
+    Every strategy's v1 run is retired (DryRunsV1RemovedTest); Session Breakout's, Squeeze
+    Breakout's and Kalman SuperTrend's tabs show only their Scanner sections (HUD-121), and no
+    tab shows a run card until a later run exists."""
 
     def setUp(self):
         server.reset_dry_run_candles_cache()
@@ -9739,17 +9740,18 @@ class DryRunVersionsTest(unittest.TestCase):
         # The open 1000PEPE long is \u2212$0.38 unrealised at the daily candle's close.
         self.assertEqual(clean(squeeze["cells"][5]["text"]), "Long \u2212$0.38")
         self.assertEqual(clean(squeeze["meta"][2]), "unrealised, before fees and funding")
+        # No other strategy has a later run here and every v1 is retired, so the totals hold this run alone.
         self.assertIn(
             "Total paper balance $96.51 \u00b7 Paper P&amp;L \u2212$3.49 "
-            "\u00b7 1 of 90 closed trades \u00b7 1 open position",
+            "\u00b7 1 of 30 closed trades \u00b7 1 open position",
             row,
         )
         # The coin is the one its state names, with its own daily candles.
         self.assertEqual(sorted(self.klines.symbols()), ["1000PEPEUSDT", "SOLUSDT"])
 
     def test_until_a_v2_run_writes_its_state_no_card_or_row_names_v2(self):
-        # A v2 folder with no state.json yet: its code copied in, its runner not started. The
-        # retired strategies' tabs show only their Scanner section either way.
+        # A v2 folder with no state.json yet: its code copied in, its runner not started. With
+        # every v1 retired, each tab shows only its Scanner section either way.
         cases = {
             "no v2 folder": self.box(),
             "v2 folder before its first state": self.box(
@@ -9765,16 +9767,11 @@ class DryRunVersionsTest(unittest.TestCase):
                 with self.subTest(case=case, slug=slug):
                     page = server.dry_run_page(slug, snapshot).decode()
                     self.assertNotIn("data-version", page)
-                    if slug in {"session-breakout", "squeeze-breakout", "kalman-supertrend"}:
-                        self.assertEqual(self.own_cards(page), [])
-                        self.assertEqual(
-                            re.findall(r'<article class="card[^"]*" data-style="scanner" id="([^"]+)"', page),
-                            ["scanner-none"],
-                        )
-                    else:
-                        (card,) = self.own_cards(page)
-                        self.assertNotIn('<span class="chip">v1</span>', card)
-                        self.assertIn(f"Script run_dry.py config_{slug}_v1.yml", visible_text(card))
+                    self.assertEqual(self.own_cards(page), [])
+                    self.assertEqual(
+                        re.findall(r'<article class="card[^"]*" data-style="scanner" id="([^"]+)"', page),
+                        ["scanner-none"],
+                    )
             inspected = [argv[argv.index("container") + 1] for argv in box.calls if "inspect" in argv]
             self.assertFalse([name for name in inspected if name.endswith("-v2")], case)
             self.assertEqual(self.klines.symbols(), ["SOLUSDT"])
@@ -9811,7 +9808,8 @@ class DryRunVersionsTest(unittest.TestCase):
         )
         alone = dry_rows(alone_row)
         self.assertNotIn("Run v2", alone_row)
-        self.assertIn("Run v1", clean(alone["/dry-runs/squeeze-breakout"]["meta"][0]))
+        # v1 is retired, so with no v2 the row names no run at all.
+        self.assertNotIn("Run v1", alone_row)
         # With no v2, the v1 folder's records do not read as a started run, and nothing is summed in.
         self.assertEqual(clean(alone["/dry-runs/squeeze-breakout"]["cells"][1]["text"]), "\u2014")
         for slug, _name in DRY_RUN_TABS:
@@ -9825,8 +9823,9 @@ class DryRunsV1RemovedTest(unittest.TestCase):
     none of its records, while scanner v2 still shows and updates; and Session Breakout, Squeeze
     Breakout and Kalman SuperTrend never read their v1 runs' records or containers, so the page
     copes with those containers gone. Their tabs show only their Scanner sections (HUD-121),
-    with the v2 runs' figures on the Dashboard's Dry runs card. AMD Po3 and Adaptive Volatility
-    Trend, which have no v2, keep their v1 run cards."""
+    with the v2 runs' figures on the Dashboard's Dry runs card. The Dec 27 ask retired AMD Po3's
+    and Adaptive Volatility Trend's SOL-only v1 runs the same way, once their followers ran: no
+    v1 is read or shown even while a strategy has no later run that the page could read."""
 
     def setUp(self):
         server.reset_page_cache()
@@ -9891,19 +9890,27 @@ class DryRunsV1RemovedTest(unittest.TestCase):
             "State Running Last check Dec 25, 8:28 PM", section_text(server.scanner_page(later), "Status")
         )
 
-    def test_three_strategies_show_only_their_v2_runs_and_never_read_their_v1(self):
+    def test_no_strategy_reads_or_shows_its_v1_run(self):
         # Session Breakout's and Squeeze Breakout's v1 folders still hold their records, but no
         # v1 container is left. Squeeze Breakout's and Kalman SuperTrend's v2 runs have started;
-        # Session Breakout's v2 has written no state yet.
+        # Session Breakout's v2 has written no state yet. AMD Po3's and Adaptive Volatility
+        # Trend's SOL-only v1 folders hold those same SOL records and their containers still
+        # answer, and neither strategy has a later run the page can read.
         files = {
             "session-breakout": {"state.json": DRY_RUN_STATE, "events.jsonl": DRY_RUN_EVENTS},
             "squeeze-breakout": SQUEEZE_CLOSED_FILES,
             "squeeze-breakout/v2": FOLLOWER_FILES,
             "kalman-supertrend/v2": {"state.json": KALMAN_V2_STATE, "events.jsonl": KALMAN_V2_EVENTS},
+            "amd-po3": {"state.json": DRY_RUN_STATE, "events.jsonl": DRY_RUN_EVENTS},
+            "adaptive-volatility-trend": SQUEEZE_CLOSED_FILES,
         }
-        box = FakePracticeBox(files=files, containers={"hb-squeeze-breakout-v2": (SQUEEZE_INSPECT, FOLLOWER_TOP)})
+        box = FakePracticeBox(files=files, containers={
+            "hb-squeeze-breakout-v2": (SQUEEZE_INSPECT, FOLLOWER_TOP),
+            "hb-amd-po3": (SESSION_INSPECT, SESSION_TOP),
+            "hb-adaptive-volatility-trend": (SQUEEZE_INSPECT, SQUEEZE_TOP),
+        })
         snapshot = self.snapshot(box)
-        retired = ("session-breakout", "squeeze-breakout", "kalman-supertrend")
+        retired = [slug for slug, _name in DRY_RUN_TABS]
 
         pulled = box.pulled()
         inspected = [argv[argv.index("container") + 1] for argv in box.calls if "inspect" in argv]
@@ -9911,14 +9918,12 @@ class DryRunsV1RemovedTest(unittest.TestCase):
             with self.subTest(slug=slug):
                 self.assertEqual([path for path in pulled if f"/{slug}/v1/" in path], [])
                 self.assertNotIn(f"hb-{slug}", inspected)
-        self.assertEqual(
-            sorted(inspected),
-            ["hb-adaptive-volatility-trend", "hb-amd-po3", "hb-kalman-supertrend-v2", "hb-squeeze-breakout-v2"],
-        )
+        self.assertEqual(sorted(inspected), ["hb-kalman-supertrend-v2", "hb-squeeze-breakout-v2"])
 
         pages = self.pages(snapshot)
         own = re.compile(r'<article class="card btc-card dry-card".*?</article>', re.S)
-        # The retired strategies' tabs show only their Scanner section, v2 runs included.
+        # No tab shows a run card here: the three the scanner runs never do, and AMD Po3 and
+        # Adaptive Volatility Trend have no later run to show.
         for slug in retired:
             with self.subTest(slug=slug):
                 self.assertEqual(own.findall(pages[slug]), [])
@@ -9929,19 +9934,559 @@ class DryRunsV1RemovedTest(unittest.TestCase):
                 self.assertNotIn(f"config_{slug}_v1.yml", pages[slug])
                 self.assertNotIn('<span class="chip">v1</span>', pages[slug])
                 self.assertNotRegex(visible_text(pages[slug]), rf"Container hb-{slug}(?!-v2)")
-        for slug in ("amd-po3", "adaptive-volatility-trend"):
-            with self.subTest(slug=slug):
-                self.assertTrue([path for path in pulled if path.endswith(f"/{slug}/v1/state.json")])
-                (card,) = own.findall(pages[slug])
-                self.assertIn(f"Script run_dry.py config_{slug}_v1.yml Container hb-{slug}", visible_text(card))
+                self.assertNotIn("SOL-USDT", visible_text(pages[slug]))
 
         # The Dashboard's Dry runs card still shows each newest run, v2 over v1, on its own.
         rows = dry_rows(pages["dashboard"])
         self.assertEqual(clean(rows["/dry-runs/squeeze-breakout"]["meta"][0]), "Run v2 \u00b7 1000PEPE-USDT")
         self.assertEqual(clean(rows["/dry-runs/squeeze-breakout"]["cells"][1]["text"]), "\u2212$3.49")
         self.assertIn("Run v2 \u00b7 No coin yet", clean(rows["/dry-runs/kalman-supertrend"]["meta"][0]))
-        self.assertEqual(clean(rows["/dry-runs/session-breakout"]["pill"]), "State unknown")
-        self.assertEqual(clean(rows["/dry-runs/session-breakout"]["cells"][4]["text"]), "Dry-run file not read")
+        # A strategy with no later run read names no run or coin, and claims no position.
+        for slug in ("session-breakout", "amd-po3", "adaptive-volatility-trend"):
+            with self.subTest(row=slug):
+                row = rows[f"/dry-runs/{slug}"]
+                self.assertEqual(clean(row["pill"]), "State unknown")
+                self.assertEqual(
+                    [clean(cell["text"]) for cell in row["cells"][1:5]],
+                    ["\u2014", "\u2014", "\u2014", "Dry-run file not read"],
+                )
+                # The Open position cell's one line, and no run line under the name.
+                self.assertEqual([clean(meta) for meta in row["meta"]], ["Not read"])
+
+
+# HUD-128 captain's ask (Dec 27): real readings from the practice box, pulled read only at
+# 5:02 PM Manila on Dec 27, seven seconds after scanner v3's check. Scanner v3's status.json and
+# config whole; its state.json with AMD Po3's two open trades and every strategy's results (its
+# other eight open trades, its 90 pairs holding none, code hashes and coin list are left out);
+# and its trades.jsonl rows for AMD Po3. Each follower's state.json without its code hashes, and
+# its trades.jsonl; AMD Po3's and Adaptive Volatility Trend's events.jsonl too, since their tabs
+# list their transactions. Adaptive Volatility Trend v2 has closed no trade, so it has no
+# trades.jsonl.
+SCANNER_V3_READ_AT = datetime(2026, 12, 27, 9, 2, 26, tzinfo=timezone.utc).timestamp()
+SCANNER_V3_STATUS = (
+    b'{"check_interval_s": 300, "checked_at": "2026-12-27T09:02:19Z", "coins": [{"cells": {"adaptive-v'
+    b'olatility-trend": "quiet", "amd-po3": "quiet", "kalman-supertrend": "skipped", "session-breakout'
+    b'": "quiet", "squeeze-breakout": "forming"}, "coin": "BTC"}, {"cells": {"adaptive-volatility-tren'
+    b'd": "quiet", "amd-po3": "quiet", "kalman-supertrend": "long_open", "session-breakout": "long_ope'
+    b'n", "squeeze-breakout": "forming"}, "coin": "ETH"}, {"cells": {"adaptive-volatility-trend": "qui'
+    b'et", "amd-po3": "forming", "kalman-supertrend": "quiet", "session-breakout": "quiet", "squeeze-b'
+    b'reakout": "forming"}, "coin": "ZEC"}, {"cells": {"adaptive-volatility-trend": "quiet", "amd-po3"'
+    b': "quiet", "kalman-supertrend": "skipped", "session-breakout": "long_open", "squeeze-breakout": '
+    b'"quiet"}, "coin": "SOL"}, {"cells": {"adaptive-volatility-trend": "quiet", "amd-po3": "forming",'
+    b' "kalman-supertrend": "quiet", "session-breakout": "quiet", "squeeze-breakout": "quiet"}, "coin"'
+    b': "SKYAI"}, {"cells": {"adaptive-volatility-trend": "quiet", "amd-po3": "quiet", "kalman-supertr'
+    b'end": "quiet", "session-breakout": "forming", "squeeze-breakout": "quiet"}, "coin": "MOVE"}, {"c'
+    b'ells": {"adaptive-volatility-trend": "quiet", "amd-po3": "quiet", "kalman-supertrend": "quiet", '
+    b'"session-breakout": "quiet", "squeeze-breakout": "quiet"}, "coin": "CATI"}, {"cells": {"adaptive'
+    b'-volatility-trend": "quiet", "amd-po3": "short_open", "kalman-supertrend": "quiet", "session-bre'
+    b'akout": "quiet", "squeeze-breakout": "quiet"}, "coin": "XRP"}, {"cells": {"adaptive-volatility-t'
+    b'rend": "quiet", "amd-po3": "quiet", "kalman-supertrend": "quiet", "session-breakout": "forming",'
+    b' "squeeze-breakout": "quiet"}, "coin": "HOME"}, {"cells": {"adaptive-volatility-trend": "quiet",'
+    b' "amd-po3": "long_open", "kalman-supertrend": "quiet", "session-breakout": "forming", "squeeze-b'
+    b'reakout": "forming"}, "coin": "HYPE"}, {"cells": {"adaptive-volatility-trend": "quiet", "amd-po3'
+    b'": "quiet", "kalman-supertrend": "quiet", "session-breakout": "forming", "squeeze-breakout": "qu'
+    b'iet"}, "coin": "AT"}, {"cells": {"adaptive-volatility-trend": "quiet", "amd-po3": "forming", "ka'
+    b'lman-supertrend": "quiet", "session-breakout": "forming", "squeeze-breakout": "forming"}, "coin"'
+    b': "INIT"}, {"cells": {"adaptive-volatility-trend": "quiet", "amd-po3": "quiet", "kalman-supertre'
+    b'nd": "quiet", "session-breakout": "quiet", "squeeze-breakout": "quiet"}, "coin": "DOGE"}, {"cell'
+    b's": {"adaptive-volatility-trend": "quiet", "amd-po3": "forming", "kalman-supertrend": "quiet", "'
+    b'session-breakout": "forming", "squeeze-breakout": "quiet"}, "coin": "BTW"}, {"cells": {"adaptive'
+    b'-volatility-trend": "quiet", "amd-po3": "quiet", "kalman-supertrend": "long_open", "session-brea'
+    b'kout": "long_open", "squeeze-breakout": "long_open"}, "coin": "BNB"}, {"cells": {"adaptive-volat'
+    b'ility-trend": "quiet", "amd-po3": "forming", "kalman-supertrend": "quiet", "session-breakout": "'
+    b'forming", "squeeze-breakout": "quiet"}, "coin": "TAO"}, {"cells": {"adaptive-volatility-trend": '
+    b'"quiet", "amd-po3": "forming", "kalman-supertrend": "quiet", "session-breakout": "forming", "squ'
+    b'eeze-breakout": "quiet"}, "coin": "ME"}, {"cells": {"adaptive-volatility-trend": "quiet", "amd-p'
+    b'o3": "forming", "kalman-supertrend": "long_open", "session-breakout": "quiet", "squeeze-breakout'
+    b'": "quiet"}, "coin": "IDOL"}, {"cells": {"adaptive-volatility-trend": "quiet", "amd-po3": "formi'
+    b'ng", "kalman-supertrend": "quiet", "session-breakout": "forming", "squeeze-breakout": "forming"}'
+    b', "coin": "NEAR"}, {"cells": {"adaptive-volatility-trend": "quiet", "amd-po3": "forming", "kalma'
+    b'n-supertrend": "quiet", "session-breakout": "short_open", "squeeze-breakout": "forming"}, "coin"'
+    b': "GWEI"}], "schema": 1, "state": "running", "strategies": {"adaptive-volatility-trend": {"close'
+    b'd_trades": 0, "enabled": true}, "amd-po3": {"closed_trades": 3, "enabled": true}, "kalman-supert'
+    b'rend": {"closed_trades": 2, "enabled": true}, "session-breakout": {"closed_trades": 5, "enabled"'
+    b': true}, "squeeze-breakout": {"closed_trades": 1, "enabled": true}}}'
+)
+SCANNER_V3_STATE = (
+    b'{"deadline": 1798919642.0, "first_started_at": 1798314845.1830745, "pairs": {"amd-po3:HYPE": {"a'
+    b'waiting": [], "controller": {"_last_bar_ts": 1798361100.0, "_started_at": 1798314858.4389763, "e'
+    b'xecutor_failed": false, "loss_bound_crossed_at": null, "pending": null, "realized_quote": "0", "'
+    b'trade": {"breakeven": false, "closing": null, "created_at": 1798338605.8636162, "entry": 69.005,'
+    b' "entry_ts": 1798338600.0, "executor_id": "C6bF1H5JuZw4VuPzzANBZ8rFGTi4jER2jgxn8wHhAuPU", "seen"'
+    b': true, "side": 1, "stop": 67.96992499999999, "stop_sent": false, "tp1": 70.04007499999999, "tp2'
+    b'": 70.04007499999999, "tp3": 70.04007499999999, "width": 1.0350750000000062}}, "executor": {"clo'
+    b'se_type": null, "filled_amount_quote": "20.00014491808505242411726771", "id": "C6bF1H5JuZw4VuPzz'
+    b'ANBZ8rFGTi4jER2jgxn8wHhAuPU", "is_active": true, "is_done": false, "net_pnl_quote": "0", "side":'
+    b' "BUY", "timestamp": 1798338605.8636162}, "last_quote": ["69.17600", "69.17700"], "last_signal":'
+    b' [1798338600.0, "opened"], "last_tick_ts": 1798362139.5886755, "open_position": {"entry_ask": "6'
+    b'9.00500", "entry_bid": "69.00400", "entry_price": "69.00500", "entry_ts": 1798338605.8636162, "e'
+    b'xecutor_id": "C6bF1H5JuZw4VuPzzANBZ8rFGTi4jER2jgxn8wHhAuPU", "funding": [{"funding_time_ms": 179'
+    b'8358400000, "pnl_usdt": "-0.001002789673137259164257403503", "rate": "0.00005000", "slot": 17983'
+    b'58400.0}], "funding_rate_bps": "0.13260000", "levels": {"entry": 69.005, "stop": 67.969924999999'
+    b'99, "tp1": 70.04007499999999, "tp3": 70.04007499999999, "width": 1.0350750000000062}, "open_fund'
+    b'ing_usdt": "-0.001002789673137259164257403503", "qty": "0.2898361701048482345354288488", "side":'
+    b' "BUY", "stop_loss": "0.020"}, "outage": null, "state_schema": 1, "virtual_balance_usdt": "100"}'
+    b', "amd-po3:XRP": {"awaiting": [], "controller": {"_last_bar_ts": 1798361100.0, "_started_at": 17'
+    b'98314858.4389763, "executor_failed": false, "loss_bound_crossed_at": null, "pending": null, "rea'
+    b'lized_quote": "0", "trade": {"breakeven": false, "closing": null, "created_at": 1798344907.00882'
+    b'7, "entry": 0.8049, "entry_ts": 1798344900.0, "executor_id": "HYFJ1LAPbS5hs1Mq4GbKDmuYVBcVSxTsGz'
+    b'zJtpPHwxFY", "seen": true, "side": -1, "stop": 0.8169734999999999, "stop_sent": false, "tp1": 0.'
+    b'7928265, "tp2": 0.7928265, "tp3": 0.7928265, "width": 0.01207349999999996}}, "executor": {"close'
+    b'_type": null, "filled_amount_quote": "19.99875768681284551835517734", "id": "HYFJ1LAPbS5hs1Mq4Gb'
+    b'KDmuYVBcVSxTsGzzJtpPHwxFY", "is_active": true, "is_done": false, "net_pnl_quote": "0", "side": "'
+    b'SELL", "timestamp": 1798344907.008827}, "last_quote": ["0.8064", "0.8065"], "last_signal": [1798'
+    b'344900.0, "opened"], "last_tick_ts": 1798362139.5886755, "open_position": {"entry_ask": "0.8050"'
+    b', "entry_bid": "0.8049", "entry_price": "0.8049", "entry_ts": 1798344907.008827, "executor_id": '
+    b'"HYFJ1LAPbS5hs1Mq4GbKDmuYVBcVSxTsGzzJtpPHwxFY", "funding": [{"funding_time_ms": 1798358400000, "'
+    b'pnl_usdt": "0.001041472687744580408721038574", "rate": "0.00005198", "slot": 1798358400.0}], "fu'
+    b'nding_rate_bps": "0.65530000", "levels": {"entry": 0.8049, "stop": 0.8169734999999999, "tp1": 0.'
+    b'7928265, "tp3": 0.7928265, "width": 0.01207349999999996}, "open_funding_usdt": "0.00104147268774'
+    b'4580408721038574", "qty": "24.84626374308963289645319585", "side": "SELL", "stop_loss": "0.020"}'
+    b', "outage": null, "state_schema": 1, "virtual_balance_usdt": "100"}}, "results": {"amd-po3": {"c'
+    b'losed_trades": 3, "coins": {"BTW": {"closed_trades": 1, "net_pnl_usdt": "0.277902587494147059798'
+    b'4991958"}, "INIT": {"closed_trades": 1, "net_pnl_usdt": "0.08404863236180355936940754309"}, "SKY'
+    b'AI": {"closed_trades": 1, "net_pnl_usdt": "-0.4437951244704016873894231380"}}, "net_pnl_usdt": "'
+    b'-0.08184390461445106822151639911", "virtual_balance_usdt": "99.91815609538554893177848360"}, "ka'
+    b'lman-supertrend": {"closed_trades": 2, "coins": {"AT": {"closed_trades": 1, "net_pnl_usdt": "0.3'
+    b'597476496142533781153517570"}, "CATI": {"closed_trades": 1, "net_pnl_usdt": "-0.6578402431083134'
+    b'360755372260"}}, "net_pnl_usdt": "-0.2980925934940600579601854690", "virtual_balance_usdt": "99.'
+    b'70190740650593994203981453"}, "session-breakout": {"closed_trades": 5, "coins": {"BTW": {"closed'
+    b'_trades": 1, "net_pnl_usdt": "-0.1816944635828949210262052402"}, "CATI": {"closed_trades": 1, "n'
+    b'et_pnl_usdt": "-0.03291245429124542912454291245"}, "HOME": {"closed_trades": 1, "net_pnl_usdt": '
+    b'"-0.07847960705090618435531102559"}, "INIT": {"closed_trades": 1, "net_pnl_usdt": "-0.0882355004'
+    b'3135360803008099998"}, "SKYAI": {"closed_trades": 1, "net_pnl_usdt": "0.008850276330583012748197'
+    b'630861"}}, "net_pnl_usdt": "-0.3724717490258171297879425474", "virtual_balance_usdt": "99.627528'
+    b'25097418287021205745"}, "squeeze-breakout": {"closed_trades": 1, "coins": {"SOL": {"closed_trade'
+    b's": 1, "net_pnl_usdt": "-0.3214214740384007888167641565"}}, "net_pnl_usdt": "-0.3214214740384007'
+    b'888167641565", "virtual_balance_usdt": "99.67857852596159921118323584"}}, "state_schema": 1}'
+)
+SCANNER_V3_AMD_TRADES = (
+    b'{"close_reason": "stop", "coin": "SKYAI", "counts_toward_result": true, "entry_price": "0.107460'
+    b'0", "entry_ts_utc": "2026-12-27T01:30:13.762679+00:00", "exit_price": "0.1051900", "exit_ts_utc"'
+    b': "2026-12-27T01:42:14.983616+00:00", "fees_usdt": "0.01978967940067935414824810385", "funding_m'
+    b'issing": false, "funding_rate_bps": "3.51960000", "funding_settlements": [], "funding_usdt": "0"'
+    b', "gap_close": false, "gross_pnl_usdt": "-0.4225024428830673305104462332", "levels": {"entry": 0'
+    b'.10746, "stop": 0.10520442998852975, "tp1": 0.10971557001147025, "tp3": 0.10971557001147025, "wi'
+    b'dth": 0.0022555700114702537}, "leverage": 2, "net_pnl_bps": "-221.8872375766192691160918635", "n'
+    b'et_pnl_usdt": "-0.4437951244704016873894231380", "notional_usdt": "20.00093062212088781350332697'
+    b'", "pair": "SKYAI-USDT", "quantity": "186.1244241775627006653948164", "r_multiple": "-0.22700", '
+    b'"side": "BUY", "slippage_usdt": "0.001503002186655002730728800960", "stop_distance_pct": 2.09898'
+    b'56797601467, "strategy": "amd-po3", "ts_utc": "2026-12-27T01:42:14.983616+00:00", "venue": "bina'
+    b'nce_perpetual_public", "version": "v1", "virtual_balance_after_usdt": "99.5562048755295983126105'
+    b'7686"}\n{"close_reason": "target", "coin": "BTW", "counts_toward_result": true, "entry_price": "0'
+    b'.6860000", "entry_ts_utc": "2026-12-27T06:00:12.621183+00:00", "exit_price": "0.69629", "exit_ts'
+    b'_utc": "2026-12-27T06:18:01.916756+00:00", "fees_usdt": "0.02015146876594503972592754574", "fund'
+    b'ing_missing": false, "funding_rate_bps": "-7.55830000", "funding_settlements": [], "funding_usdt'
+    b'": "0", "gap_close": false, "gross_pnl_usdt": "0.3000218674830527006341570085", "levels": {"entr'
+    b'y": 0.686, "stop": 0.67571, "tp1": 0.69629, "tp3": 0.69629, "width": 0.010290000000000021}, "lev'
+    b'erage": 2, "net_pnl_bps": "138.9411661017566878052336176", "net_pnl_usdt": "0.277902587494147059'
+    b'7984991958", "notional_usdt": "20.00145783220351337561046723", "pair": "BTW-USDT", "quantity": "'
+    b'29.15664407026751220934470442", "r_multiple": "1.00", "side": "BUY", "slippage_usdt": "0.0019678'
+    b'11222960601109730266984", "stop_distance_pct": 1.500000000000003, "strategy": "amd-po3", "ts_utc'
+    b'": "2026-12-27T06:18:01.916756+00:00", "venue": "binance_perpetual_public", "version": "v1", "vi'
+    b'rtual_balance_after_usdt": "99.83410746302374537240907606"}\n{"close_reason": "target", "coin": "'
+    b'INIT", "counts_toward_result": true, "entry_price": "0.1760100", "entry_ts_utc": "2026-12-27T04:'
+    b'30:10.901310+00:00", "exit_price": "0.1769500", "exit_ts_utc": "2026-12-27T08:00:16.946549+00:00'
+    b'", "fees_usdt": "0.02005397573932558734126871395", "funding_missing": false, "funding_rate_bps":'
+    b' "0.50000000", "funding_settlements": [{"funding_time_ms": 1798358400000, "pnl_usdt": "-0.001007'
+    b'812278060282378341524388", "rate": "0.00005000", "slot": 1798358400.0}], "funding_usdt": "-0.001'
+    b'007812278060282378341524388", "gap_close": false, "gross_pnl_usdt": "0.1068151472969517911422970'
+    b'938", "levels": {"entry": 0.17601, "stop": 0.17298269280575407, "tp1": 0.17903730719424593, "tp3'
+    b'": 0.17903730719424593, "width": 0.0030273071942459318}, "leverage": 2, "net_pnl_bps": "42.02312'
+    b'237611282162039820073", "net_pnl_usdt": "0.08404863236180355936940754309", "notional_usdt": "20.'
+    b'00056816567711144569756541", "pair": "INIT-USDT", "quantity": "113.6331354222891395130820147", "'
+    b'r_multiple": "0.09400", "side": "BUY", "slippage_usdt": "0.001704726917762362053279312369", "sto'
+    b'p_distance_pct": 1.719963180640834, "strategy": "amd-po3", "ts_utc": "2026-12-27T08:00:16.946549'
+    b'+00:00", "venue": "binance_perpetual_public", "version": "v1", "virtual_balance_after_usdt": "99'
+    b'.91815609538554893177848360"}\n'
+)
+SCANNER_V3_CONFIG = (
+    b"# Paper run of the Dry Runs Scanner v3. Trading values are each strategy's own v1 config.\nstrate"
+    b'gy: scanner\ndry_run:\n  enabled: true\n  connector_id: public_binance_futures\n  version: v3\n  virt'
+    b'ual_balance_start_usdt: 100  # per strategy\n  loss_bound_action: record  # as the five v1 runs\n'
+)
+SESSION_BREAKOUT_V3_STATE = (
+    b'{"balance_start_usdt": "100", "coin": "BNB", "controller": {"ambiguous_losses": [], "bucket_high'
+    b'": {"__dec__": "470.365"}, "bucket_low": {"__dec__": "470.035"}, "bucket_start": 1798362000.0, "'
+    b'completed_processed_until": null, "config_sha256": "82f00bc093a35b6cd1b5d1ba009a04e739567cbd0db7'
+    b'56d187f0ce9350fbebed", "controller_sha256": "639d4789e9b26b86a777c3e522288dcf715ceec95c2b41c202a'
+    b'de5ff21898f41", "day": "2026-12-27", "day_outcome": "entered", "day_start": 1798329600.0, "guard'
+    b'_consumed": true, "position": {"break_level": {"__dec__": "470.310"}, "close_reason": null, "clo'
+    b'se_ts": 1798401600.0, "entry_candle_ts": 1798354800.0, "entry_price": {"__dec__": "470.310"}, "e'
+    b'ntry_timestamp": 1798354858.0096169, "executor_id": "FnEVmp1RLybvYLEyemwiFbBUiR5FyAXfevT1REboNa7'
+    b'm", "exit_distance": "0.015", "filter_stop": {"__dec__": "465.60195"}, "seen": true, "side": {"_'
+    b'_trade__": "BUY"}, "stop_level": {"__dec__": "463.25535"}, "stop_sent": false, "target_level": {'
+    b'"__dec__": "477.36465"}, "version_b_skip": false}, "range_candles": 28, "range_high": {"__dec__"'
+    b': "470.18"}, "range_low": {"__dec__": "465.34"}, "range_warned_day": null, "started_at": 1798354'
+    b'858.0096169, "state_schema": 1, "stops": [], "version_b_skips": []}, "deadline": 1798919751.0, "'
+    b'executors_info": {"custom_info": {"close_price": null, "current_position_average_price": "470.31'
+    b'0", "open_order_last_update": "1798354858.0096169", "side": "BUY"}, "filled_amount_quote": "20",'
+    b' "id": "FnEVmp1RLybvYLEyemwiFbBUiR5FyAXfevT1REboNa7m", "is_active": true, "is_done": false, "is_'
+    b'trading": true, "side": "BUY", "timestamp": 1798354858.0096169}, "last_processed_ts": 1798362144'
+    b'.594827, "loss_recorded": false, "open_position": {"entry_ask": "470.310", "entry_bid": "470.300'
+    b'", "entry_price": "470.310", "entry_ts": 1798354858.0096169, "executor_id": "FnEVmp1RLybvYLEyemw'
+    b'iFbBUiR5FyAXfevT1REboNa7m", "funding": [], "open_funding_usdt": "0", "qty": "0.04252514299079330'
+    b'654249324913", "side": "BUY"}, "seen": [[1798314858.0, "SKYAI"], [1798314858.0, "CATI"], [179831'
+    b'4858.0, "HOME"], [1798314858.0, "INIT"], [1798314858.0, "BTW"], [1798354840.0, "BNB"], [17983550'
+    b'34.0, "ETH"], [1798355092.0, "SOL"]], "state_schema": 1, "traded_day": "2026-12-27", "virtual_ba'
+    b'lance_usdt": "100.0014017392026290180506583"}'
+)
+SESSION_BREAKOUT_V3_TRADES = (
+    b'{"close_reason": "forced_close_2000", "coin": "SKYAI", "entry_price": "0.1145100", "entry_ts_utc'
+    b'": "2026-12-26T19:55:58.797304+00:00", "exit_price": "0.1146600", "exit_ts_utc": "2026-12-26T20:'
+    b'00:02.525373+00:00", "fees_usdt": "0.02001309929263819753733298402", "funding_missing": false, "'
+    b'funding_rate_bps": "1.5635", "funding_rate_missing": false, "funding_settlements": [{"funding_ti'
+    b'me_ms": 1798315200000, "pnl_usdt": "-0.003128092306348790498646406428", "rate": "0.00015635", "s'
+    b'lot": 1798315200.0}], "funding_usdt": "-0.003128092306348790498646406428", "gap_close": false, "'
+    b'gap_close_bar_ts": null, "gross_pnl_usdt": "0.02619858527639507466596803773", "holiday_flag": fa'
+    b'lse, "leverage": 2, "net_pnl_bps": "0.7008696013145090253291342915", "net_pnl_usdt": "0.00140173'
+    b'9202629018050658268583", "notional_usdt": "20.00000000000000000000000000", "pair": "SKYAI-USDT",'
+    b' "quantity": "174.6572351759671644397869182", "range_regime": {"break_direction": "long", "range'
+    b'_candles": 28, "range_high": "0.09365", "range_low": "0.08346", "range_width_bps": "1220.9442"},'
+    b' "side": "BUY", "slippage_usdt": "0.001655654474779068579330378699", "strategy": "session-breako'
+    b'ut", "time_of_day_utc": {"entry_hour_utc": 19}, "trend_regime": {"ema20_slope_atr": "0.1017", "t'
+    b'rend_label": "flat"}, "ts_utc": "2026-12-26T20:00:02.525373+00:00", "venue": "binance_perpetual_'
+    b'public", "version": "v3", "virtual_balance_after_usdt": "100.0014017392026290180506583", "volati'
+    b'lity": {"atr14_bps": "266.65", "realized_vol_20_bps": "155.08"}, "weekend_flag": true}\n'
+)
+SQUEEZE_BREAKOUT_V3_STATE = (
+    b'{"coin": "BNB", "controller": {"_last_bar_ts": 1798358400.0, "_started_at": 1798358400.0, "execu'
+    b'tor_failed": false, "loss_bound_crossed_at": null, "pending": null, "realized_quote": "-0.321421'
+    b'5481498233603149575856", "trade": {"breakeven": true, "closing": null, "created_at": 1798358435.'
+    b'9193366, "entry": 470.45, "entry_ts": 1798358400.0, "executor_id": "3shXWa1BPSYwCju2UVFG4FfAyEYf'
+    b'Ei2kcsgKbZiSykWa", "seen": true, "side": 1, "stop": 463.39325, "stop_sent": false, "tp1": 477.50'
+    b'675, "tp2": 477.50675, "tp3": 477.50675, "width": 7.056749999999965}}, "deadline": 1798919717.0,'
+    b' "executor": {"close_type": null, "filled_amount_quote": "20.00021256469938037390130621", "id": '
+    b'"3shXWa1BPSYwCju2UVFG4FfAyEYfEi2kcsgKbZiSykWa", "is_active": true, "is_done": false, "net_pnl_qu'
+    b'ote": "0", "side": "BUY", "timestamp": 1798358435.9193366}, "first_started_at": 1798314925.38411'
+    b'8, "handled": {"BNB|1798358400": 1798358400.0}, "history_start": 1794758400.0, "last_tick_ts": 1'
+    b'798362144.0377102, "open_position": {"entry_ask": "470.450", "entry_bid": "470.440", "entry_pric'
+    b'e": "470.450", "entry_ts": 1798358435.9193366, "executor_id": "3shXWa1BPSYwCju2UVFG4FfAyEYfEi2kc'
+    b'sgKbZiSykWa", "exit_distance": "0.015", "funding": [], "funding_rate_bps": "0.07160000", "levels'
+    b'": {"entry": 470.45, "stop": 463.39325, "tp1": 477.50675, "tp3": 477.50675, "width": 7.056749999'
+    b'999965}, "open_funding_usdt": "0", "qty": "0.04251293987607478026124201554", "side": "BUY", "sto'
+    b'p_loss": "0.020"}, "state_schema": 1, "virtual_balance_usdt": "99.67857845185017663968504241"}'
+)
+SQUEEZE_BREAKOUT_V3_TRADES = (
+    b'{"close_reason": "stop", "coin": "SOL", "entry_price": "59.5000", "entry_ts_utc": "2026-12-27T03'
+    b':00:42.662961+00:00", "exit_price": "60.3925", "exit_ts_utc": "2026-12-27T08:00:20.535723+00:00"'
+    b', "fees_usdt": "0.02014830686496933030837744728", "funding_missing": false, "funding_rate_bps": '
+    b'"0.50680000", "funding_settlements": [{"funding_time_ms": 1798358400000, "pnl_usdt": "0.00044637'
+    b'30778926140660448701790", "rate": "0.00002205", "slot": 1798358400.0}], "funding_usdt": "0.00044'
+    b'63730778926140660448701790", "gap_close": false, "gross_pnl_usdt": "-0.2999747920342828333753466'
+    b'095", "levels": {"entry": 59.5, "stop": 60.3925, "tp1": 58.6075, "tp3": 58.6075, "width": 0.8924'
+    b'999999999983}, "leverage": 2, "net_pnl_bps": "-160.7242791819767987860634549", "net_pnl_usdt": "'
+    b'-0.3214215481498233603149575856", "notional_usdt": "19.99831946895218889168977397", "pair": "SOL'
+    b'-USDT", "quantity": "0.3361062095622216620452062852", "side": "SELL", "slippage_usdt": "0.001744'
+    b'822328463810697278398960", "stop_distance_pct": 1.4999999999999971, "strategy": "squeeze-breakou'
+    b't", "ts_utc": "2026-12-27T08:00:20.535723+00:00", "venue": "binance_perpetual_public", "version"'
+    b': "v3", "virtual_balance_after_usdt": "99.67857845185017663968504241"}\n'
+)
+KALMAN_SUPERTREND_V3_STATE = (
+    b'{"coin": "BNB", "controller": {"_last_bar_ts": 1798358400.0, "_started_at": 1798354800.0, "execu'
+    b'tor_failed": false, "loss_bound_crossed_at": null, "pending": null, "realized_quote": "0.3615789'
+    b'624591397252250660177", "trade": {"breakeven": true, "closing": null, "created_at": 1798354832.9'
+    b'239573, "entry": 470.19, "entry_ts": 1798354800.0, "executor_id": "84kcSVD9ys174KLMtZBzQqBnXxYyM'
+    b'fqxx9b6KWALfmMj", "seen": true, "side": 1, "stop": 463.13715, "stop_sent": false, "tp1": 477.242'
+    b'85, "tp2": 477.24285, "tp3": 477.24285, "width": 7.052849999999978}}, "deadline": 1798919688.0, '
+    b'"executor": {"close_type": null, "filled_amount_quote": "20.00000000000000000000000000", "id": "'
+    b'84kcSVD9ys174KLMtZBzQqBnXxYyMfqxx9b6KWALfmMj", "is_active": true, "is_done": false, "net_pnl_quo'
+    b'te": "0", "side": "BUY", "timestamp": 1798354832.9239573}, "first_started_at": 1798314896.695376'
+    b'9, "handled": {"BTC|1798362000": 1798362000.0, "CATI|1798358400": 1798358400.0, "ETH|1798358400"'
+    b': 1798358400.0, "IDOL|1798362000": 1798362000.0, "SOL|1798362000": 1798362000.0}, "history_start'
+    b'": 1794754800.0, "last_tick_ts": 1798362135.453044, "open_position": {"entry_ask": "470.190", "e'
+    b'ntry_bid": "470.180", "entry_price": "470.190", "entry_ts": 1798354832.9239573, "executor_id": "'
+    b'84kcSVD9ys174KLMtZBzQqBnXxYyMfqxx9b6KWALfmMj", "exit_distance": "0.015", "funding": [{"funding_t'
+    b'ime_ms": 1798358400000, "pnl_usdt": "-0.0001433005040515536272570662923", "rate": "0.00000716", '
+    b'"slot": 1798358400.0}], "funding_rate_bps": "0E-8", "levels": {"entry": 470.19, "stop": 463.1371'
+    b'5, "tp1": 477.24285, "tp3": 477.24285, "width": 7.052849999999978}, "open_funding_usdt": "-0.000'
+    b'1433005040515536272570662923", "qty": "0.04253599608668836002467087773", "side": "BUY", "stop_lo'
+    b'ss": "0.020"}, "reversing": null, "state_schema": 1, "virtual_balance_usdt": "100.36157896245913'
+    b'97252250660"}'
+)
+KALMAN_SUPERTREND_V3_TRADES = (
+    b'{"close_reason": "tp3", "coin": "AT", "entry_price": "0.0545100", "entry_ts_utc": "2026-12-27T05'
+    b':00:27.864093+00:00", "exit_price": "0.0555625324", "exit_ts_utc": "2026-12-27T05:14:16.632757+0'
+    b'0:00", "fees_usdt": "0.02019308978169143276463034306", "funding_missing": false, "funding_rate_b'
+    b'ps": "-1.11720000", "funding_settlements": [], "funding_usdt": "0", "gap_close": false, "gross_p'
+    b'nl_usdt": "0.3861795633828655292606861127", "levels": {"entry": 0.05451, "stop": 0.0534574676, "'
+    b'tp1": 0.0555625324, "tp3": 0.0555625324, "width": 0.0010525324000000003}, "leverage": 2, "net_pn'
+    b'l_bps": "180.7894812295698626125330088", "net_pnl_usdt": "0.3615789624591397252250660177", "noti'
+    b'onal_usdt": "20.00000000000000000000000000", "pair": "AT-USDT", "quantity": "366.905155017427994'
+    b'8633278298", "side": "BUY", "slippage_usdt": "0.004407511142034371270989751904", "stop_distance_'
+    b'pct": 1.930897816914328, "strategy": "kalman-supertrend", "ts_utc": "2026-12-27T05:14:16.632757+'
+    b'00:00", "venue": "binance_perpetual_public", "version": "v3", "virtual_balance_after_usdt": "100'
+    b'.3615789624591397252250660"}\n'
+)
+AMD_PO3_V6_STATE = (
+    b'{"coin": "HYPE", "controller": {"_last_bar_ts": 1798361100.0, "_started_at": 1798338600.0, "exec'
+    b'utor_failed": false, "loss_bound_crossed_at": 1798335740.6029143, "pending": null, "realized_quo'
+    b'te": "-0.4578222854183199448523665801", "trade": {"breakeven": false, "closing": null, "created_'
+    b'at": 1798338610.559496, "entry": 69.005, "entry_ts": 1798338600.0, "executor_id": "677N76qC4iXmr'
+    b'Xi5SC9SS8ST6KvZ6EKqN9KBrrEKAY4S", "seen": true, "side": 1, "stop": 67.96992499999999, "stop_sent'
+    b'": false, "tp1": 70.04007499999999, "tp2": 70.04007499999999, "tp3": 70.04007499999999, "width":'
+    b' 1.0350750000000062}}, "deadline": 1798919782.0, "executor": {"close_type": null, "filled_amount'
+    b'_quote": "20.00014491808505242411726771", "id": "677N76qC4iXmrXi5SC9SS8ST6KvZ6EKqN9KBrrEKAY4S", '
+    b'"is_active": true, "is_done": false, "net_pnl_quote": "0", "side": "BUY", "timestamp": 179833861'
+    b'0.559496}, "first_started_at": 1798314990.5952053, "handled": {}, "history_start": 1797438600.0,'
+    b' "last_tick_ts": 1798362145.3546145, "open_position": {"entry_ask": "69.00500", "entry_bid": "69'
+    b'.00400", "entry_price": "69.00500", "entry_ts": 1798338610.559496, "executor_id": "677N76qC4iXmr'
+    b'Xi5SC9SS8ST6KvZ6EKqN9KBrrEKAY4S", "funding": [{"funding_time_ms": 1798358400000, "pnl_usdt": "-0'
+    b'.001002789673137259164257403503", "rate": "0.00005000", "slot": 1798358400.0}], "funding_rate_bp'
+    b's": "0.13260000", "levels": {"entry": 69.005, "stop": 67.96992499999999, "tp1": 70.0400749999999'
+    b'9, "tp3": 70.04007499999999, "width": 1.0350750000000062}, "open_funding_usdt": "-0.001002789673'
+    b'137259164257403503", "qty": "0.2898361701048482345354288488", "side": "BUY", "stop_loss": "0.020'
+    b'"}, "state_schema": 1, "virtual_balance_usdt": "99.54217771458168005514763342"}'
+)
+AMD_PO3_V6_EVENTS = (
+    b'{"bar_ts": 1798314990.5952053, "deadline": 1798919782.0, "kind": "start"}\n{"bar_ts": 1798335000.'
+    b'0, "box_high": 0.1166, "box_low": 0.10712, "close": 0.10792, "coin": "SKYAI", "kind": "signal", '
+    b'"side": 1}\n{"bar_ts": 1798335022.7129858, "coin": "SKYAI", "kind": "entry", "price": "0.1074900"'
+    b', "qty": "186.0724752291017351258315114", "side": "BUY"}\n{"action": "opened", "bar_ts": 17983350'
+    b'00.0, "coin": "SKYAI", "kind": "scanner_signal", "reason": "entered at the public quote", "side"'
+    b': "long"}\n{"action": "record", "bar_ts": 1798335740.6029143, "coin": "SKYAI", "kind": "loss_boun'
+    b'd_crossed", "realized_usdt": "-0.4578222854183199448523665801"}\n{"bar_ts": 1798338600.0, "box_hi'
+    b'gh": 69.552, "box_low": 69.001, "close": 69.016, "coin": "HYPE", "kind": "signal", "side": 1}\n{"'
+    b'bar_ts": 1798338610.559496, "coin": "HYPE", "kind": "entry", "price": "69.00500", "qty": "0.2898'
+    b'361701048482345354288488", "side": "BUY"}\n{"action": "opened", "bar_ts": 1798338600.0, "coin": "'
+    b'HYPE", "kind": "scanner_signal", "reason": "entered at the public quote", "side": "long"}\n{"acti'
+    b'on": "skipped", "bar_ts": 1798344900.0, "coin": "XRP", "kind": "scanner_signal", "reason": "alre'
+    b'ady holding a HYPE trade", "side": "short"}\n{"action": "skipped", "bar_ts": 1798345800.0, "coin"'
+    b': "INIT", "kind": "scanner_signal", "reason": "already holding a HYPE trade", "side": "long"}\n{"'
+    b'action": "skipped", "bar_ts": 1798351200.0, "coin": "BTW", "kind": "scanner_signal", "reason": "'
+    b'already holding a HYPE trade", "side": "long"}\n{"bar_ts": 1798358400.0, "coin": "HYPE", "kind": '
+    b'"funding_settlement", "pnl_usdt": "-0.001002789673137259164257403503", "slot": 1798358400.0}\n'
+)
+AMD_PO3_V6_TRADES = (
+    b'{"close_reason": "stop", "coin": "SKYAI", "counts_toward_result": true, "entry_price": "0.107490'
+    b'0", "entry_ts_utc": "2026-12-27T01:30:22.712986+00:00", "exit_price": "0.1051400", "exit_ts_utc"'
+    b': "2026-12-27T01:42:20.602914+00:00", "fees_usdt": "0.01978229520398195096990277714", "funding_m'
+    b'issing": false, "funding_rate_bps": "3.51960000", "funding_settlements": [], "funding_usdt": "0"'
+    b', "gap_close": false, "gross_pnl_usdt": "-0.4372703167883890775457040518", "levels": {"entry": 0'
+    b'.10749, "stop": 0.10523380029282582, "tp1": 0.10974619970717418, "tp3": 0.10974619970717418, "wi'
+    b'dth": 0.0022561997071741807}, "leverage": 2, "net_pnl_bps": "-228.9004946887529968948582280", "n'
+    b'et_pnl_usdt": "-0.4578222854183199448523665801", "notional_usdt": "20.00093036237614550867562916'
+    b'", "pair": "SKYAI-USDT", "quantity": "186.0724752291017351258315114", "r_multiple": "-0.23500", '
+    b'"side": "BUY", "slippage_usdt": "0.0007696734259489163367597511674", "stop_distance_pct": 2.0989'
+    b'85679760146, "strategy": "amd-po3", "ts_utc": "2026-12-27T01:42:20.602914+00:00", "venue": "bina'
+    b'nce_perpetual_public", "version": "v6", "virtual_balance_after_usdt": "99.5421777145816800551476'
+    b'3342"}\n'
+)
+ADAPTIVE_VOLATILITY_TREND_V2_STATE = (
+    b'{"coin": null, "controller": {"_last_bar_ts": null, "_started_at": null, "executor_failed": fals'
+    b'e, "loss_bound_crossed_at": null, "pending": null, "realized_quote": "0", "trade": null}, "deadl'
+    b'ine": 1798919810.0, "executor": null, "first_started_at": 1798315018.3447058, "handled": {}, "hi'
+    b'story_start": null, "last_tick_ts": 1798362134.1009429, "open_position": null, "reversing": null'
+    b', "state_schema": 1, "virtual_balance_usdt": "100"}'
+)
+ADAPTIVE_VOLATILITY_TREND_V2_EVENTS = (
+    b'{"bar_ts": 1798315018.3447058, "deadline": 1798919810.0, "kind": "start"}\n'
+)
+
+# Each follower's container as the practice box's Docker answered at the same moment:
+# `docker inspect --format '{{json .State}}'` and `docker top -eo pid,cmd`.
+SCANNER_V3_FOLLOWER_CONTAINERS = {
+    'hb-session-breakout-v3': (
+        '{"Status":"running","Running":true,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,"Pid":2459586,"ExitCode":0,"Error":"","StartedAt":"2026-12-26T19:55:51.378034007Z","FinishedAt":"0001-01-01T00:00:00Z"}',
+        (
+            'PID                 CMD\n'
+            '2459586             sleep infinity\n'
+            '2459670             /opt/conda/envs/hummingbot/bin/python /home/hummingbot/data/dry_run/session-breakout/v3/code/run_follower.py'
+            ' --strategy session-breakout --version v3 --deadline 1798919751\n'
+        ),
+    ),
+    'hb-squeeze-breakout-v3': (
+        '{"Status":"running","Running":true,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,"Pid":2458811,"ExitCode":0,"Error":"","StartedAt":"2026-12-26T19:55:17.82781786Z","FinishedAt":"0001-01-01T00:00:00Z"}',
+        (
+            'PID                 CMD\n'
+            '2458811             sleep infinity\n'
+            '2458907             /opt/conda/envs/hummingbot/bin/python /home/hummingbot/data/dry_run/squeeze-breakout/v3/code/run_dry.py'
+            ' --strategy squeeze-breakout --version v3 --deadline 1798919717\n'
+        ),
+    ),
+    'hb-kalman-supertrend-v3': (
+        '{"Status":"running","Running":true,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,"Pid":2458218,"ExitCode":0,"Error":"","StartedAt":"2026-12-26T19:54:49.246138696Z","FinishedAt":"0001-01-01T00:00:00Z"}',
+        (
+            'PID                 CMD\n'
+            '2458218             sleep infinity\n'
+            '2458296             /opt/conda/envs/hummingbot/bin/python /home/hummingbot/data/dry_run/kalman-supertrend/v3/code/run_follower.py'
+            ' --strategy kalman-supertrend --version v3 --deadline 1798919688\n'
+        ),
+    ),
+    'hb-amd-po3-v6': (
+        '{"Status":"running","Running":true,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,"Pid":2460208,"ExitCode":0,"Error":"","StartedAt":"2026-12-26T19:56:22.595483942Z","FinishedAt":"0001-01-01T00:00:00Z"}',
+        (
+            'PID                 CMD\n'
+            '2460208             sleep infinity\n'
+            '2460300             /opt/conda/envs/hummingbot/bin/python /home/hummingbot/data/dry_run/amd-po3/v6/code/run_follower.py'
+            ' --strategy amd-po3 --version v6 --deadline 1798919782\n'
+        ),
+    ),
+    'hb-adaptive-volatility-trend-v2': (
+        '{"Status":"running","Running":true,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,"Pid":2460823,"ExitCode":0,"Error":"","StartedAt":"2026-12-26T19:56:51.094566622Z","FinishedAt":"0001-01-01T00:00:00Z"}',
+        (
+            'PID                 CMD\n'
+            '2460823             sleep infinity\n'
+            '2460921             /opt/conda/envs/hummingbot/bin/python /home/hummingbot/data/dry_run/adaptive-volatility-trend/v2/code/run_follower.py'
+            ' --strategy adaptive-volatility-trend --version v2 --deadline 1798919810\n'
+        ),
+    ),
+}
+
+
+class ScannerV3FollowersTest(unittest.TestCase):
+    """HUD-128 captain's ask (Dec 27): scanner v3 and its five followers (Session Breakout v3,
+    Squeeze Breakout v3, Kalman SuperTrend v3, AMD Po3 v6 and Adaptive Volatility Trend v2) run in
+    paper mode, and the Scanner tab and the five strategy tabs read them and show only the latest
+    version. Scanner v2, the v2 follower runs and AMD Po3's and Adaptive Volatility Trend's
+    SOL-only v1 runs are no longer shown, and no record is deleted."""
+
+    def setUp(self):
+        server.reset_page_cache()
+        server.reset_dry_run_candles_cache()
+        self.addCleanup(server.reset_page_cache)
+        self.addCleanup(server.reset_dry_run_candles_cache)
+
+    def box(self):
+        """The practice box as it stood: every older version's folder still holds its records and
+        the old runs' containers still answer. Kalman SuperTrend also has a v4 folder holding
+        only its code, as an install leaves one before its runner starts."""
+        files = {
+            "scanner/v2": scanner_live_files("v2"),
+            "scanner/v3": {
+                "status.json": SCANNER_V3_STATUS,
+                "state.json": SCANNER_V3_STATE,
+                "trades.jsonl": SCANNER_V3_AMD_TRADES,
+                "code/config_scanner_v3.yml": SCANNER_V3_CONFIG,
+            },
+            "session-breakout/v2": FOLLOWER_FILES,
+            "session-breakout/v3": {"state.json": SESSION_BREAKOUT_V3_STATE, "trades.jsonl": SESSION_BREAKOUT_V3_TRADES},
+            "squeeze-breakout/v2": FOLLOWER_FILES,
+            "squeeze-breakout/v3": {"state.json": SQUEEZE_BREAKOUT_V3_STATE, "trades.jsonl": SQUEEZE_BREAKOUT_V3_TRADES},
+            "kalman-supertrend/v2": {"state.json": KALMAN_V2_STATE, "events.jsonl": KALMAN_V2_EVENTS},
+            "kalman-supertrend/v3": {
+                "state.json": KALMAN_SUPERTREND_V3_STATE, "trades.jsonl": KALMAN_SUPERTREND_V3_TRADES,
+            },
+            "kalman-supertrend/v4": {},
+            "amd-po3": {"state.json": DRY_RUN_STATE, "events.jsonl": DRY_RUN_EVENTS},
+            "amd-po3/v6": {"state.json": AMD_PO3_V6_STATE, "events.jsonl": AMD_PO3_V6_EVENTS,
+                           "trades.jsonl": AMD_PO3_V6_TRADES},
+            "adaptive-volatility-trend": SQUEEZE_CLOSED_FILES,
+            "adaptive-volatility-trend/v2": {
+                "state.json": ADAPTIVE_VOLATILITY_TREND_V2_STATE, "events.jsonl": ADAPTIVE_VOLATILITY_TREND_V2_EVENTS,
+            },
+        }
+        containers = dict(SCANNER_V3_FOLLOWER_CONTAINERS)
+        containers.update({
+            "hb-amd-po3": (SESSION_INSPECT, SESSION_TOP),
+            "hb-adaptive-volatility-trend": (SQUEEZE_INSPECT, SQUEEZE_TOP),
+            "hb-squeeze-breakout-v2": (SQUEEZE_INSPECT, FOLLOWER_TOP),
+        })
+        return FakePracticeBox(files=files, containers=containers)
+
+    def snapshot(self, box):
+        with mock.patch.object(server.subprocess, "run", side_effect=box), \
+                mock.patch.object(server.urllib.request, "urlopen", side_effect=FakeKlines()), \
+                mock.patch.object(server.time, "time", return_value=SCANNER_V3_READ_AT):
+            return server.build_dry_runs()
+
+    def own_cards(self, page):
+        return re.findall(r'<article class="card btc-card dry-card".*?</article>', page, re.S)
+
+    def test_every_page_shows_only_scanner_v3_and_the_newest_follower_runs(self):
+        snapshot = self.snapshot(self.box())
+
+        scanner = server.scanner_page(snapshot).decode()
+        self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', scanner), ["v3"])
+        # v3's 5:02 PM Manila check; its 20 coins hold 8 long and 2 short open cells.
+        self.assertIn(
+            "State Running Last check Dec 27, 5:02 PM Coins watched 20 Open trades 10 Long vs short 8 long \u00b7 2 short",
+            section_text(scanner, "Status"),
+        )
+        self.assertNotIn("scanner-v2", scanner)
+        self.assertNotIn("/scanner/v2/", scanner)
+
+        pages = {slug: server.dry_run_page(slug, snapshot).decode() for slug, _name in DRY_RUN_TABS}
+        for slug, page in pages.items():
+            with self.subTest(tab=slug):
+                self.assertEqual(re.findall(r'data-style="scanner" id="([^"]+)"', page), ["scanner-v3"])
+                self.assertNotIn("/scanner/v2/", page)
+                self.assertNotIn("switched off in scanner v2", visible_text(page))
+                self.assertNotIn("SOL-USDT", visible_text(page))
+                self.assertNotIn(f"config_{slug}_v1.yml", page)
+
+        # AMD Po3 shows its v6 follower alone, trading HYPE, and scanner v3's own AMD Po3 trades:
+        # $100 start, three closes netting \u2212$0.08 for a $99.92 balance, and two open.
+        (card,) = self.own_cards(pages["amd-po3"])
+        self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', card), ["v6"])
+        text = visible_text(card)
+        self.assertIn("HYPE-USDT", text)
+        self.assertIn("/home/team/hummingbot/amd-po3/data/dry_run/amd-po3/v6", text)
+        self.assertIn("Container hb-amd-po3-v6", text)
+        self.assertIn(
+            "Scanner figures \u00b7 AMD Po3 Paper balance $99.92 Start balance plus its closed trades "
+            "Closed trades 3 of 30 Closed paper trades so far Result \u2212$0.08 Closed trades, after fees and "
+            "funding Open trades 2",
+            section_text(pages["amd-po3"], "Scanner figures"),
+        )
+        # Adaptive Volatility Trend shows its v2 follower alone, which has had no signal yet, and
+        # scanner v3 switches the strategy on with nothing closed.
+        (card,) = self.own_cards(pages["adaptive-volatility-trend"])
+        self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', card), ["v2"])
+        self.assertIn("No coin yet", visible_text(card))
+        self.assertIn("Container hb-adaptive-volatility-trend-v2", visible_text(card))
+        self.assertIn(
+            "Scanner figures \u00b7 Adaptive Volatility Trend Paper balance $100.00 Start balance; no trade has "
+            "closed yet Closed trades 0 of 30",
+            section_text(pages["adaptive-volatility-trend"], "Scanner figures"),
+        )
+
+        # The Dashboard's Dry runs card names each newest run and its coin; Kalman SuperTrend's
+        # code-only v4 folder does not hide its running v3.
+        rows = dry_rows(server.dry_runs_row(snapshot, now_ms=int(SCANNER_V3_READ_AT * 1000)))
+        expected = {
+            "session-breakout": "Run v3 \u00b7 BNB-USDT",
+            "squeeze-breakout": "Run v3 \u00b7 BNB-USDT",
+            "amd-po3": "Run v6 \u00b7 HYPE-USDT",
+            "adaptive-volatility-trend": "Run v2 \u00b7 No coin yet",
+            "kalman-supertrend": "Run v3 \u00b7 BNB-USDT",
+        }
+        for slug, line in expected.items():
+            with self.subTest(row=slug):
+                self.assertEqual(clean(rows[f"/dry-runs/{slug}"]["pill"]), "Running")
+                self.assertEqual(clean(rows[f"/dry-runs/{slug}"]["meta"][0]), line)
+        # AMD Po3 v6's own close: \u2212$0.46 from a $100.00 start leaves the $99.54 its state holds.
+        self.assertEqual(
+            [clean(cell["text"]) for cell in rows["/dry-runs/amd-po3"]["cells"][1:5]],
+            ["\u2212$0.46", "$100.00", "$99.54", "1 of 30 trades"],
+        )
+
+    def test_no_older_version_is_read_and_nothing_is_written(self):
+        box = self.box()
+        self.snapshot(box)
+        newest = {
+            "scanner": "v3", "session-breakout": "v3", "squeeze-breakout": "v3", "kalman-supertrend": "v3",
+            "amd-po3": "v6", "adaptive-volatility-trend": "v2",
+        }
+        read = {}
+        for path in box.pulled():
+            match = re.fullmatch(r"openrig-sandbox/home/team/hummingbot/([a-z0-9-]+)/data/dry_run/\1/(v\d+)/.+", path)
+            read.setdefault(match.group(1), set()).add(match.group(2))
+        # Kalman SuperTrend's v4 is only looked at for its state.json, which is not there yet.
+        self.assertEqual(read.pop("kalman-supertrend"), {"v4", "v3"})
+        self.assertEqual(
+            [path for path in box.pulled() if "/kalman-supertrend/v4/" in path],
+            ["openrig-sandbox/home/team/hummingbot/kalman-supertrend/data/dry_run/kalman-supertrend/v4/state.json"],
+        )
+        del newest["kalman-supertrend"]
+        self.assertEqual(read, {name: {version} for name, version in newest.items()})
+        inspected = [argv[argv.index("container") + 1] for argv in box.calls if "inspect" in argv]
+        self.assertEqual(sorted(inspected), sorted(SCANNER_V3_FOLLOWER_CONTAINERS))
+        # Every command only lists, pulls to standard output, inspects or lists processes.
+        kinds = {next((word for word in ("query", "pull", "inspect", "top") if word in argv), " ".join(argv))
+                 for argv in box.calls}
+        self.assertEqual(kinds, {"query", "pull", "inspect", "top"})
+
 
 class FakeServer:
     """Stands in for the host's docker and the practice box's incus, answering the way they
