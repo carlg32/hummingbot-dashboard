@@ -132,11 +132,10 @@ DRY_RUN_RETIRED_V1 = frozenset(
     {"session-breakout", "squeeze-breakout", "kalman-supertrend", "amd-po3", "adaptive-volatility-trend"}
 )
 # Tabs that show their Scanner section alone, with no paper-run card of their own: the scanner
-# runs these strategies, as asked on Dec 26 for the first three and on Dec 28 for Adaptive
-# Volatility Trend. Their newest run still has its Dashboard row. The other tab shows its
-# newest run's card above the section.
+# runs these strategies, as asked on Dec 26 for the first three and on Dec 28 for AMD Po3 and
+# Adaptive Volatility Trend. Their newest run still has its Dashboard row.
 DRY_RUN_SCANNER_ONLY = frozenset(
-    {"session-breakout", "squeeze-breakout", "kalman-supertrend", "adaptive-volatility-trend"}
+    {"session-breakout", "squeeze-breakout", "kalman-supertrend", "amd-po3", "adaptive-volatility-trend"}
 )
 DRY_RUN_BY_SLUG = {run["slug"]: run for run in DRY_RUNS}
 DRY_RUN_PATHS = {f"/dry-runs/{run['slug']}": run["slug"] for run in DRY_RUNS}
