@@ -10441,16 +10441,17 @@ class ScannerV3FollowersTest(unittest.TestCase):
             "funding Open trades 2",
             section_text(pages["amd-po3"], "Scanner figures"),
         )
-        # Adaptive Volatility Trend shows its v2 follower alone, which has had no signal yet, and
-        # scanner v3 switches the strategy on with nothing closed.
-        (card,) = self.own_cards(pages["adaptive-volatility-trend"])
-        self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', card), ["v2"])
-        self.assertIn("No coin yet", visible_text(card))
-        self.assertIn("Container hb-adaptive-volatility-trend-v2", visible_text(card))
+        # Adaptive Volatility Trend shows no v2 paper-run card, as asked on Dec 28: only scanner
+        # v3 switches the strategy on with nothing closed.
+        avt = pages["adaptive-volatility-trend"]
+        self.assertEqual(self.own_cards(avt), [])
+        self.assertNotIn("Paper v2", visible_text(avt))
+        self.assertNotIn("Container hb-adaptive-volatility-trend-v2", visible_text(avt))
+        self.assertEqual(re.findall(r'data-style="scanner" id="([^"]+)"', avt), ["scanner-v3"])
         self.assertIn(
             "Scanner figures \u00b7 Adaptive Volatility Trend Paper balance $100.00 Start balance; no trade has "
             "closed yet Closed trades 0 of 30",
-            section_text(pages["adaptive-volatility-trend"], "Scanner figures"),
+            section_text(avt, "Scanner figures"),
         )
 
         # The Dashboard's Dry runs card names each newest run and its coin; Kalman SuperTrend's
