@@ -7364,8 +7364,7 @@ def held_card(lots: list[dict], now: datetime) -> str:
         )
     return (
         f"{opening}<p>What selling each one now would make or lose, after the sale fee. Best first."
-        f'{html.escape(together)}</p>{held_bars(lots, now)}'
-        f'<details class="lo-more"><summary>All numbers in a table</summary>{holdings_table(lots, now)}</details></section>'
+        f'{html.escape(together)}</p>{holdings_table(lots, now)}</section>'
     )
 
 
