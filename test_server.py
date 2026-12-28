@@ -5343,7 +5343,7 @@ class LeftoversTest(unittest.TestCase):
             self.assertIn("their real sale prices are not on file", body)
             self.assertNotRegex(body, "(?i)withdrawn|frozen")
             self.assertNotIn("today's price", body)
-        self.assertIn("held 30 d</small>", body)
+        self.assertIn("<td>30 d</td></tr>", body)
 
     def test_a_damaged_freeze_time_rejects_the_file(self):
         rows = tracker_file()["rows"]
@@ -5362,18 +5362,26 @@ class LeftoversTest(unittest.TestCase):
         tiles = server.leftover_tiles(self.inventory())
         self.assertIn("Sold \u2212$1.00 \u00b7 Still held \u2212$2.00", tiles)
 
-    def test_held_coins_are_bars_and_sold_coins_sit_apart(self):
+    def test_held_coins_are_a_plain_table_and_sold_coins_sit_apart(self):
+        """The owner's ask: the held card shows its numbers table directly, with no bars or accordion."""
         rows = tracker_file()["rows"]
         rows[2]["holdings"] = [dict(rows[0]["holdings"][0], venue="gate_io", value_usd=24.0, open_usd=4.0)]
         body = self.body(self.inventory(rows=rows))
         held = body[body.index("<h2>Coins still held</h2>"):body.index("<h2>Sold coins</h2>")]
-        labels = re.findall(r'<div class="lo-bar"><span>([^<]+)</span>', held)
-        self.assertEqual([label.split(" \u00b7 ")[0] for label in labels], ["CCC", "AAA"])
-        self.assertIn('<i class="c-neg"', held)
-        self.assertIn('<i class="c-pos"', held)
+        self.assertIn("What selling each one now would make or lose, after the sale fee. Best first.", held)
+        self.assertNotIn('class="lo-bar"', held)
+        self.assertNotIn("<details", held)
+        self.assertNotIn("All numbers in a table", held)
+        self.assertEqual(held.count('<table class="lo-table">'), 1)
         self.assertIn(
-            "\u221210.0% \u00b7 bought $0.0002000 \u00b7 now $0.0001800 \u00b7 worth $18.00 \u00b7 held 5 h", held
+            '<th scope="col">Coin</th><th scope="col">Amount</th><th scope="col">Bought at</th>'
+            '<th scope="col">Price now</th><th scope="col">Paid</th><th scope="col">Worth now</th>'
+            '<th scope="col">P&amp;L $</th><th scope="col">P&amp;L %</th><th scope="col">Held for</th>',
+            held,
         )
+        labels = re.findall(r'<tr><th scope="row">([^<]+)<small>', held)
+        self.assertEqual(labels, ["CCC", "AAA"])
+        self.assertIn('<tr class="lo-sum"><th scope="row">All held</th>', held)
         self.assertNotIn("BBB", held)
 
     def test_sold_coins_add_up_to_the_sold_figure_on_the_card(self):
@@ -5389,7 +5397,6 @@ class LeftoversTest(unittest.TestCase):
         inventory = self.inventory(rows=rows)
         self.assertIn("<td>not known</td>", self.body(inventory))
         self.assertIn("Coins already sold and coins still held", server.leftover_tiles(inventory))
-        self.assertIn("bought not known", self.body(inventory))
         steps = server.money_steps(inventory)
         self.assertIn("Leftover coins", steps)
         self.assertNotIn("Still held", steps)
