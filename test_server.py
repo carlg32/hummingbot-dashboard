@@ -10351,7 +10351,9 @@ class ScannerV3FollowersTest(unittest.TestCase):
     Squeeze Breakout v3, Kalman SuperTrend v3, AMD Po3 v6 and Adaptive Volatility Trend v2) run in
     paper mode, and the Scanner tab and the five strategy tabs read them and show only the latest
     version. Scanner v2, the v2 follower runs and AMD Po3's and Adaptive Volatility Trend's
-    SOL-only v1 runs are no longer shown, and no record is deleted."""
+    SOL-only v1 runs are no longer shown, and no record is deleted. A later ask (Dec 28) takes
+    AMD Po3's v6 run card and Adaptive Volatility Trend's v2 run card off their tabs, leaving
+    their Scanner sections alone; their Dashboard rows still name those runs."""
 
     def setUp(self):
         server.reset_page_cache()
@@ -10427,14 +10429,14 @@ class ScannerV3FollowersTest(unittest.TestCase):
                 self.assertNotIn("SOL-USDT", visible_text(page))
                 self.assertNotIn(f"config_{slug}_v1.yml", page)
 
-        # AMD Po3 shows its v6 follower alone, trading HYPE, and scanner v3's own AMD Po3 trades:
-        # $100 start, three closes netting \u2212$0.08 for a $99.92 balance, and two open.
-        (card,) = self.own_cards(pages["amd-po3"])
-        self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', card), ["v6"])
-        text = visible_text(card)
-        self.assertIn("HYPE-USDT", text)
-        self.assertIn("/home/team/hummingbot/amd-po3/data/dry_run/amd-po3/v6", text)
-        self.assertIn("Container hb-amd-po3-v6", text)
+        # AMD Po3 shows only its Scanner section, with scanner v3's own AMD Po3 trades: $100
+        # start, three closes netting \u2212$0.08 for a $99.92 balance, and two open.
+        self.assertEqual(self.own_cards(pages["amd-po3"]), [])
+        self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', pages["amd-po3"]), ["v3"])
+        text = visible_text(pages["amd-po3"])
+        self.assertNotIn("/home/team/hummingbot/amd-po3/data/dry_run/amd-po3/v6", pages["amd-po3"])
+        self.assertNotIn("Container hb-amd-po3-v6", pages["amd-po3"])
+        self.assertNotIn("Paper v6", text)
         self.assertIn(
             "Scanner figures \u00b7 AMD Po3 Paper balance $99.92 Start balance plus its closed trades "
             "Closed trades 3 of 30 Closed paper trades so far Result \u2212$0.08 Closed trades, after fees and "
