@@ -8733,7 +8733,7 @@ class DryRunsTest(unittest.TestCase):
         # One open paper buy and no exit: 0.33134526 SOL x (60.62 - 60.36) = +$0.09 unrealized.
         self.assertEqual(
             section_text(page, "P&amp;L"),
-            "P&L No closed trade yet Unrealized +$0.09 Entry 60.36 · price used 60.62 "
+            "P&L No closed trade yet Unrealised +$0.09 Entry 60.36 · price used 60.62 "
             "· before fees and funding",
         )
         self.assertEqual(
@@ -8827,7 +8827,9 @@ class DryRunsTest(unittest.TestCase):
                 server.reset_dry_run_candles_cache()
                 page = server.dry_run_page(slug, self.snapshot(box=box))
                 text = visible_text(page)
-                self.assertIn(f"Dry run has not started {name} No container yet Bot not running Paper", text)
+                self.assertIn(
+                    f"Dry run has not started Paper run · {name} No container yet Bot not running Paper Run v1", text
+                )
                 self.assertNotIn("The dry-run file was not read", text)
                 self.assertEqual(section_text(page, "Start capital"), "Start capital — Dry run has not started")
                 self.assertEqual(section_text(page, "P&amp;L"), "P&L — Dry run has not started")
@@ -8847,7 +8849,9 @@ class DryRunsTest(unittest.TestCase):
                 containers[f"hb-{slug}"] = (NEW_RUN_INSPECT, "")
                 page = server.dry_run_page(slug, self.snapshot(box=FakePracticeBox(containers=containers)))
                 text = visible_text(page)
-                self.assertIn(f"Dry run has not started {name} Container exited Bot not running Paper", text)
+                self.assertIn(
+                    f"Dry run has not started Paper run · {name} Container exited Bot not running Paper Run v1", text
+                )
 
                 # The runner writes its first state.json: the next snapshot shows the run.
                 files = dict(FakePracticeBox().files)
@@ -8866,7 +8870,7 @@ class DryRunsTest(unittest.TestCase):
                 self.assertIn("Events 1 start", section_text(page, "Paper run"))
         # The same rule holds for the first run: no state.json yet means not started.
         page = server.dry_run_page("session-breakout", self.snapshot(box=FakePracticeBox(files={})))
-        self.assertIn("Dry run has not started Session Breakout", visible_text(page))
+        self.assertIn("Dry run has not started Paper run · Session Breakout", visible_text(page))
 
     def test_missing_fields_keep_the_card(self):
         cases = {
@@ -8951,7 +8955,7 @@ class DryRunsTest(unittest.TestCase):
         # 0.3289 SOL x (60.62 - 60.80) = -$0.06 unrealized.
         self.assertEqual(
             section_text(page, "P&amp;L"),
-            "P&L No closed trade yet Unrealized −$0.06 Entry 60.80 · price used 60.62 "
+            "P&L No closed trade yet Unrealised −$0.06 Entry 60.80 · price used 60.62 "
             "· before fees and funding",
         )
         self.assertIn('class="mark mark-buy"', page.decode())
@@ -9242,7 +9246,7 @@ class ScannerTest(unittest.TestCase):
         page = self.page()
         markup = page.decode()
         text = visible_text(page)
-        self.assertIn("Scanner not started yet Scanner Paper Binance perps", text)
+        self.assertIn("Scanner not started yet Scanner paper book Paper Binance perps", text)
         self.assertIn(
             "A paper-only program that will watch Binance perps coins and check the rules of all five "
             "strategies. Until its files exist this page shows no coins, signals or numbers, and it picks "
@@ -9390,7 +9394,7 @@ class ScannerTest(unittest.TestCase):
         }.items():
             with self.subTest(case=name):
                 page = self.page({"status.json": raw, "signals.jsonl": SCANNER_SIGNALS})
-                self.assertIn(f"{not_read} Scanner Paper v2", visible_text(page))
+                self.assertIn(f"{not_read} Scanner paper book Paper Scanner v2", visible_text(page))
                 self.assertEqual(
                     self.lines(page),
                     ["Status file not read", "The scanner's state file is not there yet"] + ["Status file not read"] * 2,
@@ -9456,7 +9460,7 @@ class ScannerTest(unittest.TestCase):
 
         with self.subTest(case="the practice box refuses every read"):
             page = self.page(box=FakePracticeBox(fail_pulls=True))
-            self.assertIn(f"{not_read} Scanner Paper Binance perps", visible_text(page))
+            self.assertIn(f"{not_read} Scanner paper book Paper Binance perps", visible_text(page))
             self.assertEqual(
                 self.lines(page),
                 ["Status file not read", "The scanner's state file was not read"] + ["Status file not read"] * 2
@@ -9591,17 +9595,21 @@ class ScannerTradesTest(unittest.TestCase):
             with self.subTest(tab=slug):
                 page = server.dry_run_page(slug, snapshot).decode()
                 cards = self.cards(page)
-                # The strategy's own v1 run is retired, so the Scanner section is the tab's only card.
+                # Every tab has its own Paper run card first (Not started here) and the Scanner card below.
                 self.assertEqual(len(cards), 1)
                 card = cards[0]
-                self.assertNotRegex(page, r'<article class="card btc-card')
+                own = re.findall(r'<article class="card btc-card dry-card".*?</article>', page, re.S)
+                self.assertEqual(len(own), 1)
+                self.assertIn("Dry run has not started", visible_text(own[0]))
+                self.assertLess(page.index('data-style="dry"'), page.index('data-style="scanner"'))
                 self.assertTrue(
                     visible_text(card).startswith(
-                        f"Scanner \u00b7 {name} Running Paper v2 Binance perps The scanner's own paper trades for "
-                        f"{name}, on every coin it watches. The scanner's balance, results and closed-trade count "
-                        "are its own and are never added to a paper run's."
+                        f"Scanner paper book · {name} Running Paper Scanner v2 Binance perps The Scanner paper "
+                        "book is a separate paper account from the Paper run card above. It shows the scanner's own "
+                        f"paper trades for {name}, on every coin it watches; its balance, results and closed-trade "
+                        "count are its own and are never added to the paper run's."
                     ),
-                    visible_text(card)[:300],
+                    visible_text(card)[:400],
                 )
                 parser = parse_btc(card)
                 self.assertEqual(
@@ -9648,9 +9656,10 @@ class ScannerTradesTest(unittest.TestCase):
                 self.assertEqual(len(cards), 1)
                 self.assertEqual(
                     visible_text(cards[0]),
-                    f"Scanner · {name} Running Paper v2 Binance perps Not used by the scanner {name} is switched "
-                    "off in scanner v2, so the scanner has no trades or signals for it. Folder in the practice box "
-                    "/home/team/hummingbot/scanner/data/dry_run/scanner/v2/ Every strategy Scanner tab",
+                    f"Scanner paper book · {name} Running Paper Scanner v2 Binance perps Not used by the "
+                    f"scanner {name} is switched off in scanner v2, so the scanner has no trades or signals for it. "
+                    "Folder in the practice box /home/team/hummingbot/scanner/data/dry_run/scanner/v2/ Every strategy "
+                    "Scanner tab",
                 )
 
     def test_the_scanner_tabs_open_trades_name_each_strategy_and_link_to_its_tab(self):
@@ -9749,7 +9758,8 @@ class ScannerTradesTest(unittest.TestCase):
         self.assertEqual(
             section_text(card, "Scanner figures"),
             "Scanner figures · Squeeze Breakout Paper balance $96.51 Start balance plus its closed trades "
-            "Closed trades 1 of 30 Closed paper trades so far Result −$3.49 Closed trades, after fees and funding "
+            "Closed trades 1 of 30 Closed paper trades so far Realised P&L −$3.49 Closed trades, after fees "
+            "and funding "
             "Open trades 1 −$0.28 unrealised, before fees and funding",
         )
         self.assertEqual(
@@ -9801,8 +9811,10 @@ class ScannerTradesTest(unittest.TestCase):
                 "scanner/v2": scanner_live_files("v2"),
                 "scanner/v3": {"code/config_scanner_v3.yml": SCANNER_LIVE_CONFIG.replace(b"v1", b"v3")},
             })
-            self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', server.scanner_page(snapshot).decode()),
-                             ["v2"])
+            self.assertEqual(
+                re.findall(r'<span class="chip">Scanner (v\d+)</span>', server.scanner_page(snapshot).decode()),
+                ["v2"],
+            )
             for slug, _name in DRY_RUN_TABS:
                 self.assertEqual(
                     re.findall(r'id="(scanner-v\d+)"', server.dry_run_page(slug, snapshot).decode()), ["scanner-v2"]
@@ -9830,14 +9842,17 @@ class ScannerTradesTest(unittest.TestCase):
                 ),
             })
             # Only the newest started version shows (Dec 27 ask), so v2's card and sections are gone.
-            self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', server.scanner_page(snapshot).decode()),
-                             ["v3"])
+            self.assertEqual(
+                re.findall(r'<span class="chip">Scanner (v\d+)</span>', server.scanner_page(snapshot).decode()),
+                ["v3"],
+            )
             (v3,) = self.cards(server.dry_run_page("session-breakout", snapshot))
             self.assertIn('id="scanner-v3"', v3)
             self.assertEqual(
                 section_text(v3, "Scanner figures"),
                 "Scanner figures · Session Breakout Paper balance $100.00 Start balance; no trade has closed yet "
-                "Closed trades 0 of 30 Closed paper trades so far Result No closed trade yet Shows once a trade closes "
+                "Closed trades 0 of 30 Closed paper trades so far Realised P&L No closed trade yet Shows once a "
+                "trade closes "
                 "Open trades 0 None open",
             )
             self.assertEqual(section_text(v3, "Scanner open trades"), "Open trades No open trades")
@@ -9940,9 +9955,9 @@ class DryRunVersionsTest(unittest.TestCase):
     """Follow-up captain's ask: the Dry Runs pages read version 2 once it runs. Follower runs
     live in containers hb-<strategy>-v2 with records in data/dry_run/<strategy>/v2/, and each
     trades whichever coin the scanner signals, so the Dashboard's Dry runs row names that coin.
-    Every strategy's v1 run is retired (DryRunsV1RemovedTest); Session Breakout's, Squeeze
-    Breakout's and Kalman SuperTrend's tabs show only their Scanner sections (HUD-121), and no
-    tab shows a run card until a later run exists."""
+    Every strategy's v1 run is retired (DryRunsV1RemovedTest). Each tab shows a Paper run card
+    first, with the newest run's figures or Not started until one runs, and the separate Scanner
+    paper book card below it (HUD-154)."""
 
     def setUp(self):
         server.reset_dry_run_candles_cache()
@@ -9975,20 +9990,27 @@ class DryRunVersionsTest(unittest.TestCase):
         box = self.box(squeeze_breakout=FOLLOWER_FILES)
         snapshot = self.snapshot(box)
 
-        # The strategy's own paper-run card is retired, so its tab holds the Scanner section alone.
+        # The tab's Paper run card shows the v2 run's own figures, then the separate Scanner card.
         page = server.dry_run_page("squeeze-breakout", snapshot).decode()
-        self.assertEqual(self.own_cards(page), [])
+        own = self.own_cards(page)
+        self.assertEqual(len(own), 1)
+        self.assertIn('data-version="v2"', own[0])
+        own_text = visible_text(own[0])
+        self.assertIn("Paper run \u00b7 Squeeze Breakout", own_text)
+        self.assertIn("Run v2", own_text)
+        self.assertIn("1000PEPE-USDT", own_text)
         self.assertIn("Scanner not started yet", visible_text(page))
+        self.assertLess(page.index('data-style="dry"'), page.index('data-style="scanner"'))
 
         # The Dashboard's Dry runs card shows the v2 run's own figures, never v1's.
         row = server.dry_runs_row(snapshot, now_ms=int(SCANNER_LIVE_READ_AT * 1000))
         squeeze = dry_rows(row)["/dry-runs/squeeze-breakout"]
         self.assertEqual(clean(squeeze["pill"]), "Running")
-        self.assertEqual(clean(squeeze["meta"][0]), "Run v2 \u00b7 1000PEPE-USDT")
+        self.assertEqual(clean(squeeze["meta"][0]), "Paper run \u00b7 Run v2 \u00b7 1000PEPE-USDT")
         # One closed trade at \u2212$3.49: $100.00 start less it leaves a $96.51 paper balance.
         self.assertEqual(
             [clean(cell["text"]) for cell in squeeze["cells"][1:5]],
-            ["\u2212$3.49", "$100.00", "$96.51", "1 of 30 trades"],
+            ["\u2212$3.49", "$100.00", "$96.51", "1 of 30"],
         )
         self.assertEqual(clean(squeeze["meta"][1]), "\u22123.49% of start")
         # The open 1000PEPE long is \u2212$0.38 unrealised at the daily candle's close.
@@ -9996,8 +10018,8 @@ class DryRunVersionsTest(unittest.TestCase):
         self.assertEqual(clean(squeeze["meta"][2]), "unrealised, before fees and funding")
         # No other strategy has a later run here and every v1 is retired, so the totals hold this run alone.
         self.assertIn(
-            "Total paper balance $96.51 \u00b7 Paper P&amp;L \u2212$3.49 "
-            "\u00b7 1 of 30 closed trades \u00b7 1 open position",
+            "Paper runs total</strong> &middot; Paper balance $96.51 &middot; Paper P&amp;L \u2212$3.49 "
+            "&middot; 1 of 30 closed trades &middot; 1 open position &middot; 1 of 5 paper runs read",
             row,
         )
         # The coin is the one its state names, with its own daily candles.
@@ -10005,7 +10027,7 @@ class DryRunVersionsTest(unittest.TestCase):
 
     def test_until_a_v2_run_writes_its_state_no_card_or_row_names_v2(self):
         # A v2 folder with no state.json yet: its code copied in, its runner not started. With
-        # every v1 retired, each tab shows only its Scanner section either way.
+        # every v1 retired, each tab's Paper run card reads Not started and names no version.
         cases = {
             "no v2 folder": self.box(),
             "v2 folder before its first state": self.box(
@@ -10021,11 +10043,16 @@ class DryRunVersionsTest(unittest.TestCase):
                 with self.subTest(case=case, slug=slug):
                     page = server.dry_run_page(slug, snapshot).decode()
                     self.assertNotIn("data-version", page)
-                    self.assertEqual(self.own_cards(page), [])
+                    own = self.own_cards(page)
+                    self.assertEqual(len(own), 1)
+                    self.assertIn("Dry run has not started", visible_text(own[0]))
+                    self.assertNotIn("Run v", visible_text(own[0]))
+                    self.assertIn(f"Paper run \u00b7 {dict(DRY_RUN_TABS)[slug]}", visible_text(own[0]))
                     self.assertEqual(
                         re.findall(r'<article class="card[^"]*" data-style="scanner" id="([^"]+)"', page),
                         ["scanner-none"],
                     )
+                    self.assertLess(page.index('data-style="dry"'), page.index('data-style="scanner"'))
             inspected = [argv[argv.index("container") + 1] for argv in box.calls if "inspect" in argv]
             self.assertFalse([name for name in inspected if name.endswith("-v2")], case)
             self.assertEqual(self.klines.symbols(), ["SOLUSDT"])
@@ -10044,9 +10071,14 @@ class DryRunVersionsTest(unittest.TestCase):
         self.assertNotIn("INIT", kalman_text)
         self.assertNotIn("SOL", kalman_text)
         self.assertEqual(self.klines.symbols(), ["SOLUSDT"])
-        # Its tab shows only the Scanner section, like every retired strategy's.
+        # Its tab's Paper run card names no coin either, and the Scanner card stays separate.
         page = server.dry_run_page("kalman-supertrend", snapshot).decode()
-        self.assertEqual(self.own_cards(page), [])
+        own = self.own_cards(page)
+        self.assertEqual(len(own), 1)
+        self.assertIn('data-version="v2"', own[0])
+        self.assertIn("No coin yet", visible_text(own[0]))
+        self.assertNotIn("INIT", visible_text(own[0]))
+        self.assertNotIn("SOL", visible_text(page))
 
     def test_the_dashboard_row_shows_the_newest_run_on_its_own(self):
         snapshot = self.snapshot(self.box(v1=SQUEEZE_CLOSED_FILES, squeeze_breakout=FOLLOWER_FILES))
@@ -10054,7 +10086,9 @@ class DryRunVersionsTest(unittest.TestCase):
         with_rows = server.dry_runs_row(snapshot, now_ms=now_ms)
         rows = dry_rows(with_rows)
         # v2's own \u2212$3.49 close, start and balance: v1's \u2212$0.24 is not added in.
-        self.assertEqual(clean(rows["/dry-runs/squeeze-breakout"]["meta"][0]), "Run v2 \u00b7 1000PEPE-USDT")
+        self.assertEqual(
+            clean(rows["/dry-runs/squeeze-breakout"]["meta"][0]), "Paper run \u00b7 Run v2 \u00b7 1000PEPE-USDT"
+        )
         self.assertEqual(clean(rows["/dry-runs/squeeze-breakout"]["cells"][1]["text"]), "\u2212$3.49")
         # The other strategies' rows read as they do with no v2 run.
         alone_row = server.dry_runs_row(
@@ -10123,7 +10157,7 @@ class DryRunsV1RemovedTest(unittest.TestCase):
         scanner_pulls = [path for path in box.pulled() if "/scanner/" in path]
         self.assertIn(f"{SCANNER_ROOT_PULLED}/v2/status.json", scanner_pulls)
         self.assertEqual([path for path in scanner_pulls if "/scanner/v1/" in path], [])
-        self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', pages["scanner"]), ["v2"])
+        self.assertEqual(re.findall(r'<span class="chip">Scanner (v\d+)</span>', pages["scanner"]), ["v2"])
         for name, page in pages.items():
             with self.subTest(page=name):
                 self.assertNotIn("scanner-v1", page)
@@ -10179,36 +10213,54 @@ class DryRunsV1RemovedTest(unittest.TestCase):
 
         pages = self.pages(snapshot)
         own = re.compile(r'<article class="card btc-card dry-card".*?</article>', re.S)
-        # No tab shows a run card here: the three the scanner runs never do, and AMD Po3 and
-        # Adaptive Volatility Trend have no later run to show.
+        # Every tab shows one Paper run card: the newest started v2 for Squeeze Breakout and
+        # Kalman SuperTrend, and Not started dashes for the three with no later run, then the
+        # separate Scanner card below it. No v1 record, container or version shows.
         for slug in retired:
             with self.subTest(slug=slug):
-                self.assertEqual(own.findall(pages[slug]), [])
+                cards = own.findall(pages[slug])
+                self.assertEqual(len(cards), 1)
+                own_text = visible_text(cards[0])
+                self.assertIn(f"Paper run \u00b7 {dict(DRY_RUN_TABS)[slug]}", own_text)
+                self.assertLess(
+                    pages[slug].index('data-style="dry"'), pages[slug].index('data-style="scanner"')
+                )
                 self.assertEqual(
                     re.findall(r'<article class="card[^"]*" data-style="scanner" id="([^"]+)"', pages[slug]),
                     ["scanner-none"],
                 )
                 self.assertNotIn(f"config_{slug}_v1.yml", pages[slug])
-                self.assertNotIn('<span class="chip">v1</span>', pages[slug])
+                self.assertNotIn('<span class="chip">Run v1</span>', pages[slug])
+                self.assertNotIn('<span class="chip">Scanner v1</span>', pages[slug])
+                self.assertNotIn('data-version="v1"', pages[slug])
                 self.assertNotRegex(visible_text(pages[slug]), rf"Container hb-{slug}(?!-v2)")
                 self.assertNotIn("SOL-USDT", visible_text(pages[slug]))
+                if slug in ("squeeze-breakout", "kalman-supertrend"):
+                    self.assertIn('data-version="v2"', cards[0])
+                    self.assertIn("Run v2", own_text)
+                    self.assertNotIn("Dry run has not started", own_text)
+                else:
+                    self.assertNotIn("data-version", cards[0])
+                    self.assertIn("Dry run has not started", own_text)
+                    self.assertIn("Not started", own_text)
 
         # The Dashboard's Dry runs card still shows each newest run, v2 over v1, on its own.
         rows = dry_rows(pages["dashboard"])
-        self.assertEqual(clean(rows["/dry-runs/squeeze-breakout"]["meta"][0]), "Run v2 \u00b7 1000PEPE-USDT")
+        self.assertEqual(
+            clean(rows["/dry-runs/squeeze-breakout"]["meta"][0]), "Paper run \u00b7 Run v2 \u00b7 1000PEPE-USDT"
+        )
         self.assertEqual(clean(rows["/dry-runs/squeeze-breakout"]["cells"][1]["text"]), "\u2212$3.49")
-        self.assertIn("Run v2 \u00b7 No coin yet", clean(rows["/dry-runs/kalman-supertrend"]["meta"][0]))
+        self.assertIn("Paper run \u00b7 Run v2 \u00b7 No coin yet", clean(rows["/dry-runs/kalman-supertrend"]["meta"][0]))
         # A strategy with no later run read names no run or coin, and claims no position.
         for slug in ("session-breakout", "amd-po3", "adaptive-volatility-trend"):
             with self.subTest(row=slug):
                 row = rows[f"/dry-runs/{slug}"]
-                self.assertEqual(clean(row["pill"]), "State unknown")
+                self.assertEqual(clean(row["pill"]), "Not started")
                 self.assertEqual(
-                    [clean(cell["text"]) for cell in row["cells"][1:5]],
-                    ["\u2014", "\u2014", "\u2014", "Dry-run file not read"],
+                    [clean(cell["text"]) for cell in row["cells"][1:]],
+                    ["\u2014", "\u2014", "\u2014", "\u2014", "\u2014", "\u2014"],
                 )
-                # The Open position cell's one line, and no run line under the name.
-                self.assertEqual([clean(meta) for meta in row["meta"]], ["Not read"])
+                self.assertEqual([clean(meta) for meta in row["meta"]], [])
 
 
 # HUD-128 captain's ask (Dec 27): real readings from the practice box, pulled read only at
@@ -10596,9 +10648,10 @@ class ScannerV3FollowersTest(unittest.TestCase):
     Squeeze Breakout v3, Kalman SuperTrend v3, AMD Po3 v6 and Adaptive Volatility Trend v2) run in
     paper mode, and the Scanner tab and the five strategy tabs read them and show only the latest
     version. Scanner v2, the v2 follower runs and AMD Po3's and Adaptive Volatility Trend's
-    SOL-only v1 runs are no longer shown, and no record is deleted. A later ask (Dec 28) takes
-    AMD Po3's v6 run card and Adaptive Volatility Trend's v2 run card off their tabs, leaving
-    their Scanner sections alone; their Dashboard rows still name those runs."""
+    SOL-only v1 runs are no longer shown, and no record is deleted. HUD-154 (Dec 29) restores a
+    Paper run figures card for each follower run on its tab, above the separate Scanner paper
+    book card, matching its Dashboard row; AMD Po3's v6 and Adaptive Volatility Trend's v2 cards
+    return."""
 
     def setUp(self):
         server.reset_page_cache()
@@ -10656,7 +10709,7 @@ class ScannerV3FollowersTest(unittest.TestCase):
         snapshot = self.snapshot(self.box())
 
         scanner = server.scanner_page(snapshot).decode()
-        self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', scanner), ["v3"])
+        self.assertEqual(re.findall(r'<span class="chip">Scanner (v\d+)</span>', scanner), ["v3"])
         # v3's 5:02 PM Manila check; its 20 coins hold 8 long and 2 short open cells.
         self.assertIn(
             "State Running Last check Dec 27, 5:02 PM Coins watched 20 Open trades 10 Long vs short 8 long \u00b7 2 short",
@@ -10668,48 +10721,78 @@ class ScannerV3FollowersTest(unittest.TestCase):
         pages = {slug: server.dry_run_page(slug, snapshot).decode() for slug, _name in DRY_RUN_TABS}
         for slug, page in pages.items():
             with self.subTest(tab=slug):
+                own = self.own_cards(page)
+                self.assertEqual(len(own), 1)
+                self.assertIn('data-version="', own[0])
+                self.assertIn(f"Paper run \u00b7 {dict(DRY_RUN_TABS)[slug]}", visible_text(own[0]))
+                self.assertIn('aria-label="Paper run figures"', own[0])
                 self.assertEqual(re.findall(r'data-style="scanner" id="([^"]+)"', page), ["scanner-v3"])
+                self.assertIn("Scanner paper book \u00b7", visible_text(page))
+                self.assertLess(page.index('data-style="dry"'), page.index('data-style="scanner"'))
                 self.assertNotIn("/scanner/v2/", page)
                 self.assertNotIn("switched off in scanner v2", visible_text(page))
                 self.assertNotIn("SOL-USDT", visible_text(page))
                 self.assertNotIn(f"config_{slug}_v1.yml", page)
 
-        # AMD Po3 shows only its Scanner section, with scanner v3's own AMD Po3 trades: $100
-        # start, three closes netting \u2212$0.08 for a $99.92 balance, and two open.
-        self.assertEqual(self.own_cards(pages["amd-po3"]), [])
-        self.assertEqual(re.findall(r'<span class="chip">(v\d+)</span>', pages["amd-po3"]), ["v3"])
-        text = visible_text(pages["amd-po3"])
-        self.assertNotIn("/home/team/hummingbot/amd-po3/data/dry_run/amd-po3/v6", pages["amd-po3"])
-        self.assertNotIn("Container hb-amd-po3-v6", pages["amd-po3"])
-        self.assertNotIn("Paper v6", text)
+        # AMD Po3's restored v6 Paper run card shows its own close (\u2212$0.46, $99.54, 1 of 30),
+        # separate from scanner v3's book for AMD Po3: $100 start, three closes netting \u2212$0.08
+        # for a $99.92 balance, and two open.
+        amd = pages["amd-po3"]
+        amd_own = self.own_cards(amd)[0]
+        self.assertEqual(re.findall(r'<span class="chip">(Run|Scanner) (v\d+)</span>', amd), [
+            ("Run", "v6"), ("Scanner", "v3"),
+        ])
+        self.assertIn("/home/team/hummingbot/amd-po3/data/dry_run/amd-po3/v6", amd_own)
+        self.assertIn("Container hb-amd-po3-v6", visible_text(amd))
+        self.assertIn("HYPE-USDT", visible_text(amd_own))
+        self.assertIn(
+            "Paper run figures \u00b7 AMD Po3 Paper P&L \u2212$0.46 \u22120.46% of start Start capital $100.00 "
+            "Paper money the run started with Paper balance $99.54 Start capital plus closed paper trades "
+            "Closed trades 1 of 30 Closed paper trades so far Open position Long Unrealised not read",
+            section_text(amd_own, "Paper run figures"),
+        )
         self.assertIn(
             "Scanner figures \u00b7 AMD Po3 Paper balance $99.92 Start balance plus its closed trades "
-            "Closed trades 3 of 30 Closed paper trades so far Result \u2212$0.08 Closed trades, after fees and "
-            "funding Open trades 2",
-            section_text(pages["amd-po3"], "Scanner figures"),
+            "Closed trades 3 of 30 Closed paper trades so far Realised P&L \u2212$0.08 Closed trades, after "
+            "fees and funding Open trades 2 +$0.01 unrealised, before fees and funding",
+            section_text(amd, "Scanner figures"),
         )
-        # Adaptive Volatility Trend shows no v2 paper-run card, as asked on Dec 28: only scanner
-        # v3 switches the strategy on with nothing closed.
+        self.assertLess(amd.index("Paper run figures"), amd.index("Scanner figures"))
+
+        # Adaptive Volatility Trend's restored v2 Paper run card has nothing closed and no open
+        # position; scanner v3's book is its own separate card below.
         avt = pages["adaptive-volatility-trend"]
-        self.assertEqual(self.own_cards(avt), [])
-        self.assertNotIn("Paper v2", visible_text(avt))
-        self.assertNotIn("Container hb-adaptive-volatility-trend-v2", visible_text(avt))
-        self.assertEqual(re.findall(r'data-style="scanner" id="([^"]+)"', avt), ["scanner-v3"])
+        avt_own = self.own_cards(avt)[0]
+        avt_text = visible_text(avt_own)
+        self.assertEqual(re.findall(r'<span class="chip">(Run|Scanner) (v\d+)</span>', avt), [
+            ("Run", "v2"), ("Scanner", "v3"),
+        ])
+        self.assertIn("/home/team/hummingbot/adaptive-volatility-trend/data/dry_run/adaptive-volatility-trend/v2", avt)
+        self.assertIn("Container hb-adaptive-volatility-trend-v2", visible_text(avt))
+        self.assertIn("No coin yet", avt_text)
+        self.assertIn(
+            "Paper run figures \u00b7 Adaptive Volatility Trend Paper P&L No closed trade yet No closed trade yet "
+            "Start capital $100.00 Paper money the run started with Paper balance $100.00 Start capital plus "
+            "closed paper trades Closed trades 0 of 30 Closed paper trades so far Open position None "
+            "No open position",
+            section_text(avt_own, "Paper run figures"),
+        )
         self.assertIn(
             "Scanner figures \u00b7 Adaptive Volatility Trend Paper balance $100.00 Start balance; no trade has "
-            "closed yet Closed trades 0 of 30",
+            "closed yet Closed trades 0 of 30 Closed paper trades so far Realised P&L No closed trade yet",
             section_text(avt, "Scanner figures"),
         )
+        self.assertLess(avt.index("Paper run figures"), avt.index("Scanner figures"))
 
         # The Dashboard's Dry runs card names each newest run and its coin; Kalman SuperTrend's
         # code-only v4 folder does not hide its running v3.
         rows = dry_rows(server.dry_runs_row(snapshot, now_ms=int(SCANNER_V3_READ_AT * 1000)))
         expected = {
-            "session-breakout": "Run v3 \u00b7 BNB-USDT",
-            "squeeze-breakout": "Run v3 \u00b7 BNB-USDT",
-            "amd-po3": "Run v6 \u00b7 HYPE-USDT",
-            "adaptive-volatility-trend": "Run v2 \u00b7 No coin yet",
-            "kalman-supertrend": "Run v3 \u00b7 BNB-USDT",
+            "session-breakout": "Paper run \u00b7 Run v3 \u00b7 BNB-USDT",
+            "squeeze-breakout": "Paper run \u00b7 Run v3 \u00b7 BNB-USDT",
+            "amd-po3": "Paper run \u00b7 Run v6 \u00b7 HYPE-USDT",
+            "adaptive-volatility-trend": "Paper run \u00b7 Run v2 \u00b7 No coin yet",
+            "kalman-supertrend": "Paper run \u00b7 Run v3 \u00b7 BNB-USDT",
         }
         for slug, line in expected.items():
             with self.subTest(row=slug):
@@ -10718,8 +10801,67 @@ class ScannerV3FollowersTest(unittest.TestCase):
         # AMD Po3 v6's own close: \u2212$0.46 from a $100.00 start leaves the $99.54 its state holds.
         self.assertEqual(
             [clean(cell["text"]) for cell in rows["/dry-runs/amd-po3"]["cells"][1:5]],
-            ["\u2212$0.46", "$100.00", "$99.54", "1 of 30 trades"],
+            ["\u2212$0.46", "$100.00", "$99.54", "1 of 30"],
         )
+
+    def paper_figures(self, card):
+        markup = card[card.index('aria-label="Paper run figures"'):]
+        markup = markup[:markup.index("</section>")]
+        pairs = {}
+        for dt, dd, sub in re.findall(
+            r'<div><dt>(.*?)</dt><dd>(.*?)</dd><p class="sc-sub">(.*?)</p></div>', markup
+        ):
+            pairs[clean(html.unescape(dt))] = (
+                clean(visible_text(html.unescape(dd))), clean(visible_text(html.unescape(sub)))
+            )
+        return pairs
+
+    def test_home_row_figures_match_each_tabs_paper_run_card_and_scanner_book_stays_separate(self):
+        # HUD-154 owner report (Dec 29): each home row's Paper P&L, Start capital, Paper balance,
+        # Closed trades and Open position must equal the Paper run figures card on its own tab,
+        # while the Scanner paper book below it keeps its own separate figures.
+        snapshot = self.snapshot(self.box())
+        rows = dry_rows(server.dry_runs_row(snapshot, now_ms=int(SCANNER_V3_READ_AT * 1000)))
+        for slug, name in DRY_RUN_TABS:
+            with self.subTest(strategy=slug):
+                page = server.dry_run_page(slug, snapshot).decode()
+                own = self.own_cards(page)
+                self.assertEqual(len(own), 1)
+                figures = self.paper_figures(own[0])
+                self.assertEqual(
+                    list(figures),
+                    ["Paper P&L", "Start capital", "Paper balance", "Closed trades", "Open position"],
+                )
+                row = rows[f"/dry-runs/{slug}"]
+                cells = [clean(cell["text"]) for cell in row["cells"]]
+                metas = [clean(meta) for meta in row["meta"]]
+                for label, cell in zip(
+                    ["Paper P&L", "Start capital", "Paper balance", "Closed trades"], cells[1:5]
+                ):
+                    self.assertEqual(cell, figures[label][0], f"{slug}: {label}")
+                side, side_sub = figures["Open position"]
+                if side == "None":
+                    self.assertEqual(cells[5], "")
+                    self.assertIn("None", metas, slug)
+                else:
+                    self.assertEqual(cells[5], side, slug)
+                    self.assertIn(side_sub, metas, slug)
+                scanner = section_text(page, "Scanner figures")
+                self.assertIn("Scanner paper book \u00b7 " + name, visible_text(page))
+                # The Scanner paper book's card is the second card and its own figures differ
+                # from AMD Po3's paper run figures ($99.92 / \u2212$0.08 / 3 closed vs $99.54 / \u2212$0.46 / 1).
+                if slug == "amd-po3":
+                    self.assertLess(page.index("Paper run figures"), page.index("Scanner figures"))
+                    self.assertIn("$99.92", scanner)
+                    self.assertIn("\u2212$0.08", scanner)
+                    self.assertIn("3 of 30", scanner)
+                    self.assertEqual(figures["Paper balance"][0], "$99.54")
+                    self.assertEqual(figures["Paper P&L"][0], "\u2212$0.46")
+                    self.assertEqual(figures["Closed trades"][0], "1 of 30")
+                    self.assertNotIn("$99.92", " ".join(cells))
+                    self.assertNotIn("3 of 30", " ".join(cells))
+                # The row reads the Paper run card, never the Scanner book's balance or count.
+                self.assertIn(figures["Paper balance"][0], cells[3])
 
     def test_no_older_version_is_read_and_nothing_is_written(self):
         box = self.box()
@@ -10746,6 +10888,93 @@ class ScannerV3FollowersTest(unittest.TestCase):
         kinds = {next((word for word in ("query", "pull", "inspect", "top") if word in argv), " ".join(argv))
                  for argv in box.calls}
         self.assertEqual(kinds, {"query", "pull", "inspect", "top"})
+
+
+class DryRunsOwnerReportTest(unittest.TestCase):
+    """HUD-154 owner report (Dec 29): the five follower rows read from their own run records,
+    with exact record totals of $498.64 balance and \u2212$1.36 Paper P&L while the rounded rows
+    add to $498.62 and \u2212$1.38, so the totals line carries the rounding note. The figures are
+    the report's own rows and raw totals; each state and trade file is in the runners' schema."""
+
+    def setUp(self):
+        server.reset_page_cache()
+        server.reset_dry_run_candles_cache()
+        self.addCleanup(server.reset_page_cache)
+        self.addCleanup(server.reset_dry_run_candles_cache)
+
+    def folder(self, balance, closed, pair, side=None):
+        state = {
+            "state_schema": 1,
+            "balance_start_usdt": "100",
+            "virtual_balance_usdt": balance,
+            "deadline": "2027-01-05T09:00:00Z",
+            "last_processed_ts": "2026-12-29T09:40:00Z",
+            "pair": pair,
+        }
+        if side:
+            state["open_position"] = {"side": side, "entry_price": "1.5", "qty": "2", "pair": pair}
+        trade = {
+            "pair": pair, "entry_price": "1.4", "exit_price": "1.5", "quantity": "1",
+            "net_pnl_usdt": "0", "fees_usdt": "0", "virtual_balance_after_usdt": balance,
+            "entry_ts_utc": "2026-12-28T00:00:00Z", "exit_ts_utc": "2026-12-28T01:00:00Z",
+        }
+        return {
+            "state.json": json.dumps(state).encode(),
+            "trades.jsonl": b"".join((json.dumps(trade) + "\n").encode() for _ in range(closed)),
+        }
+
+    def snapshot(self, box):
+        with mock.patch.object(server.subprocess, "run", side_effect=box), \
+                mock.patch.object(server.urllib.request, "urlopen", side_effect=urllib.error.URLError("no candles")), \
+                mock.patch.object(server.time, "time", return_value=1798537200.0):
+            return server.build_dry_runs()
+
+    def test_totals_show_exact_record_sums_and_note_that_rounded_rows_differ(self):
+        files = {
+            "session-breakout/v3": self.folder("100.7034", 4, "IDOL-USDT"),
+            "squeeze-breakout/v3": self.folder("98.9733", 7, "INIT-USDT"),
+            "amd-po3/v6": self.folder("99.1233", 7, "TAO-USDT", side="SELL"),
+            "adaptive-volatility-trend/v2": self.folder("99.5033", 3, "TAO-USDT"),
+            "kalman-supertrend/v3": self.folder("100.3333", 9, "MOVE-USDT", side="BUY"),
+        }
+        box = FakePracticeBox(files=files, containers=dict(SCANNER_V3_FOLLOWER_CONTAINERS))
+        snapshot = self.snapshot(box)
+        markup = server.dry_runs_row(snapshot, now_ms=int(1798537200.0 * 1000))
+        rows = dry_rows(markup)
+        expected_rows = {
+            "session-breakout": ("Paper run \u00b7 Run v3 \u00b7 IDOL-USDT", "+$0.70", "$100.70", "4 of 30"),
+            "squeeze-breakout": ("Paper run \u00b7 Run v3 \u00b7 INIT-USDT", "\u2212$1.03", "$98.97", "7 of 30"),
+            "amd-po3": ("Paper run \u00b7 Run v6 \u00b7 TAO-USDT", "\u2212$0.88", "$99.12", "7 of 30"),
+            "adaptive-volatility-trend": (
+                "Paper run \u00b7 Run v2 \u00b7 TAO-USDT", "\u2212$0.50", "$99.50", "3 of 30"
+            ),
+            "kalman-supertrend": ("Paper run \u00b7 Run v3 \u00b7 MOVE-USDT", "+$0.33", "$100.33", "9 of 30"),
+        }
+        for slug, (meta, pnl, balance, closed) in expected_rows.items():
+            with self.subTest(row=slug):
+                row = rows[f"/dry-runs/{slug}"]
+                self.assertEqual(clean(row["meta"][0]), meta)
+                self.assertEqual(
+                    [clean(cell["text"]) for cell in row["cells"][1:5]],
+                    [pnl, "$100.00", balance, closed],
+                )
+        self.assertIn(
+            "Paper runs total</strong> &middot; Paper balance $498.64 &middot; Paper P&amp;L \u2212$1.36 "
+            "&middot; 30 of 150 closed trades &middot; 2 open positions &middot; Rounded rows add to $498.62 "
+            "and \u2212$1.38; totals are the exact record sums.",
+            markup,
+        )
+        # The rounded rows themselves are the evidence for the note and still show in the table.
+        rounded_balances = sum(
+            (Decimal("100.70"), Decimal("98.97"), Decimal("99.12"), Decimal("99.50"), Decimal("100.33")),
+            Decimal(0),
+        )
+        rounded_pnl = sum(
+            (Decimal("0.70"), Decimal("-1.03"), Decimal("-0.88"), Decimal("-0.50"), Decimal("0.33")),
+            Decimal(0),
+        )
+        self.assertEqual(rounded_balances, Decimal("498.62"))
+        self.assertEqual(rounded_pnl, Decimal("-1.38"))
 
 
 class FakeServer:
@@ -11015,10 +11244,10 @@ class DashboardRowsTest(unittest.TestCase):
         session = rows["/dry-runs/session-breakout"]
         # Paper balance $99.769 less Start capital $100; the deadline is 6 days 8 hours away.
         self.assertEqual(clean(session["pill"]), "Running")
-        self.assertEqual(clean(session["meta"][0]), "Run v1 \u00b7 SOL-USDT")
+        self.assertEqual(clean(session["meta"][0]), "Paper run \u00b7 Run v1 \u00b7 SOL-USDT")
         self.assertEqual(
             [clean(cell["text"]) for cell in session["cells"][1:]],
-            ["\u2212$0.23", "$100.00", "$99.77", "1 of 30 trades", "", "6d 8h left of 7 days"],
+            ["\u2212$0.23", "$100.00", "$99.77", "1 of 30", "", "6d 8h left of 7 days"],
         )
         self.assertEqual(clean(session["meta"][1]), "\u22120.23% of start")
         self.assertEqual(clean(session["meta"][2]), "None")
@@ -11027,7 +11256,7 @@ class DashboardRowsTest(unittest.TestCase):
         self.assertEqual(clean(squeeze["pill"]), "Data too old")
         self.assertEqual(
             [clean(cell["text"]) for cell in squeeze["cells"][1:]],
-            ["No closed trade yet", "$100.00", "$100.00", "0 of 30 trades", "", "6d 15h left of 7 days"],
+            ["No closed trade yet", "$100.00", "$100.00", "0 of 30", "", "6d 15h left of 7 days"],
         )
         for slug in ("amd-po3", "adaptive-volatility-trend", "kalman-supertrend"):
             with self.subTest(slug=slug):
@@ -11035,11 +11264,12 @@ class DashboardRowsTest(unittest.TestCase):
                 self.assertEqual(clean(row["pill"]), "Not started")
                 self.assertEqual(
                     [clean(cell["text"]) for cell in row["cells"][1:]],
-                    ["\u2014", "\u2014", "\u2014", "0 of 30 trades", "", "\u2014"],
+                    ["\u2014", "\u2014", "\u2014", "\u2014", "\u2014", "\u2014"],
                 )
         # The totals line adds only what the rows read.
         self.assertIn(
-            "Total paper balance $199.77 \u00b7 Paper P&amp;L \u2212$0.23 \u00b7 1 of 150 closed trades", markup
+            "Paper runs total</strong> &middot; Paper balance $199.77 &middot; Paper P&amp;L \u2212$0.23 "
+            "&middot; 1 of 60 closed trades &middot; 2 of 5 paper runs read", markup
         )
 
     def test_dry_run_rows_show_an_open_position_and_a_stopped_or_ended_run(self):
@@ -11051,7 +11281,7 @@ class DashboardRowsTest(unittest.TestCase):
         session = rows["/dry-runs/session-breakout"]
         self.assertEqual(clean(session["pill"]), "Running")
         self.assertEqual(clean(session["cells"][1]["text"]), "No closed trade yet")
-        self.assertEqual(clean(session["cells"][4]["text"]), "0 of 30 trades")
+        self.assertEqual(clean(session["cells"][4]["text"]), "0 of 30")
         # The open long reads its unrealised result at the daily candle's close.
         self.assertEqual(clean(session["cells"][5]["text"]), "Long +$0.09")
         self.assertEqual(clean(session["meta"][1]), "unrealised, before fees and funding")
@@ -11079,7 +11309,7 @@ class DashboardRowsTest(unittest.TestCase):
         self.assertEqual(clean(session["pill"]), "Stopped")
         self.assertEqual(
             [clean(cell["text"]) for cell in session["cells"][1:]],
-            ["\u2212$0.23", "$100.00", "$99.77", "1 of 30 trades", "", "7 days ended"],
+            ["\u2212$0.23", "$100.00", "$99.77", "1 of 30", "", "7 days ended"],
         )
 
     def test_time_left_is_left_out_unless_the_deadline_reads_as_a_7_day_runs(self):
@@ -11098,7 +11328,7 @@ class DashboardRowsTest(unittest.TestCase):
         self.assertEqual(clean(session["pill"]), "Running")
         self.assertEqual(
             [clean(cell["text"]) for cell in session["cells"][1:]],
-            ["\u2212$0.23", "$100.00", "$99.77", "1 of 30 trades", "", "\u2014"],
+            ["\u2212$0.23", "$100.00", "$99.77", "1 of 30", "", "\u2014"],
         )
 
     def test_paper_money_changes_no_other_figure_and_both_rows_sit_below_bots(self):
