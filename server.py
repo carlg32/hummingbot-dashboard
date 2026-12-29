@@ -1021,8 +1021,9 @@ def short_network(network: str) -> str:
 
 
 def account_market(connector: str) -> str:
-    """spot or perps from the connector id; `_perpetual` is perps, everything else is spot."""
-    return "perps" if (connector or "").endswith("_perpetual") else "spot"
+    """spot or perps from the connector id; a dotted alias keeps its base connector's market."""
+    base = (connector or "").split(".", 1)[0]
+    return "perps" if base.endswith("_perpetual") else "spot"
 
 
 def account_chip_parts(connector: str, label: dict) -> list[tuple[str, str]]:
@@ -1061,16 +1062,17 @@ def sub_account_name(label: dict) -> str:
 
 
 def identity_entries(label: dict, sub_name_line: bool = False) -> list[tuple[str, str, str]]:
-    """Email then wallet, each an identity line; wallet carries its valid full address.
+    """Sub-account name, email then wallet, each an identity line; wallet carries its valid full address.
 
-    With sub_name_line, a sub account with no email shows its name where the email would be.
+    With sub_name_line, a sub account shows its sub_name above the email. When sub_name is
+    blank the label name stands in, and an email equal to the sub name is shown once.
     """
     entries: list[tuple[str, str, str]] = []
     email = str(label.get("email") or "").strip()
+    if sub_name_line and (name := sub_account_name(label)) and name != email:
+        entries.append(("name", name, ""))
     if email:
         entries.append(("email", email, ""))
-    elif sub_name_line and (name := sub_account_name(label)):
-        entries.append(("name", name, ""))
     wallet = str(label.get("wallet") or "").strip()
     if wallet:
         address = str(label.get("address") or "").strip()
