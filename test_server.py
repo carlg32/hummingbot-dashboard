@@ -190,6 +190,10 @@ Intents:
   together there, in place of the remembered click-to-reveal; Notes and Tasks pages leave them out
   too. The Dashboard's Start Balance card shows its figure without the Current balance and
   BTC Spot / Spot XEMM lines under it.
+- HUD-151 captain's ask: Accounts values every held asset at a current market price, with the
+  latest bot fill only as a fallback when no market quote exists; P&L and balances use the same
+  BTC market price so Start Balance stays fixed while P&L moves; and each account card shows its
+  real exchange or chain read age and the price source used.
 """
 
 import copy
@@ -3522,6 +3526,7 @@ class RailAndAccountsTest(unittest.TestCase):
                 "valuation": server.value_account_assets(
                     [("USDT", "350.00"), ("SOL", "12.50"), ("BNB", "0.001"), ("WLFI", "100.00")],
                     prices,
+                    {"SOL": server.PRICE_SOURCE_MARKET, "BNB": server.PRICE_SOURCE_MARKET},
                 ),
             },
             {
@@ -3546,9 +3551,12 @@ class RailAndAccountsTest(unittest.TestCase):
         self.assertIn("USDT", legend_text)
         self.assertNotIn("BNB", legend_text)  # under $1 off the legend
         self.assertNotIn("WLFI", legend_text)  # unpriced off the legend
-        # HUD-68: no footer line under the pie (source, age, dust or unpriced notes).
-        self.assertEqual(shell.accounts[0]["note"], "")
-        self.assertNotIn("Reported by the exchanges", html)
+        # HUD-151: the card states the balance read age and the price source, without the
+        # old dust and unpriced footer notes.
+        self.assertEqual(
+            shell.accounts[0]["note"],
+            "Reported by the exchanges · fetch time not recorded · Prices: market quotes",
+        )
         self.assertEqual(shell.accounts[0]["from"], [])
         self.assertNotIn(">From<", html)
         self.assertIn("<svg class=\"pie\"", html)
@@ -3592,6 +3600,215 @@ class RailAndAccountsTest(unittest.TestCase):
         )
         self.assertIn("<path ", multi)
         self.assertNotIn("<script", multi.lower())
+
+
+class BalancePriceSyncTest(unittest.TestCase):
+    """HUD-151 captain's ask: Accounts values every holding at market price with fills only as
+    fallback, P&L and balances share one price snapshot so Start Balance stays fixed, and cards
+    show the real exchange read age and the price source used."""
+
+    def setUp(self):
+        server.BALANCE_CACHE.clear()
+        server.BALANCE_LOCKS.clear()
+        server.BRIDGE_FAIL_UNTIL.clear()
+        server.reset_page_cache()
+        self.addCleanup(server.BALANCE_CACHE.clear)
+        self.addCleanup(server.BALANCE_LOCKS.clear)
+        self.addCleanup(server.BRIDGE_FAIL_UNTIL.clear)
+        self.addCleanup(server.reset_page_cache)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.password = self.folder / "password"
+        self.password.write_text("hunter2\n", encoding="utf-8")
+
+    def build_accounts(self, totals, market=None, fills=None, connectors=None):
+        bridge = FakeBridge(totals=totals, connectors=connectors)
+        market_calls = []
+
+        def fake_api(path):
+            return {
+                "/docker/active-containers": (
+                    200, [{"name": name, "status": "running"} for name in totals]
+                ),
+            }.get(path, (404, None))
+
+        def fake_market(assets):
+            market_calls.append(set(assets))
+            return dict(market or {})
+
+        with mock.patch.object(server, "BRIDGE_PASSWORD", self.password), mock.patch.object(
+            server, "api_get", fake_api
+        ), mock.patch.object(server.subprocess, "run", bridge), mock.patch.object(
+            server, "instance_root", lambda name: None
+        ), mock.patch.object(
+            server, "strategy_note", lambda name: "bot program not started"
+        ), mock.patch.object(
+            server, "refresh_wallet_balances", lambda: None
+        ), mock.patch.object(
+            server, "collect_market_prices", fake_market
+        ), mock.patch.object(
+            server, "collect_fill_prices", lambda names: dict(fills or {})
+        ), mock.patch.object(
+            server, "load_account_labels", lambda: []
+        ):
+            accounts, _note = server.build_accounts()
+        return accounts, market_calls
+
+    def test_market_quote_wins_over_bot_fill_for_the_same_asset(self):
+        accounts, market_calls = self.build_accounts(
+            {"hb1": {"binance": {"BTC": "0.00598", "DYM": "10", "USDT": "100"}}},
+            market={"BTC": Decimal("48808.13"), "DYM": Decimal("2.00")},
+            fills={"BTC": Decimal("49618.73"), "DYM": Decimal("1.50")},
+        )
+        self.assertEqual(market_calls, [{"BTC", "DYM"}])
+        valuation = accounts[0]["valuation"]
+        items = {item["symbol"]: item for item in valuation["slices"] + valuation["dust"]}
+        self.assertEqual(items["BTC"]["unit"], Decimal("48808.13"))
+        self.assertEqual(items["BTC"]["usdt"], Decimal("0.00598") * Decimal("48808.13"))
+        self.assertEqual(items["BTC"]["source"], server.PRICE_SOURCE_MARKET)
+        row = {
+            "btc_live_price": Decimal("48808.13"),
+            "btc_market": {"state": "ok", "candles": [{"close": 49618.73}]},
+        }
+        self.assertEqual(server.btc_market_price(row), Decimal("48808.13"))
+        self.assertEqual(items["DYM"]["unit"], Decimal("2.00"))
+        self.assertEqual(items["DYM"]["usdt"], Decimal("20.00"))
+        self.assertEqual(items["DYM"]["source"], server.PRICE_SOURCE_MARKET)
+        self.assertEqual(
+            valuation["total"],
+            Decimal("100") + Decimal("0.00598") * Decimal("48808.13") + Decimal("20.00"),
+        )
+
+    def test_fill_price_is_used_only_when_no_market_quote_exists(self):
+        accounts, _calls = self.build_accounts(
+            {"hb1": {"binance": {"DYM": "10", "ETH": "2", "USDT": "50", "WLFI": "5"}}},
+            market={"DYM": Decimal("2.00")},
+            fills={"DYM": Decimal("1.50"), "ETH": Decimal("3000")},
+        )
+        valuation = accounts[0]["valuation"]
+        items = {item["symbol"]: item for item in valuation["slices"] + valuation["dust"]}
+        self.assertEqual(items["DYM"]["unit"], Decimal("2.00"))
+        self.assertEqual(items["DYM"]["source"], server.PRICE_SOURCE_MARKET)
+        self.assertEqual(items["ETH"]["unit"], Decimal("3000"))
+        self.assertEqual(items["ETH"]["source"], server.PRICE_SOURCE_FILL)
+        self.assertEqual(valuation["unpriced"], [("WLFI", "5")])
+        self.assertEqual(valuation["total"], Decimal("50") + Decimal("20") + Decimal("6000"))
+        card = parse_shell(server.accounts_page(accounts, "")).accounts[0]
+        self.assertIn(
+            "Prices: market quote for DYM; last fill fallback for ETH", card["note"]
+        )
+
+    def test_account_total_equals_sum_of_valued_holdings(self):
+        accounts, _calls = self.build_accounts(
+            {"hb1": {"binance": {"BTC": "0.00598", "USDT": "350.00"}}},
+            market={"BTC": Decimal("48808.13")},
+            fills={"BTC": Decimal("49618.73")},
+        )
+        valuation = accounts[0]["valuation"]
+        btc = next(item for item in valuation["slices"] if item["symbol"] == "BTC")
+        self.assertEqual(btc["usdt"], Decimal("0.00598") * Decimal("48808.13"))
+        valued = sum(
+            (item["usdt"] for item in valuation["slices"] + valuation["dust"]), Decimal(0)
+        )
+        self.assertEqual(valuation["total"], valued)
+        self.assertEqual(
+            valuation["total"], Decimal("350.00") + Decimal("0.00598") * Decimal("48808.13")
+        )
+        shell = parse_shell(server.accounts_page(accounts, ""))
+        self.assertEqual(shell.total_value, "$641.87")
+        self.assertEqual(shell.accounts[0]["total"], "$641.87USDT equivalent")
+        self.assertIn("BTC 0.00598 $291.87", shell.accounts[0]["legend"])
+
+    def test_start_balance_stays_fixed_when_btc_price_moves_and_pnl_moves(self):
+        tracker = tracker_file()
+        tracker["sums"] = {
+            "trading": 0.0, "leftover": 0.0, "total": 0.0, "held_usd": 0.0,
+            "held_live_usd": 0.0,
+        }
+        inventory = server.parse_inventory(tracker)
+        self.assertIsNotNone(inventory)
+        seen = []
+        for price in (Decimal("48808.13"), Decimal("52000.00")):
+            assets = [("BTC", "0.01787541"), ("USDT", "554.62")]
+            valuation = server.value_account_assets(
+                assets, {"BTC": price}, {"BTC": server.PRICE_SOURCE_MARKET}
+            )
+            accounts = [{
+                "venue": "Binance", "account": "binance", "assets": assets,
+                "unavailable": False, "bots": ["hb6"], "fetched_at": time.monotonic(),
+                "valuation": valuation,
+            }]
+            row = make_row(
+                "hb6", phase="Live Run Test", style="BTC Spot Directional",
+                legs=[("Binance", "binance", "BTC-USDT")], script="btc_manager.yml",
+            )
+            row["balances"] = {
+                "state": "ok",
+                "venues": [{
+                    "venue": "Binance", "account": "binance", "assets": assets,
+                }],
+                "fetched_at": time.monotonic(),
+            }
+            row["btc"] = {
+                "config": {"starting_btc": 0.02979235},
+                "started": BTC_STARTED,
+                "start_price": BTC_START_PRICE,
+                "state": None,
+                "transactions": None,
+            }
+            # A stale candle close differs from the account snapshot's market quote;
+            # Start Balance must still follow the same snapshot on both sides.
+            row["btc_market"] = {
+                "state": "ok",
+                "candles": [{
+                    "ts": 1797984000000, "open": 48033.77, "high": 52100.0,
+                    "low": 46132.61, "close": 51000.0,
+                }],
+            }
+            dash = parse_dashboard(server.page(
+                [row], accounts, built_at=time.monotonic(),
+                inventory=inventory, now=TRACKER_NOW,
+            ))
+            cards = {tile["aria"]: clean(tile["value"]) for tile in dash.dash_tiles}
+            start = Decimal("0.02979235") * BTC_START_PRICE
+            total = Decimal("0.01787541") * price + Decimal("554.62")
+            self.assertEqual(cards["Start balance"], server.money(start))
+            self.assertEqual(cards["Current balances"], server.money(total))
+            self.assertEqual(cards["Current P&L"], server.money(total - start, signed=True))
+            seen.append(cards)
+        self.assertEqual(seen[0]["Start balance"], seen[1]["Start balance"])
+        self.assertNotEqual(seen[0]["Current balances"], seen[1]["Current balances"])
+        self.assertNotEqual(seen[0]["Current P&L"], seen[1]["Current P&L"])
+
+    def test_account_cards_show_exchange_fetch_age_and_price_source(self):
+        server.BALANCE_CACHE["hb1"] = (
+            time.monotonic() - 125,
+            {"binance": {"DYM": "10", "ETH": "2", "USDT": "50"}},
+        )
+        accounts, _calls = self.build_accounts(
+            {"hb1": {"binance": {"DYM": "10", "ETH": "2", "USDT": "50"}}},
+            market={"DYM": Decimal("2.00")},
+            fills={"ETH": Decimal("3000")},
+        )
+        self.assertEqual(accounts[0]["fetched_at"], server.BALANCE_CACHE["hb1"][0])
+        html = server.accounts_page(accounts, "", built_at=time.monotonic()).decode()
+        self.assertIn("Snapshot updated just now", html)
+        card = parse_shell(html).accounts[0]
+        self.assertEqual(
+            card["note"],
+            "Reported by the exchanges · as of 2 min ago · "
+            "Prices: market quote for DYM; last fill fallback for ETH",
+        )
+        self.assertNotIn("cached up to", html)
+        missing_time = server.accounts_page([{
+            "venue": "GRVT", "account": "grvt_perpetual", "assets": [("USDT", "50")],
+            "unavailable": False, "bots": ["hb1"],
+        }], "", built_at=time.monotonic()).decode()
+        self.assertEqual(
+            parse_shell(missing_time).accounts[0]["note"],
+            "Reported by the exchanges · fetch time not recorded · Prices: stablecoins at $1",
+        )
 
 
 ACCOUNT_LABELS_FIXTURE = """\
@@ -4546,6 +4763,7 @@ class AccountLabelsTest(unittest.TestCase):
         self.assertIn("BTC 0.00642 $292.25", vault["legend"])
         self.assertIn("USDT 1250.40 $1,250.40", vault["legend"])
         self.assertEqual(vault["total"], "$1,542.65USDT equivalent")
+        self.assertIn("Prices: market quotes", vault["note"])
         self.assertEqual(shell.total_value, "$1,542.65")
 
     def test_market_prices_fill_gaps_and_never_guess(self):
@@ -4706,6 +4924,9 @@ class ChainWalletBalancesTest(unittest.TestCase):
         self.assertEqual(cold["total"], "$1,250.00USDT equivalent")
         self.assertTrue(cold["has_pie"])
         self.assertEqual([item.split()[0] for item in cold["legend"]], ["ETH", "USDC"])
+        self.assertEqual(
+            cold["note"], "Read from the chain · as of 2h ago · Prices: market quotes"
+        )
         self.assertEqual(cards["Arbitrum wallet"]["note"], "No non-zero balances reported · as of 25 min ago")
         self.assertEqual(cards["SOL wallet"]["note"], "Balances unavailable right now")
         self.assertEqual(cards["KuCoin"]["note"], "No non-zero balances reported")
