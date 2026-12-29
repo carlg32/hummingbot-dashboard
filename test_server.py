@@ -4382,7 +4382,7 @@ class AccountLabelsTest(unittest.TestCase):
             ("hyperliquid", ["metamask"], []),
             ("grvt_perpetual", ["ops@grvt.io", "0xab...ef12 metamask"], [grvt_address]),
             ("derive_perpetual", ["rabby"], []),
-            ("binance", ["test04@hummingbot.org"], []),
+            ("binance", ["test04", "test04@hummingbot.org"], []),
         ]
         legs = [
             ("Lighter", "lighter_perpetual", "BNB-USDC"),
@@ -4428,8 +4428,8 @@ class AccountLabelsTest(unittest.TestCase):
             self.assertNotIn(key_address, html_text)
             self.assertIn('.identity .addr { font-family: ui-monospace', html_text)
 
-    def test_accounts_sub_account_without_email_shows_its_name_in_the_email_line(self):
-        """The ask: on Accounts, an exchange sub account with no email shows its name like an email."""
+    def test_accounts_sub_account_shows_its_name_above_email_or_in_its_place_without_one(self):
+        """On Accounts, a sub account's name sits above its email, and in the email line when none is set."""
         path = self.write_labels(SUB_ACCOUNT_NAME_FIXTURE)
         with mock.patch.object(server, "ACCOUNT_LABELS_PATH", path):
             labels = server.load_account_labels()
@@ -4447,11 +4447,139 @@ class AccountLabelsTest(unittest.TestCase):
         self.assertEqual(
             {account: (card["chips"], card["identity_lines"]) for account, card in cards.items()},
             {
-                "binance": (["spot", "sub", "test"], ["test04@hummingbot.org"]),
+                "binance": (["spot", "sub", "test"], ["test04", "test04@hummingbot.org"]),
                 "binance_perpetual": (["perps", "sub", "test"], ["test04"]),
                 "kucoin_spot_2": (["spot", "sub", "test"], ["kucoin-sub-hbfund1"]),
                 "kucoin": (["spot", "main", "prod"], []),
             },
+        )
+
+    def test_accounts_show_okx_sub_names_above_email_and_dotted_perps_under_perps(self):
+        labels_text = """\
+schema: 1
+updated_utc: '2026-12-29T13:00:00Z'
+accounts:
+- id: okx-sub-hbot1
+  name: okx-sub-hbot1
+  connector: okx
+  email: operations@hummingbot.org
+  acct_type: sub
+  sub_name: okx-sub-hbot1
+  purpose: bot
+  fund_type: test
+  wallet: ''
+  address: ''
+  network: ''
+  note: ''
+  secret_file: okx.yml
+  bots: hb1,hb2,hb3
+  default: true
+- id: okx_sub_okxhbot03
+  name: okx_sub_okxhbot03
+  connector: okx.okxhbot03
+  email: operations@hummingbot.org
+  acct_type: sub
+  sub_name: okx_sub_okxhbot03
+  purpose: bot
+  fund_type: test
+  wallet: ''
+  address: ''
+  network: ''
+  note: ''
+  secret_file: okx.okxhbot03.yml
+  bots: hb1,hb2,hb3
+  default: false
+- id: okx-sub-hbot2
+  name: okx-sub-hbot2
+  connector: okx_perpetual
+  email: operations@hummingbot.org
+  acct_type: sub
+  sub_name: okx-sub-hbot2
+  purpose: bot
+  fund_type: test
+  wallet: ''
+  address: ''
+  network: ''
+  note: ''
+  secret_file: okx_perpetual.yml
+  bots: main,hb4,hb5
+  default: true
+- id: okx_sub_okxhbot04
+  name: okx_sub_okxhbot04
+  connector: okx_perpetual.okxhbot04
+  email: operations@hummingbot.org
+  acct_type: sub
+  sub_name: okx_sub_okxhbot04
+  purpose: bot
+  fund_type: test
+  wallet: ''
+  address: ''
+  network: ''
+  note: ''
+  secret_file: okx_perpetual.okxhbot04.yml
+  bots: main,hb4,hb5
+  default: false
+"""
+        path = self.write_labels(labels_text)
+        with mock.patch.object(server, "ACCOUNT_LABELS_PATH", path):
+            labels = server.load_account_labels()
+        rows = [
+            {
+                "venue": "Okx",
+                "account": account,
+                "assets": [("USDT", "100")],
+                "unavailable": False,
+                "bots": ["hb1"],
+            }
+            for account in ("okx", "okx.okxhbot03", "okx_perpetual", "okx_perpetual.okxhbot04")
+        ]
+        parsed = parse_labels(server.accounts_page(server.apply_account_labels(rows, labels), ""))
+        self.assertEqual(
+            [(section["purpose"], section["title"], section["accounts"]) for section in parsed.sections],
+            [
+                ("spot", "Spot", ["okx", "okx.okxhbot03"]),
+                ("perps", "Perps", ["okx_perpetual", "okx_perpetual.okxhbot04"]),
+            ],
+        )
+        cards = {card["account"]: card for card in parsed.accounts}
+        self.assertEqual(
+            {account: (card["chips"], card["identity_lines"]) for account, card in cards.items()},
+            {
+                "okx": (["spot", "sub", "test"], ["okx-sub-hbot1", "operations@hummingbot.org"]),
+                "okx.okxhbot03": (["spot", "sub", "test"], ["okx_sub_okxhbot03", "operations@hummingbot.org"]),
+                "okx_perpetual": (["perps", "sub", "test"], ["okx-sub-hbot2", "operations@hummingbot.org"]),
+                "okx_perpetual.okxhbot04": (["perps", "sub", "test"], ["okx_sub_okxhbot04", "operations@hummingbot.org"]),
+            },
+        )
+        self.assertEqual(server.account_market("okx.okxhbot03"), "spot")
+        self.assertEqual(server.account_market("okx_perpetual.okxhbot04"), "perps")
+
+    def test_accounts_sub_name_fallback_dedupe_and_main_account(self):
+        base = {
+            "email": "ops@example.org",
+            "acct_type": "sub",
+            "purpose": "bot",
+            "fund_type": "test",
+        }
+        self.assertEqual(
+            server.identity_entries(dict(base, name="label-name", sub_name=""), sub_name_line=True),
+            [("name", "label-name", ""), ("email", "ops@example.org", "")],
+        )
+        self.assertEqual(
+            server.identity_entries(dict(base, name="same", sub_name="same", email="same"), sub_name_line=True),
+            [("email", "same", "")],
+        )
+        self.assertEqual(
+            server.identity_entries(dict(base, name="label-name", sub_name="ops@example.org"), sub_name_line=True),
+            [("email", "ops@example.org", "")],
+        )
+        self.assertEqual(
+            server.identity_entries(dict(base, name="main-name", acct_type="main", sub_name=""), sub_name_line=True),
+            [("email", "ops@example.org", "")],
+        )
+        self.assertEqual(
+            server.identity_entries(dict(base, name="label-name", sub_name="sub-name"), sub_name_line=False),
+            [("email", "ops@example.org", "")],
         )
 
     def test_dashboard_labeled_venues_replace_raw_ids_with_chips_and_identity(self):
@@ -4549,9 +4677,9 @@ class AccountLabelsTest(unittest.TestCase):
         )
         self.assertEqual(parsed.sections[2]["accounts"], ["kucoin"])
         cards = {card["account"]: card for card in parsed.accounts}
-        self.assertEqual((cards["binance"]["title"], cards["binance"]["chips"], cards["binance"]["identity"]), ("Binance", ["spot", "sub", "test"], "test04@hummingbot.org"))
+        self.assertEqual((cards["binance"]["title"], cards["binance"]["chips"], cards["binance"]["identity"]), ("Binance", ["spot", "sub", "test"], "test04\ntest04@hummingbot.org"))
         self.assertEqual(cards["binance"]["section"], "spot")
-        self.assertEqual((cards["binance_perpetual"]["chips"], cards["binance_perpetual"]["identity"]), (["perps", "sub", "test"], "test04@hummingbot.org"))
+        self.assertEqual((cards["binance_perpetual"]["chips"], cards["binance_perpetual"]["identity"]), (["perps", "sub", "test"], "test04\ntest04@hummingbot.org"))
         self.assertEqual(cards["binance_perpetual"]["section"], "perps")
         self.assertEqual((cards["lighter_perpetual"]["title"], cards["lighter_perpetual"]["chips"], cards["lighter_perpetual"]["identity"]), ("Lighter", ["perps", "main", "test", "eth"], "metamask"))
         self.assertEqual((cards["grvt_perpetual"]["chips"], cards["grvt_perpetual"]["code"]), ([], "grvt_perpetual"))
