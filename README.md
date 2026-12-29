@@ -106,7 +106,7 @@ The table has the columns Run, Date, Net P&L, Pair, Venues and Volume. It reads 
 
 ## Spot XEMM Scanner
 
-The Spot XEMM scanner is a separate program on the host that compares public spot prices for the same coin on two exchanges and rewrites `corridors.json` in its own folder after each check, about every 2 minutes. The page reads only that file (`SPOT_SCANNER_FILE` near the top of `server.py`) on each visit, and nothing else in the folder; the folder's own README explains each value. It writes nothing, and it does not start, stop or change the scanner. It is a different scanner from the Dry Runs one, with its own file, functions and styles.
+The Spot XEMM scanner is a separate program on the host that compares public spot prices for the same coin on two exchanges and rewrites `corridors.json` in its own folder after each check, about every 2 minutes. The page reads only that file (`SPOT_SCANNER_FILE` near the top of `server.py`) on each visit, and nothing else in the folder; the folder's own README explains each value. It writes nothing, and it does not start, stop or change the scanner. It is a different scanner from the Dry Runs one. Its page shares one corridor-scanner shell with the Perps XEMM scanner page, keeping only each scanner's fields, columns and reason wording.
 
 The Scanner chip on `/spot-xemm` opens the page below; the chip shows no state, so Running or Data too old shows only on the page.
 

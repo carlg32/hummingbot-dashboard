@@ -7920,9 +7920,9 @@ def spot_scanner_route(item: object) -> dict | None:
     }
 
 
-def parse_spot_scanner(body: object) -> dict | None:
-    """corridors.json's check time, required edge, counts and routes; None without the check
-    time, the required edge or the list of routes."""
+def corridor_scan_fields(body: object, parse_route) -> tuple[dict, dict] | None:
+    """The fields both corridor scanners share from corridors.json, plus the raw stats;
+    None without the scan time, the required edge or the list of routes."""
     if not isinstance(body, dict):
         return None
     settings = body.get("settings") if isinstance(body.get("settings"), dict) else {}
@@ -7940,8 +7940,15 @@ def parse_spot_scanner(body: object) -> dict | None:
         "coins": spot_scanner_count(stats.get("assets_on_2plus_venues")),
         "screened": spot_scanner_count(stats.get("corridors_screened")),
         "measured": spot_scanner_count(stats.get("measured")),
-        "routes": [route for route in map(spot_scanner_route, corridors) if route is not None],
-    }
+        "routes": [route for route in map(parse_route, corridors) if route is not None],
+    }, stats
+
+
+def parse_spot_scanner(body: object) -> dict | None:
+    """corridors.json's check time, required edge, counts and routes; None without the check
+    time, the required edge or the list of routes."""
+    fields = corridor_scan_fields(body, spot_scanner_route)
+    return fields[0] if fields is not None else None
 
 
 def read_corridors(path: Path, limit: int, name: str) -> dict:
@@ -7964,19 +7971,24 @@ def read_corridors(path: Path, limit: int, name: str) -> dict:
     return {"state": "read", "body": body}
 
 
-def load_spot_scanner() -> dict:
-    """The scanner's latest corridors.json, or {"state": <why not>} for the page to say in words."""
-    read = read_corridors(SPOT_SCANNER_FILE, SPOT_SCANNER_MAX_BYTES, "spot scanner")
+def load_corridor_scanner(path: Path, limit: int, name: str, parse) -> dict:
+    """A scanner's latest corridors.json parsed, or {"state": <why not>} for the page to say in words."""
+    read = read_corridors(path, limit, name)
     if read["state"] != "read":
         return read
-    return parse_spot_scanner(read["body"]) or {"state": "shape"}
+    return parse(read["body"]) or {"state": "shape"}
 
 
-def spot_scanner_summary(scan: dict, now: datetime) -> dict:
+def load_spot_scanner() -> dict:
+    """The scanner's latest corridors.json, or {"state": <why not>} for the page to say in words."""
+    return load_corridor_scanner(SPOT_SCANNER_FILE, SPOT_SCANNER_MAX_BYTES, "spot scanner", parse_spot_scanner)
+
+
+def corridor_summary(scan: dict, now: datetime, stale_s: int) -> dict:
     age = (now - scan["asof"]).total_seconds()
     leads = [route for route in scan["routes"] if route["lead"]]
     return {
-        "old": age > SPOT_SCANNER_STALE_S,
+        "late": age > stale_s,
         "age": format_age(age),
         "when": manila_time(int(scan["asof"].timestamp() * 1000)),
         "leads": leads,
@@ -8055,56 +8067,100 @@ def scanner_limit(value: str, unit: str) -> str:
     return f"${amount}" if unit == "usd" else f"{amount} bp"
 
 
-def spot_scanner_status(scan: dict, summary: dict) -> str:
-    state = '<dd class="bad">Data too old</dd>' if summary["old"] else '<dd class="ok">Running</dd>'
+def corridor_status(
+    summary: dict, state_bad: str, time_label: str, tiles: tuple, message: str, key: str,
+) -> str:
+    """The scanner status section: state and last check, the scanner's own tiles, its stale
+    message when late, and its key paragraph."""
+    state = f'<dd class="bad">{state_bad}</dd>' if summary["late"] else '<dd class="ok">Running</dd>'
     day, _sep, clock = summary["when"].partition(", ")
-    tiles = (
+    last = f"<dd>{html.escape(clock)}<small>{html.escape(day)}, {html.escape(summary['age'])}</small></dd>"
+    cells = (
         ("State", state),
-        ("Last check", f"<dd>{html.escape(clock)}<small>{html.escape(day)}, {html.escape(summary['age'])}</small></dd>"),
-        ("Coins compared", f"<dd>{spot_count(scan['coins'])}<small>on two or more exchanges</small></dd>"),
-        ("Routes screened", f"<dd>{spot_count(scan['screened'])}<small>on price alone</small></dd>"),
-        ("Routes measured", f"<dd>{spot_count(scan['measured'])}<small>against the order books</small></dd>"),
+        (time_label, last),
+        *tiles,
         ("Pass every rule", f"<dd>{len(summary['leads'])}</dd>"),
         ("Clear the required edge", f"<dd>{summary['clearing']}<small>and pass every rule</small></dd>"),
     )
-    stats = "".join(f"<div><dt>{label}</dt>{value}</div>" for label, value in tiles)
-    old = ""
-    if summary["old"]:
-        old = (
-            f'<p class="sx-msg">Data too old: the last check was {html.escape(summary["age"])}, more than '
-            f"{SPOT_SCANNER_STALE_S // 60} minutes. The scanner writes about every 2 minutes, so it may "
-            "have stopped. Everything below is from that check.</p>"
-        )
-    clip = f" for a {money(Decimal(str(scan['clip'])))} order" if scan["clip"] else ""
+    stats = "".join(f"<div><dt>{label}</dt>{value}</div>" for label, value in cells)
+    notice = f'<p class="sx-msg">{message}</p>' if message else ""
     return (
         '<section class="sx-part" aria-label="Scanner status"><h2>Status</h2>'
-        f'<dl class="sx-stats">{stats}</dl>{old}'
-        '<p class="sx-key">Edges are in bp (basis points): 100 bp = 1%. The required edge, '
-        f"{html.escape(spot_required(scan['required']))}, comes from the scanner's own settings. "
-        "A route is one coin bought or sold on a maker exchange and hedged on another; edge after "
-        f"fees is the price gap left after both exchanges' fees{html.escape(clip)}. Clearing the required edge "
-        "is only the first test: before a bot starts, Spot XEMM also needs at least a 25% chance that the price "
-        "swings back so the coins return, which this page does not check.</p></section>"
+        f'<dl class="sx-stats">{stats}</dl>{notice}'
+        f'<p class="sx-key">{key}</p></section>'
     )
 
 
-def spot_scanner_head(columns: tuple) -> str:
+def scanner_head(columns: tuple) -> str:
     cells = []
     for label, css in columns:
-        numeric = ' class="num"' if css == "num" else ""
+        numeric = ' class="num"' if "num" in css.split() else ""
         cells.append(f'<th scope="col"{numeric}>{html.escape(label)}</th>')
     return "".join(cells)
 
 
-def spot_scanner_lead_row(route: dict, required: float) -> str:
-    if route["clears"]:
-        mark, clears = '<span class="sx-mark yes">Clears</span>', "yes"
-    else:
-        mark, clears = '<span class="sx-mark no">Does not clear</span>', "no"
+def corridor_clears(route: dict, required: float) -> str:
+    """A route's clears mark beside how far its edge sits above or below the required edge."""
+    mark = '<span class="sx-mark yes">Clears</span>' if route["clears"] else '<span class="sx-mark no">Does not clear</span>'
     gap = "—"
     if route["edge"] is not None:
         distance = route["edge"] - required
         gap = f"{abs(distance):,.1f} bp {'above' if distance >= 0 else 'below'}"
+    return f"{mark} <span>{html.escape(gap)}</span>"
+
+
+def corridor_lead_row(route: dict, columns: tuple, cells: tuple[str, ...], volume_tone: str = "") -> str:
+    """A route row that passes every rule: its coin, then one cell per column after the coin."""
+    clears = "yes" if route["clears"] else "no"
+    out = [f'<tr data-clears="{clears}"><th scope="row" class="sx-coin">{html.escape(route["coin"])}</th>']
+    for (label, css), body in zip(columns[1:], cells):
+        if css == "sx-vc":
+            css = f"sx-vc {volume_tone}"
+        out.append(f'<td class="{css}" data-label="{html.escape(label)}">{body}</td>')
+    return "".join(out) + "</tr>"
+
+
+def corridor_failed_row(route: dict, columns: tuple, reasons: list[str]) -> str:
+    """A failed route's row: its coin, side, route and edge, then its plain-word reasons."""
+    reasons = list(dict.fromkeys(reasons)) or ["The scanner's file gives no reason"]
+    cells = (
+        html.escape(SPOT_SCANNER_SIDES.get(route["side"], "—")),
+        html.escape(f"{route['maker']} → {route['hedge']}"),
+        html.escape(spot_bp(route["edge"])),
+        '<ul class="sx-why">' + "".join(f"<li>{html.escape(reason)}</li>" for reason in reasons) + "</ul>",
+    )
+    out = [f'<tr><th scope="row" class="sx-coin">{html.escape(route["coin"])}</th>']
+    for (label, css), body in zip(columns[1:], cells):
+        out.append(f'<td class="{css}" data-label="{html.escape(label)}">{body}</td>')
+    return "".join(out) + "</tr>"
+
+
+def spot_scanner_status(scan: dict, summary: dict) -> str:
+    tiles = (
+        ("Coins compared", f"<dd>{spot_count(scan['coins'])}<small>on two or more exchanges</small></dd>"),
+        ("Routes screened", f"<dd>{spot_count(scan['screened'])}<small>on price alone</small></dd>"),
+        ("Routes measured", f"<dd>{spot_count(scan['measured'])}<small>against the order books</small></dd>"),
+    )
+    message = ""
+    if summary["late"]:
+        message = (
+            f'Data too old: the last check was {html.escape(summary["age"])}, more than '
+            f"{SPOT_SCANNER_STALE_S // 60} minutes. The scanner writes about every 2 minutes, so it may "
+            "have stopped. Everything below is from that check."
+        )
+    clip = f" for a {money(Decimal(str(scan['clip'])))} order" if scan["clip"] else ""
+    key = (
+        'Edges are in bp (basis points): 100 bp = 1%. The required edge, '
+        f"{html.escape(spot_required(scan['required']))}, comes from the scanner's own settings. "
+        "A route is one coin bought or sold on a maker exchange and hedged on another; edge after "
+        f"fees is the price gap left after both exchanges' fees{html.escape(clip)}. Clearing the required edge "
+        "is only the first test: before a bot starts, Spot XEMM also needs at least a 25% chance that the price "
+        "swings back so the coins return, which this page does not check."
+    )
+    return corridor_status(summary, "Data too old", "Last check", tiles, message, key)
+
+
+def spot_scanner_lead_row(route: dict, required: float) -> str:
     capacity = "—"
     if route["capacity"] is not None:
         capacity = f"${route['capacity']:,.0f}{'+' if route['capacity_open'] else ''}"
@@ -8114,39 +8170,23 @@ def spot_scanner_lead_row(route: dict, required: float) -> str:
     check, tone = SPOT_SCANNER_VOLUME_CHECKS.get(
         route["volume_check"], (spot_scanner_words(route["volume_check"]) or "—", "none")
     )
-    texts = (
-        SPOT_SCANNER_SIDES.get(route["side"], "—"),
-        f"{route['maker']} → {route['hedge']}",
-        spot_bp(route["edge"]),
-        None,
-        capacity,
-        spot_bp(route["spread"]),
-        spot_usd(route["volume"]),
-        hours,
-        check,
-    )
-    out = [f'<tr data-clears="{clears}"><th scope="row" class="sx-coin">{html.escape(route["coin"])}</th>']
-    for (label, css), text in zip(SPOT_SCANNER_COLUMNS[1:], texts):
-        if css == "sx-vc":
-            css = f"sx-vc {tone}"
-        body = f"{mark} <span>{html.escape(gap)}</span>" if text is None else html.escape(text)
-        out.append(f'<td class="{css}" data-label="{html.escape(label)}">{body}</td>')
-    return "".join(out) + "</tr>"
-
-
-def spot_scanner_failed_row(route: dict) -> str:
-    reasons = [spot_scanner_reason(blocker, route) for blocker in route["blockers"]]
-    reasons = list(dict.fromkeys(reasons)) or ["The scanner's file gives no reason"]
-    texts = (
+    cells = (
         html.escape(SPOT_SCANNER_SIDES.get(route["side"], "—")),
         html.escape(f"{route['maker']} → {route['hedge']}"),
         html.escape(spot_bp(route["edge"])),
-        '<ul class="sx-why">' + "".join(f"<li>{html.escape(reason)}</li>" for reason in reasons) + "</ul>",
+        corridor_clears(route, required),
+        html.escape(capacity),
+        html.escape(spot_bp(route["spread"])),
+        html.escape(spot_usd(route["volume"])),
+        html.escape(hours),
+        html.escape(check),
     )
-    out = [f'<tr><th scope="row" class="sx-coin">{html.escape(route["coin"])}</th>']
-    for (label, css), body in zip(SPOT_SCANNER_FAILED_COLUMNS[1:], texts):
-        out.append(f'<td class="{css}" data-label="{html.escape(label)}">{body}</td>')
-    return "".join(out) + "</tr>"
+    return corridor_lead_row(route, SPOT_SCANNER_COLUMNS, cells, tone)
+
+
+def spot_scanner_failed_row(route: dict, _clip: float | None = None) -> str:
+    reasons = [spot_scanner_reason(blocker, route) for blocker in route["blockers"]]
+    return corridor_failed_row(route, SPOT_SCANNER_FAILED_COLUMNS, reasons)
 
 
 def spot_scanner_by_edge(routes: list[dict]) -> list[dict]:
@@ -8168,33 +8208,32 @@ SPOT_SCANNER_NOTES = (
 )
 
 
-def spot_scanner_body(scan: dict, now: datetime | None = None) -> str:
+def corridor_scanner_body(scan: dict, now: datetime | None, page: dict) -> str:
     """Status, the routes that pass every rule, the measured routes that did not, and why."""
     head = (
-        f'<header class="head"><div><h1>{SPOT_SCANNER_NAME}</h1>'
-        "<p>Read only. The Spot XEMM scanner's latest check of price gaps for the same coin on two "
-        f"exchanges. This page cannot trade. It refreshes every {SPOT_SCANNER_REFRESH_S // 60} minutes.</p>"
-        '<p class="acct"><a href="/spot-xemm">&lsaquo; Back to Spot XEMM</a></p></div></header>'
+        f'<header class="head"><div><h1>{page["name"]}</h1>'
+        f"{page['description']}"
+        f'<p class="acct"><a href="{page["back_path"]}">&lsaquo; Back to {page["back_label"]}</a></p></div></header>'
     )
     if scan.get("state") != "ok":
-        return head + f'<p class="empty-type">{html.escape(SPOT_SCANNER_PROBLEMS[scan["state"]])}</p>'
-    summary = spot_scanner_summary(scan, now or spot_scanner_clock())
+        return head + f'<p class="empty-type">{html.escape(page["problems"][scan["state"]])}</p>'
+    summary = corridor_summary(scan, now or spot_scanner_clock(), page["stale_s"])
     leads = spot_scanner_by_edge(summary["leads"])
     failed = spot_scanner_by_edge([route for route in scan["routes"] if not route["lead"]])
     if leads:
-        rows = "".join(spot_scanner_lead_row(route, scan["required"]) for route in leads)
+        rows = "".join(page["lead_row"](route, scan["required"]) for route in leads)
         notes = (
-            f"Vs required edge: Clears means the edge after fees reaches {spot_required(scan['required'])}.",
-            *SPOT_SCANNER_NOTES,
+            page["lead_note"].format(spot_required(scan["required"])),
+            *page["notes"],
         )
         table = (
             '<div class="sx-scroll" tabindex="0" role="region" aria-label="Table of routes that pass every rule">'
-            f'<table class="sx-table sx-leads"><thead><tr>{spot_scanner_head(SPOT_SCANNER_COLUMNS)}</tr></thead>'
+            f'<table class="sx-table sx-leads"><thead><tr>{scanner_head(page["columns"])}</tr></thead>'
             f"<tbody>{rows}</tbody></table></div>"
             '<ul class="sx-notes">' + "".join(f"<li>{html.escape(note)}</li>" for note in notes) + "</ul>"
         )
     else:
-        table = '<p class="sx-key">No route passes every rule at this check.</p>'
+        table = f'<p class="sx-key">{page["empty"]}</p>'
     noun = "route" if len(leads) == 1 else "routes"
     lead_part = (
         '<section class="sx-part" aria-label="Routes that pass every rule">'
@@ -8203,29 +8242,29 @@ def spot_scanner_body(scan: dict, now: datetime | None = None) -> str:
     )
     failed_part = ""
     if failed:
-        rows = "".join(spot_scanner_failed_row(route) for route in failed)
+        rows = "".join(page["failed_row"](route, scan["clip"]) for route in failed)
         failed_part = (
-            '<section class="sx-part" aria-label="Measured but did not pass"><details class="sx-failed">'
-            f"<summary>Measured but did not pass: {len(failed)}</summary>"
+            f'<section class="sx-part" aria-label="{page["failed_aria"]}"><details class="sx-failed">'
+            f'<summary>{page["failed_title"]}: {len(failed)}</summary>'
             '<p class="sx-key">The scanner measured these routes against the order books, and each failed '
             "at least one rule.</p>"
-            f'<table class="sx-table sx-fails"><thead><tr>{spot_scanner_head(SPOT_SCANNER_FAILED_COLUMNS)}</tr>'
+            f'<table class="sx-table sx-fails"><thead><tr>{scanner_head(SPOT_SCANNER_FAILED_COLUMNS)}</tr>'
             f"</thead><tbody>{rows}</tbody></table></details></section>"
         )
     return (
-        head + spot_scanner_status(scan, summary) + lead_part + failed_part
-        + f'<p class="sx-foot">{html.escape(SPOT_SCANNER_LINE)}</p>'
+        head + page["status"](scan, summary) + lead_part + failed_part
+        + f'<p class="sx-foot">{html.escape(page["line"])}</p>'
     )
 
 
-def spot_scanner_page(scan: dict, now: datetime | None = None) -> bytes:
+def corridor_scanner_page(scan: dict, now: datetime | None, page: dict) -> bytes:
     return document(
-        f"{SPOT_SCANNER_NAME} · Hummingbot",
+        f'{page["name"]} · Hummingbot',
         "bots",
-        spot_scanner_body(scan, now),
-        tabs=type_tabs("spot-xemm"),
-        extra_css=SPOT_SCANNER_CSS,
-        refresh_s=SPOT_SCANNER_REFRESH_S,
+        corridor_scanner_body(scan, now, page),
+        tabs=type_tabs(page["tab"]),
+        extra_css=page["css"],
+        refresh_s=page["refresh_s"],
     )
 
 
@@ -8352,98 +8391,51 @@ def scanner_names(value: object) -> set[str]:
 def parse_perp_scanner(body: object) -> dict | None:
     """corridors.json's scan time, required edge, counts and routes; None without the scan
     time, the required edge or the list of routes."""
-    if not isinstance(body, dict):
+    fields = corridor_scan_fields(body, perp_scanner_route)
+    if fields is None:
         return None
-    settings = body.get("settings") if isinstance(body.get("settings"), dict) else {}
-    stats = body.get("stats") if isinstance(body.get("stats"), dict) else {}
-    asof = spot_scanner_time(body.get("asof"))
-    required = spot_scanner_number(settings.get("required_edge_bps"))
-    corridors = body.get("corridors")
-    if asof is None or required is None or not isinstance(corridors, list):
-        return None
-    routes = [route for route in map(perp_scanner_route, corridors) if route is not None]
-    for route in routes:
+    scan, stats = fields
+    for route in scan["routes"]:
         # The file's own strategy_ready uses the same rule; the page applies the settings value
         # it shows, so the table and the stated requirement always agree.
-        route["clears"] = route["edge"] is not None and route["edge"] >= required
+        route["clears"] = route["edge"] is not None and route["edge"] >= scan["required"]
     # venues_ok also lists exchanges whose quote feed refused anonymous reads (auth_blocked).
     answered = scanner_names(stats.get("venues_ok"))
     blocked = scanner_names(stats.get("venues_auth_blocked"))
     listed = answered | scanner_names(stats.get("venues_failed"))
-    return {
-        "state": "ok",
-        "asof": asof,
-        "required": required,
-        "clip": spot_scanner_number(settings.get("clip_usd")),
-        "coins": spot_scanner_count(stats.get("assets_on_2plus_venues")),
-        "screened": spot_scanner_count(stats.get("corridors_screened")),
-        "measured": spot_scanner_count(stats.get("measured")),
-        "exchanges": len(answered - blocked) if answered else None,
-        "listed": len(listed) if listed else None,
-        "routes": routes,
-    }
+    scan["exchanges"] = len(answered - blocked) if answered else None
+    scan["listed"] = len(listed) if listed else None
+    return scan
 
 
 def load_perp_scanner() -> dict:
     """The perp scanner's latest corridors.json, or {"state": <why not>} for the page to say in words."""
-    read = read_corridors(PERP_SCANNER_FILE, PERP_SCANNER_MAX_BYTES, "perp scanner")
-    if read["state"] != "read":
-        return read
-    return parse_perp_scanner(read["body"]) or {"state": "shape"}
-
-
-def perp_scanner_summary(scan: dict, now: datetime) -> dict:
-    age = (now - scan["asof"]).total_seconds()
-    leads = [route for route in scan["routes"] if route["lead"]]
-    return {
-        "late": age > PERP_SCANNER_STALE_S,
-        "age": format_age(age),
-        "when": manila_time(int(scan["asof"].timestamp() * 1000)),
-        "leads": leads,
-        "clearing": sum(1 for route in leads if route["clears"]),
-    }
+    return load_corridor_scanner(PERP_SCANNER_FILE, PERP_SCANNER_MAX_BYTES, "perp scanner", parse_perp_scanner)
 
 
 def perp_scanner_status(scan: dict, summary: dict) -> str:
-    late = summary["late"]
-    state = f'<dd class="bad">{PERP_SCANNER_LATE}</dd>' if late else '<dd class="ok">Running</dd>'
-    day, _sep, clock = summary["when"].partition(", ")
     listed = f"of {scan['listed']} gave prices" if scan["listed"] else "gave prices"
     tiles = (
-        ("State", state),
-        ("Last scan", f"<dd>{html.escape(clock)}<small>{html.escape(day)}, {html.escape(summary['age'])}</small></dd>"),
         ("Coins", f"<dd>{spot_count(scan['coins'])}<small>on two or more exchanges</small></dd>"),
         ("Exchanges", f"<dd>{spot_count(scan['exchanges'])}<small>{html.escape(listed)}</small></dd>"),
         ("Routes screened", f"<dd>{spot_count(scan['screened'])}<small>on price alone</small></dd>"),
-        ("Pass every rule", f"<dd>{len(summary['leads'])}</dd>"),
-        ("Clear the required edge", f"<dd>{summary['clearing']}<small>and pass every rule</small></dd>"),
     )
-    stats = "".join(f"<div><dt>{label}</dt>{value}</div>" for label, value in tiles)
     message = ""
-    if late:
+    if summary["late"]:
         message = (
-            f'<p class="sx-msg">{PERP_SCANNER_LATE}: the last scan was at {html.escape(summary["when"])} Manila '
+            f'{PERP_SCANNER_LATE}: the last scan was at {html.escape(summary["when"])} Manila '
             f"time, {html.escape(summary['age'])}, more than {PERP_SCANNER_STALE_S // 60} minutes. The scanner "
-            "writes about every 2 minutes. Everything below is from that scan.</p>"
+            "writes about every 2 minutes. Everything below is from that scan."
         )
     clip = f" for a {money(Decimal(str(scan['clip'])))} order" if scan["clip"] else ""
-    return (
-        '<section class="sx-part" aria-label="Scanner status"><h2>Status</h2>'
-        f'<dl class="sx-stats">{stats}</dl>{message}'
-        '<p class="sx-key">Edges are in bp (basis points): 100 bp = 1%. The required edge, '
+    key = (
+        "Edges are in bp (basis points): 100 bp = 1%. The required edge, "
         f"{html.escape(spot_required(scan['required']))}, comes from the scanner's own settings. A route is "
         "one coin's perpetual contract sold or bought on a maker exchange and hedged on another; edge after "
         f"fees is the price gap left after both exchanges' fees{html.escape(clip)}. "
-        f"{PERP_SCANNER_FUNDING}</p></section>"
+        f"{PERP_SCANNER_FUNDING}"
     )
-
-
-def perp_scanner_head(columns: tuple) -> str:
-    cells = []
-    for label, css in columns:
-        numeric = ' class="num"' if "num" in css.split() else ""
-        cells.append(f'<th scope="col"{numeric}>{html.escape(label)}</th>')
-    return "".join(cells)
+    return corridor_status(summary, PERP_SCANNER_LATE, "Last scan", tiles, message, key)
 
 
 def perp_funding_cell(carry: float | None) -> str:
@@ -8457,14 +8449,6 @@ def perp_funding_cell(carry: float | None) -> str:
 
 
 def perp_scanner_lead_row(route: dict, required: float) -> str:
-    if route["clears"]:
-        mark, clears = '<span class="sx-mark yes">Clears</span>', "yes"
-    else:
-        mark, clears = '<span class="sx-mark no">Does not clear</span>', "no"
-    gap = "—"
-    if route["edge"] is not None:
-        distance = route["edge"] - required
-        gap = f"{abs(distance):,.1f} bp {'above' if distance >= 0 else 'below'}"
     capacity = "—"
     if route["capacity"] is not None:
         capacity = (
@@ -8479,11 +8463,11 @@ def perp_scanner_lead_row(route: dict, required: float) -> str:
     check, tone = PERP_SCANNER_VOLUME_CHECKS.get(
         route["volume_check"], (spot_scanner_words(route["volume_check"]) or "—", "none")
     )
-    bodies = (
+    cells = (
         html.escape(SPOT_SCANNER_SIDES.get(route["side"], "—")),
         html.escape(f"{route['maker']} → {route['hedge']}"),
         html.escape(spot_bp(route["edge"])),
-        f"{mark} <span>{html.escape(gap)}</span>",
+        corridor_clears(route, required),
         html.escape(capacity),
         html.escape(spot_bp(route["spread"])),
         f"{html.escape(spot_usd(route['volume']))}<small>hedge {html.escape(spot_usd(route['hedge_volume']))}</small>",
@@ -8491,12 +8475,7 @@ def perp_scanner_lead_row(route: dict, required: float) -> str:
         hours,
         html.escape(check),
     )
-    out = [f'<tr data-clears="{clears}"><th scope="row" class="sx-coin">{html.escape(route["coin"])}</th>']
-    for (label, css), body in zip(PERP_SCANNER_COLUMNS[1:], bodies):
-        if css == "sx-vc":
-            css = f"sx-vc {tone}"
-        out.append(f'<td class="{css}" data-label="{html.escape(label)}">{body}</td>')
-    return "".join(out) + "</tr>"
+    return corridor_lead_row(route, PERP_SCANNER_COLUMNS, cells, tone)
 
 
 def perp_scanner_reason(blocker: str, route: dict, clip: float | None) -> str:
@@ -8519,17 +8498,7 @@ def perp_scanner_reason(blocker: str, route: dict, clip: float | None) -> str:
 
 def perp_scanner_failed_row(route: dict, clip: float | None) -> str:
     reasons = [perp_scanner_reason(blocker, route, clip) for blocker in route["blockers"]]
-    reasons = list(dict.fromkeys(reasons)) or ["The scanner's file gives no reason"]
-    bodies = (
-        html.escape(SPOT_SCANNER_SIDES.get(route["side"], "—")),
-        html.escape(f"{route['maker']} → {route['hedge']}"),
-        html.escape(spot_bp(route["edge"])),
-        '<ul class="sx-why">' + "".join(f"<li>{html.escape(reason)}</li>" for reason in reasons) + "</ul>",
-    )
-    out = [f'<tr><th scope="row" class="sx-coin">{html.escape(route["coin"])}</th>']
-    for (label, css), body in zip(SPOT_SCANNER_FAILED_COLUMNS[1:], bodies):
-        out.append(f'<td class="{css}" data-label="{html.escape(label)}">{body}</td>')
-    return "".join(out) + "</tr>"
+    return corridor_failed_row(route, SPOT_SCANNER_FAILED_COLUMNS, reasons)
 
 
 PERP_SCANNER_NOTES = (
@@ -8548,68 +8517,6 @@ PERP_SCANNER_NOTES = (
 )
 
 
-def perp_scanner_body(scan: dict, now: datetime | None = None) -> str:
-    """Status, the routes that pass every rule, the measured routes that did not, and why."""
-    head = (
-        f'<header class="head"><div><h1>{PERP_SCANNER_NAME}</h1>'
-        "<p>Read only. The Perps XEMM scanner's latest scan of price gaps for the same coin's perpetual "
-        f"contract on two exchanges. This page cannot trade. It refreshes every {PERP_SCANNER_REFRESH_S // 60} "
-        'minutes.</p><p class="acct"><a href="/perps-xemm">&lsaquo; Back to Perps XEMM</a></p></div></header>'
-    )
-    if scan.get("state") != "ok":
-        return head + f'<p class="empty-type">{html.escape(PERP_SCANNER_PROBLEMS[scan["state"]])}</p>'
-    summary = perp_scanner_summary(scan, now or spot_scanner_clock())
-    leads = spot_scanner_by_edge(summary["leads"])
-    failed = spot_scanner_by_edge([route for route in scan["routes"] if not route["lead"]])
-    if leads:
-        rows = "".join(perp_scanner_lead_row(route, scan["required"]) for route in leads)
-        notes = (
-            f"Above the required edge: Clears means the edge after fees reaches "
-            f"{spot_required(scan['required'])}, the scanner's own setting.",
-            *PERP_SCANNER_NOTES,
-        )
-        table = (
-            '<div class="sx-scroll" tabindex="0" role="region" aria-label="Table of routes that pass every rule">'
-            f'<table class="sx-table sx-leads"><thead><tr>{perp_scanner_head(PERP_SCANNER_COLUMNS)}</tr></thead>'
-            f"<tbody>{rows}</tbody></table></div>"
-            '<ul class="sx-notes">' + "".join(f"<li>{html.escape(note)}</li>" for note in notes) + "</ul>"
-        )
-    else:
-        table = '<p class="sx-key">No route passes every rule at this scan.</p>'
-    noun = "route" if len(leads) == 1 else "routes"
-    lead_part = (
-        '<section class="sx-part" aria-label="Routes that pass every rule">'
-        '<div class="sx-top"><h2>Routes that pass every rule</h2>'
-        f"<p>{len(leads)} {noun}, best edge after fees first</p></div>{table}</section>"
-    )
-    failed_part = ""
-    if failed:
-        rows = "".join(perp_scanner_failed_row(route, scan["clip"]) for route in failed)
-        failed_part = (
-            '<section class="sx-part" aria-label="Routes that failed"><details class="sx-failed">'
-            f"<summary>Routes that failed: {len(failed)}</summary>"
-            '<p class="sx-key">The scanner measured these routes against the order books, and each failed '
-            "at least one rule.</p>"
-            f'<table class="sx-table sx-fails"><thead><tr>{perp_scanner_head(SPOT_SCANNER_FAILED_COLUMNS)}</tr>'
-            f"</thead><tbody>{rows}</tbody></table></details></section>"
-        )
-    return (
-        head + perp_scanner_status(scan, summary) + lead_part + failed_part
-        + f'<p class="sx-foot">{html.escape(PERP_SCANNER_LINE)}</p>'
-    )
-
-
-def perp_scanner_page(scan: dict, now: datetime | None = None) -> bytes:
-    return document(
-        f"{PERP_SCANNER_NAME} · Hummingbot",
-        "bots",
-        perp_scanner_body(scan, now),
-        tabs=type_tabs("perps-xemm"),
-        extra_css=SPOT_SCANNER_CSS + PERP_SCANNER_CSS,
-        refresh_s=PERP_SCANNER_REFRESH_S,
-    )
-
-
 PERP_SCANNER_CSS = """
 .sx-table td small { display: block; margin-top: 2px; font-size: 12px; color: var(--muted); }
 .sx-leads td.sx-vc { white-space: normal; min-width: 84px; }
@@ -8617,6 +8524,75 @@ PERP_SCANNER_CSS = """
   .sx-table td.sx-fund { grid-column: span 2; }
 }
 """
+# Each corridor scanner's page differs only in its fields, columns, wording and styles; the page
+# shell reads everything else from these two rows.
+SPOT_SCANNER_PAGE = {
+    "name": SPOT_SCANNER_NAME,
+    "description": (
+        "<p>Read only. The Spot XEMM scanner's latest check of price gaps for the same coin on two "
+        f"exchanges. This page cannot trade. It refreshes every {SPOT_SCANNER_REFRESH_S // 60} minutes.</p>"
+    ),
+    "back_path": "/spot-xemm",
+    "back_label": "Spot XEMM",
+    "tab": "spot-xemm",
+    "css": SPOT_SCANNER_CSS,
+    "refresh_s": SPOT_SCANNER_REFRESH_S,
+    "stale_s": SPOT_SCANNER_STALE_S,
+    "problems": SPOT_SCANNER_PROBLEMS,
+    "status": spot_scanner_status,
+    "columns": SPOT_SCANNER_COLUMNS,
+    "lead_row": spot_scanner_lead_row,
+    "lead_note": "Vs required edge: Clears means the edge after fees reaches {}.",
+    "notes": SPOT_SCANNER_NOTES,
+    "empty": "No route passes every rule at this check.",
+    "failed_aria": "Measured but did not pass",
+    "failed_title": "Measured but did not pass",
+    "failed_row": spot_scanner_failed_row,
+    "line": SPOT_SCANNER_LINE,
+}
+PERP_SCANNER_PAGE = {
+    "name": PERP_SCANNER_NAME,
+    "description": (
+        "<p>Read only. The Perps XEMM scanner's latest scan of price gaps for the same coin's perpetual "
+        f"contract on two exchanges. This page cannot trade. It refreshes every {PERP_SCANNER_REFRESH_S // 60} "
+        "minutes.</p>"
+    ),
+    "back_path": "/perps-xemm",
+    "back_label": "Perps XEMM",
+    "tab": "perps-xemm",
+    "css": SPOT_SCANNER_CSS + PERP_SCANNER_CSS,
+    "refresh_s": PERP_SCANNER_REFRESH_S,
+    "stale_s": PERP_SCANNER_STALE_S,
+    "problems": PERP_SCANNER_PROBLEMS,
+    "status": perp_scanner_status,
+    "columns": PERP_SCANNER_COLUMNS,
+    "lead_row": perp_scanner_lead_row,
+    "lead_note": (
+        "Above the required edge: Clears means the edge after fees reaches {}, the scanner's own setting."
+    ),
+    "notes": PERP_SCANNER_NOTES,
+    "empty": "No route passes every rule at this scan.",
+    "failed_aria": "Routes that failed",
+    "failed_title": "Routes that failed",
+    "failed_row": perp_scanner_failed_row,
+    "line": PERP_SCANNER_LINE,
+}
+
+
+def spot_scanner_body(scan: dict, now: datetime | None = None) -> str:
+    return corridor_scanner_body(scan, now, SPOT_SCANNER_PAGE)
+
+
+def spot_scanner_page(scan: dict, now: datetime | None = None) -> bytes:
+    return corridor_scanner_page(scan, now, SPOT_SCANNER_PAGE)
+
+
+def perp_scanner_body(scan: dict, now: datetime | None = None) -> str:
+    return corridor_scanner_body(scan, now, PERP_SCANNER_PAGE)
+
+
+def perp_scanner_page(scan: dict, now: datetime | None = None) -> bytes:
+    return corridor_scanner_page(scan, now, PERP_SCANNER_PAGE)
 
 
 # Profit and positions: every recorded perp run's trades, judged with whatever they left open.
@@ -9100,7 +9076,7 @@ def perp_open_table(groups: list[dict], now_ms: int) -> str:
         bodies.append(f'<tbody class="pp-pair">{"".join(rows)}</tbody>')
     return (
         '<div class="sx-scroll" tabindex="0" role="region" aria-label="Open positions">'
-        f'<table class="sx-table pp-open"><thead><tr>{perp_scanner_head(PERP_OPEN_COLUMNS)}</tr></thead>'
+        f'<table class="sx-table pp-open"><thead><tr>{scanner_head(PERP_OPEN_COLUMNS)}</tr></thead>'
         f'{"".join(bodies)}</table></div>'
     )
 
@@ -9309,7 +9285,7 @@ def perp_positions_body(book: dict, now: datetime | None = None) -> str:
         rows = "".join(perp_trade_row(trade) for trade in trades)
         after = (
             '<div class="sx-scroll" tabindex="0" role="region" aria-label="After each trade">'
-            f'<table class="sx-table pp-trades"><thead><tr>{perp_scanner_head(PERP_TRADE_COLUMNS)}</tr></thead>'
+            f'<table class="sx-table pp-trades"><thead><tr>{scanner_head(PERP_TRADE_COLUMNS)}</tr></thead>'
             f"<tbody>{rows}</tbody></table></div>"
         )
     else:
