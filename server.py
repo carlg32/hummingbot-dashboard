@@ -275,21 +275,31 @@ SCANNER_FIELDS = {
     # metrics.jsonl: one object per line, optional trade-quality feed (missing is normal).
     "metrics_trade_id": "trade_id",
     "metrics_strategy": "strategy",
+    "metrics_run": "run",
     "metrics_pair": "pair",
     "metrics_side": "side",
     "metrics_status": "status",
+    "metrics_close_reason": "close_reason",
+    "metrics_already_open": "already_open_at_start",
+    "metrics_quote_source": "quote_source",
     "metrics_entry_ts": "entry_ts_utc",
     "metrics_exit_ts": "exit_ts_utc",
     "metrics_holding": "holding_minutes",
+    "metrics_net": "net_pnl_usdt",
     "metrics_direction": "market_direction_at_entry",
     "metrics_alignment": "trend_alignment",
     "metrics_trend_rule": "trend_rule",
+    "metrics_trend_price": "trend_price",
+    "metrics_trend_sma50": "trend_sma50",
+    "metrics_trend_sma_distance": "trend_sma_distance_pct",
+    "metrics_trend_change_24h": "trend_change_24h_pct",
     "metrics_mae": "mae_pct",
     "metrics_mfe": "mfe_pct",
     "metrics_underwater": "underwater_minutes",
     "metrics_recovery": "recovery_minutes",
     "metrics_post_15": "post_exit_move_15m_pct",
     "metrics_post_60": "post_exit_move_60m_pct",
+    "metrics_last_sample": "last_sample_ts_utc",
     "metrics_updated": "updated_at",
 }
 # Why a closed trade closed, from the v1 controllers and paper classes the scanner runs.
@@ -321,6 +331,7 @@ SCANNER_TREND_ALIGNMENTS = {
     "unknown": "Unknown",
 }
 SCANNER_FEED_SIDES = {"long": "BUY", "buy": "BUY", "short": "SELL", "sell": "SELL"}
+SCANNER_FEED_STATUSES = {"open", "closed"}
 # Grid columns, Squeeze Breakout first and Kalman SuperTrend second as they were switched on;
 # each row of the Dry Runs table that has a grid place, in that order, as its id, its name and
 # the short name the grid uses on phones.
@@ -3488,6 +3499,7 @@ def parse_dry_run_trades(raw: bytes) -> dict:
         last_exit = dry_run_decimal(row.get("exit_price"))
         rows.append(
             {
+                "trade_id": scanner_text(row.get("trade_id"), 80),
                 "side": dry_run_side(row.get("side")),
                 "entry_ms": btc_timestamp_ms(row.get("entry_ts_utc")),
                 "exit_ms": btc_timestamp_ms(row.get("exit_ts_utc")),
@@ -3953,8 +3965,25 @@ def scanner_word(value: object, known: dict) -> str:
     return known.get(text, "")
 
 
+def scanner_feed_text(value: object, limit: int = 40) -> str | None:
+    """A feed text value: a trimmed string, else None (never empty text or a guess)."""
+    if not isinstance(value, str):
+        return None
+    text = " ".join(value.split())[:limit]
+    return text or None
+
+
+def scanner_feed_time(value: object) -> int | None:
+    """A feed timestamp in milliseconds; true/false and invalid values are missing."""
+    if isinstance(value, bool):
+        return None
+    return btc_timestamp_ms(value)
+
+
 def scanner_feed_number(value: object) -> Decimal | None:
     """A finite feed number; text, true/false, NaN and infinity read as missing."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
     number = dry_run_decimal(value)
     if number is None or abs(number) >= Decimal("1e15"):
         return None
@@ -3965,7 +3994,7 @@ def parse_scanner_metrics(raw: bytes) -> dict:
     """Readable metrics.jsonl rows, one per trade, and how many lines could not be read.
 
     A repeated trade_id keeps the row with the newest valid updated_at, and the later line on a
-    tie. Every number is checked as finite and a missing field stays None, never zero.
+    tie. Every field is type-checked; a missing or invalid field stays None, never zero or text.
     """
     fields = SCANNER_FIELDS
     rows, unread = [], 0
@@ -3979,27 +4008,43 @@ def parse_scanner_metrics(raw: bytes) -> dict:
         if not isinstance(item, dict):
             unread += 1
             continue
+        raw_pair = scanner_feed_text(item.get(fields["metrics_pair"]), 80)
+        pair = dry_run_pair_text(raw_pair) or raw_pair if raw_pair is not None else None
+        status = scanner_feed_text(item.get(fields["metrics_status"]), 20)
+        status = status.lower() if status and status.lower() in SCANNER_FEED_STATUSES else None
+        strategy = scanner_feed_text(item.get(fields["metrics_strategy"]), 40)
         rows.append(
             {
                 "line": line_no,
-                "trade_id": scanner_text(item.get(fields["metrics_trade_id"]), 80),
-                "strategy": scanner_text(item.get(fields["metrics_strategy"])).lower(),
-                "pair": dry_run_pair_text(item.get(fields["metrics_pair"])) or scanner_text(item.get(fields["metrics_pair"])),
-                "side": SCANNER_FEED_SIDES.get(scanner_text(item.get(fields["metrics_side"])).lower(), ""),
-                "status": scanner_text(item.get(fields["metrics_status"])).lower(),
-                "entry_ms": btc_timestamp_ms(item.get(fields["metrics_entry_ts"])),
-                "exit_ms": btc_timestamp_ms(item.get(fields["metrics_exit_ts"])),
+                "trade_id": scanner_feed_text(item.get(fields["metrics_trade_id"]), 80),
+                "strategy": strategy.lower() if strategy else None,
+                "run": scanner_feed_text(item.get(fields["metrics_run"]), 80),
+                "pair": pair,
+                "side": SCANNER_FEED_SIDES.get((scanner_feed_text(item.get(fields["metrics_side"]), 20) or "").lower()),
+                "status": status,
+                "close_reason": scanner_feed_text(item.get(fields["metrics_close_reason"]), 80),
+                "already_open": item.get(fields["metrics_already_open"])
+                if isinstance(item.get(fields["metrics_already_open"]), bool) else None,
+                "quote_source": scanner_feed_text(item.get(fields["metrics_quote_source"]), 120),
+                "entry_ms": scanner_feed_time(item.get(fields["metrics_entry_ts"])),
+                "exit_ms": scanner_feed_time(item.get(fields["metrics_exit_ts"])),
                 "holding_minutes": scanner_feed_number(item.get(fields["metrics_holding"])),
+                "net_pnl": scanner_feed_number(item.get(fields["metrics_net"])),
                 "direction": scanner_word(item.get(fields["metrics_direction"]), SCANNER_DIRECTIONS) or None,
                 "alignment": scanner_word(item.get(fields["metrics_alignment"]), SCANNER_TREND_ALIGNMENTS) or None,
-                "trend_rule": scanner_text(item.get(fields["metrics_trend_rule"]), 200),
+                "trend_rule": scanner_feed_text(item.get(fields["metrics_trend_rule"]), 200),
+                "trend_price": scanner_feed_number(item.get(fields["metrics_trend_price"])),
+                "trend_sma50": scanner_feed_number(item.get(fields["metrics_trend_sma50"])),
+                "trend_sma_distance": scanner_feed_number(item.get(fields["metrics_trend_sma_distance"])),
+                "trend_change_24h": scanner_feed_number(item.get(fields["metrics_trend_change_24h"])),
                 "mae_pct": scanner_feed_number(item.get(fields["metrics_mae"])),
                 "mfe_pct": scanner_feed_number(item.get(fields["metrics_mfe"])),
                 "underwater_minutes": scanner_feed_number(item.get(fields["metrics_underwater"])),
                 "recovery_minutes": scanner_feed_number(item.get(fields["metrics_recovery"])),
                 "post_15": scanner_feed_number(item.get(fields["metrics_post_15"])),
                 "post_60": scanner_feed_number(item.get(fields["metrics_post_60"])),
-                "updated_ms": btc_timestamp_ms(item.get(fields["metrics_updated"])),
+                "last_sample_ms": scanner_feed_time(item.get(fields["metrics_last_sample"])),
+                "updated_ms": scanner_feed_time(item.get(fields["metrics_updated"])),
             }
         )
     newest_by_id = {}
@@ -4016,20 +4061,44 @@ def parse_scanner_metrics(raw: bytes) -> dict:
     return {"rows": kept, "unread": unread}
 
 
+def scanner_run_key(version: object) -> str | None:
+    """The feed run key of one active scanner folder: scanner-v3 for folder v3."""
+    return f"scanner-{version}" if isinstance(version, str) and version else None
+
+
+def follower_run_key(slug: object, version: object) -> str | None:
+    """The feed run key of one active follower folder: amd-po3-v6 for slug and folder v6."""
+    if not isinstance(slug, str) or not slug or not isinstance(version, str) or not version:
+        return None
+    return f"{slug}-{version}"
+
+
+def scanner_feed_signature(row: dict) -> tuple:
+    """The normalized signature one feed row matches open or closed trades on."""
+    entry_ms = row.get("entry_ms")
+    exit_ms = row.get("exit_ms")
+    return (
+        (row.get("strategy") or "").lower(),
+        dry_run_pair_text(row.get("pair")) or "",
+        row.get("side") or "",
+        None if entry_ms is None else entry_ms // 1000,
+        None if row.get("status") != "closed" or exit_ms is None else exit_ms // 1000,
+    )
+
+
 def scanner_feed_index(rows: list[dict]) -> tuple[dict, dict]:
-    """Feed rows by trade_id and by normalized (strategy, pair, side, entry s, exit s)."""
+    """Feed rows by trade_id and by normalized (strategy, pair, side, entry s, exit s).
+
+    Rows with an invalid status never enter the index, so they cannot match a trade.
+    """
     by_id, by_sig = {}, {}
     for row in rows:
-        if row["trade_id"]:
-            by_id[row["trade_id"]] = row
-        signature = (
-            row["strategy"],
-            dry_run_pair_text(row["pair"]) or "",
-            row["side"],
-            None if row["entry_ms"] is None else row["entry_ms"] // 1000,
-            None if row["exit_ms"] is None else row["exit_ms"] // 1000,
-        )
-        by_sig.setdefault(signature, []).append(row)
+        if row.get("status") not in SCANNER_FEED_STATUSES:
+            continue
+        trade_id = row.get("trade_id")
+        if trade_id:
+            by_id.setdefault(trade_id, []).append(row)
+        by_sig.setdefault(scanner_feed_signature(row), []).append(row)
     return by_id, by_sig
 
 
@@ -4043,10 +4112,16 @@ def scanner_feed_match(
     closed: bool,
     index: tuple[dict, dict],
 ) -> dict | None:
-    """The one feed row for a trade: by trade_id when the record has one, else by its signature."""
+    """The one feed row for a trade: by trade_id when the record has one, else by its signature.
+
+    The row's status must agree with the trade (open or closed), and one unambiguous match is
+    required; two matches or none leave the trade without metrics.
+    """
     by_id, by_sig = index
+    expected = "closed" if closed else "open"
     if record_id:
-        return by_id.get(record_id)
+        matches = [row for row in by_id.get(record_id, ()) if row.get("status") == expected]
+        return matches[0] if len(matches) == 1 else None
     signature = (
         (strategy or "").lower(),
         dry_run_pair_text(pair) or "",
@@ -4054,7 +4129,7 @@ def scanner_feed_match(
         None if entry_ms is None else entry_ms // 1000,
         (None if exit_ms is None else exit_ms // 1000) if closed else None,
     )
-    matches = by_sig.get(signature) or []
+    matches = [row for row in by_sig.get(signature) or () if row.get("status") == expected]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -4065,19 +4140,38 @@ def scanner_metrics_fields(matched: dict | None) -> dict:
     return {
         "direction": matched.get("direction"),
         "alignment": matched.get("alignment"),
-        "trend_rule": matched.get("trend_rule") or "",
+        "trend_rule": matched.get("trend_rule"),
+        "trend_price": matched.get("trend_price"),
+        "trend_sma50": matched.get("trend_sma50"),
+        "trend_sma_distance": matched.get("trend_sma_distance"),
+        "trend_change_24h": matched.get("trend_change_24h"),
+        "quote_source": matched.get("quote_source"),
+        "last_sample_ms": matched.get("last_sample_ms"),
+        "already_open": matched.get("already_open"),
+        "holding_minutes": matched.get("holding_minutes"),
         "mae_pct": matched.get("mae_pct"),
         "mfe_pct": matched.get("mfe_pct"),
         "underwater_minutes": matched.get("underwater_minutes"),
         "recovery_minutes": matched.get("recovery_minutes"),
         "post_15": matched.get("post_15"),
         "post_60": matched.get("post_60"),
+        "close_reason": matched.get("close_reason"),
+        "net_pnl": matched.get("net_pnl"),
+        "updated_ms": matched.get("updated_ms"),
+        "feed_matched": matched is not None,
     }
 
 
-def scanner_feed_rows(version: dict) -> list[dict]:
+def scanner_feed_rows(version: dict, run: str | None = None) -> list[dict]:
+    """The feed rows for one scanner run, only from a readable metrics.jsonl."""
     metrics = version.get("metrics") if isinstance(version.get("metrics"), dict) else {}
-    return list(metrics.get("rows") or ()) if metrics.get("file") == "ok" else []
+    if metrics.get("file") != "ok":
+        return []
+    if run is None:
+        run = scanner_run_key(version.get("version"))
+    if not run:
+        return []
+    return [row for row in metrics.get("rows") or () if row.get("run") == run]
 
 
 def parse_scanner_start(raw: bytes) -> Decimal | None:
@@ -4247,6 +4341,34 @@ def build_dry_runs() -> dict:
             pair = f"{position.get('coin')}-USDT" if position.get("coin") else None
             if pair and pair != DRY_RUN_PAIR and pair not in markets:
                 markets[pair] = load_dry_run_candles(pair)
+    # One feed read serves every follower card: each gets only its own run's rows, scoped by
+    # its active folder version, plus the feed file state, read time and unread count.
+    scanner_versions = [v for v in scanner.get("versions") or () if isinstance(v, dict)]
+    active = scanner_versions[0] if scanner_versions else None
+    active_metrics = active.get("metrics") if active and isinstance(active.get("metrics"), dict) else None
+    if active_metrics is not None:
+        feed_file = active_metrics.get("file") or "missing"
+        feed_rows = list(active_metrics.get("rows") or ()) if feed_file == "ok" else []
+        feed_unread = active_metrics.get("unread") or 0
+    elif scanner.get("folders") == "failed":
+        feed_file, feed_rows, feed_unread = "failed", [], 0
+    else:
+        feed_file, feed_rows, feed_unread = "missing", [], 0
+    feed_read_ms = active.get("read_ms") if active else scanner.get("read_ms")
+    for run in DRY_RUNS:
+        slug = run["slug"]
+        entries = list(later.get(slug) or [])
+        if isinstance(runs.get(slug), dict):
+            entries.append(runs[slug])
+        for entry in entries:
+            run_key = follower_run_key(slug, entry.get("version"))
+            entry["feed"] = {
+                "file": feed_file,
+                "rows": [row for row in feed_rows if run_key and row.get("run") == run_key],
+                "unread": feed_unread,
+                "read_ms": feed_read_ms,
+                "run": run_key,
+            }
     return {
         "runs": runs,
         "later": later,
@@ -9882,21 +10004,58 @@ PAPER_CLOSED_NOTE = (
     "from fees, and Result is the net P&amp;L after fees and funding, as it books the trade when it "
     "closes. Total value is the paper balance after the close. Prices are in USDT.</p>"
 )
-PAPER_MISSING_FIELDS_NOTE = (
-    '<p class="sc-note">Market direction and trend alignment are not recorded by the Paper run, '
-    "so they show a dash.</p>"
-)
+def dry_run_feed_rows(feed: dict | None) -> list[dict]:
+    """The readable feed rows scoped to one follower run; none when the feed is absent."""
+    if not isinstance(feed, dict) or feed.get("file") != "ok":
+        return []
+    run_key = feed.get("run")
+    if not run_key:
+        return []
+    return [
+        row for row in feed.get("rows") or ()
+        if isinstance(row, dict) and row.get("run") == run_key
+    ]
+
+
+def dry_run_feed_note(feed: dict | None) -> str:
+    """The note under a strategy tab's trade tables naming this run's feed rows or why they are absent."""
+    feed = feed if isinstance(feed, dict) else {"file": "missing", "rows": [], "unread": 0}
+    state = feed.get("file") or "missing"
+    when = html.escape(manila_time(feed["read_ms"])) if feed.get("read_ms") is not None else "&mdash;"
+    if state == "ok":
+        if feed.get("rows"):
+            note = (
+                f'<p class="sc-note">Market direction, trend alignment and holding come from this run&#x27;s rows in '
+                f'<code>{SCANNER_METRICS_FILE}</code>; snapshot read {when}. Missing fields show a dash.'
+            )
+            if feed.get("unread"):
+                note += f' {feed["unread"]} unreadable metrics lines left out.'
+            return note + "</p>"
+        return (
+            f'<p class="sc-note">No rows for this run in <code>{SCANNER_METRICS_FILE}</code> yet, so market '
+            "direction, trend alignment and holding show a dash.</p>"
+        )
+    if state == "missing":
+        return (
+            f'<p class="sc-note">The metrics feed (<code>{SCANNER_METRICS_FILE}</code>) is not there yet, so '
+            "those fields show a dash.</p>"
+        )
+    return (
+        f'<p class="sc-note">The metrics feed (<code>{SCANNER_METRICS_FILE}</code>) was not read, so those '
+        "fields show a dash.</p>"
+    )
 
 
 def dry_run_open_trades(
     state: dict | None, pair: str | None, price: Decimal | None,
-    read_ms: int | None, now_ms: int,
+    read_ms: int | None, now_ms: int, slug: str | None = None, feed: dict | None = None,
 ) -> list[dict]:
     """The Paper run's single open position, in the Scanner open-trade row shape.
 
     Size is the position's USDT notional (the executor's filled quote, else entry price times
     quantity); price now and unrealised use the same daily close as the Paper run P&L tile.
-    Fields the follower does not record stay None, never zero or scanner metrics.
+    Metrics come only from this run's own matched feed row; missing fields stay None, never zero,
+    timestamp-derived or borrowed from another run.
     """
     if not isinstance(state, dict):
         return []
@@ -9918,16 +10077,14 @@ def dry_run_open_trades(
         if size:
             pct = unrealised / size * 100
     opened_ms = position.get("entry_ms")
-    clock = read_ms if read_ms is not None else now_ms
-    holding = None
-    if opened_ms is not None and clock is not None and clock >= opened_ms:
-        holding = Decimal(clock - opened_ms) / Decimal(60000)
+    index = scanner_feed_index(dry_run_feed_rows(feed))
+    matched = scanner_feed_match(
+        position.get("trade_id") or "", slug or "", pair_text, side,
+        opened_ms, None, False, index,
+    )
     return [{
         "coin": coin,
         "side": side,
-        "direction": position.get("direction"),
-        "alignment": position.get("alignment"),
-        "trend_rule": position.get("trend_rule") or "",
         "size": size,
         "entry": entry,
         "price": price,
@@ -9936,33 +10093,33 @@ def dry_run_open_trades(
         "stop": position.get("stop"),
         "at_entry": position.get("at_entry") is True,
         "opened_ms": opened_ms,
-        "holding_minutes": holding,
         "quote_ms": None,
+        **scanner_metrics_fields(matched),
     }]
 
 
-def dry_run_closed_rows(paper: dict, pair: str | None) -> list[dict] | None:
+def dry_run_closed_rows(
+    paper: dict, pair: str | None, slug: str | None = None, feed: dict | None = None,
+) -> list[dict] | None:
     """The Paper run's closed trades in the Scanner closed-table row shape, newest close first;
     None when its trades file was not read."""
     trades = paper.get("trades")
     if not isinstance(trades, dict):
         return None
+    index = scanner_feed_index(dry_run_feed_rows(feed))
     rows = []
-    for index, trade in enumerate(trades.get("rows") or ()):
+    for position_index, trade in enumerate(trades.get("rows") or ()):
         pair_text = trade.get("pair") or pair or ""
         coin = pair_text.split("-")[0] if pair_text else ""
         entry_ms, exit_ms = trade.get("entry_ms"), trade.get("exit_ms")
-        holding = None
-        if entry_ms is not None and exit_ms is not None and exit_ms >= entry_ms:
-            holding = Decimal(exit_ms - entry_ms) / Decimal(60000)
+        matched = scanner_feed_match(
+            trade.get("trade_id") or "", slug or "", pair_text, trade.get("side") or "",
+            entry_ms, exit_ms, True, index,
+        )
         rows.append({
             "closed_ms": exit_ms,
-            "holding_minutes": holding,
             "coin": coin,
             "side": trade.get("side") or "",
-            "direction": trade.get("direction"),
-            "alignment": trade.get("alignment"),
-            "trend_rule": trade.get("trend_rule") or "",
             "size": trade.get("notional"),
             "entry": trade.get("entry_price"),
             "exit": trade.get("exit_price"),
@@ -9970,7 +10127,8 @@ def dry_run_closed_rows(paper: dict, pair: str | None) -> list[dict] | None:
             "value": trade.get("balance_after"),
             "net": trade.get("net"),
             "reason": trade.get("reason") or "",
-            "_index": index,
+            "_index": position_index,
+            **scanner_metrics_fields(matched),
         })
     rows.sort(key=lambda row: (row["closed_ms"] is not None, row["closed_ms"] or 0, row["_index"]), reverse=True)
     return rows
@@ -9979,6 +10137,7 @@ def dry_run_closed_rows(paper: dict, pair: str | None) -> list[dict] | None:
 def dry_run_open_section(
     slug: str, paper: dict, state: dict | None, pair: str | None, price: Decimal | None,
     market: dict | None, version: str | None, read_ms: int | None, now_ms: int,
+    feed: dict | None = None,
 ) -> str:
     """The Paper run's Open trades section: its own one position or a plain empty message."""
     opening = (
@@ -9991,20 +10150,23 @@ def dry_run_open_section(
         return f'{opening}</div><p class="sc-line">Dry run has not started</p></section>'
     if not read:
         return f'{opening}</div><p class="sc-line">The dry-run file was not read</p></section>'
-    trades = dry_run_open_trades(state, pair, price, read_ms, now_ms)
+    trades = dry_run_open_trades(state, pair, price, read_ms, now_ms, slug=slug, feed=feed)
     if not trades:
         return f'{opening}</div><p class="sc-line">No open trades</p></section>'
     note = f"{len(trades)} open &middot; newest first, Manila time"
     markets = {f"{trades[0]['coin']}-USDT": market} if trades[0]["coin"] and isinstance(market, dict) else {}
     table = scanner_open_table(
         trades, version, False, markets, read_ms=read_ms,
-        unrealised_note=PAPER_OPEN_NOTE, feed_html=PAPER_MISSING_FIELDS_NOTE,
+        unrealised_note=PAPER_OPEN_NOTE, feed_html=dry_run_feed_note(feed),
         dom_prefix=f"otc-paper-{slug}",
     )
     return f'{opening}<p class="sc-note">{note}</p></div>{table}</section>'
 
 
-def dry_run_closed_section(paper: dict, pair: str | None, read_ms: int | None) -> str:
+def dry_run_closed_section(
+    paper: dict, pair: str | None, read_ms: int | None, slug: str | None = None,
+    feed: dict | None = None,
+) -> str:
     """The Paper run's Closed trades section from its own trades.jsonl rows, newest first."""
     opening = (
         '<section class="sc-part sc-trades" aria-label="Paper run closed trades">'
@@ -10016,7 +10178,7 @@ def dry_run_closed_section(paper: dict, pair: str | None, read_ms: int | None) -
         return f'{opening}</div><p class="sc-line">Dry run has not started</p></section>'
     if not read:
         return f'{opening}</div><p class="sc-line">The dry-run file was not read</p></section>'
-    rows = dry_run_closed_rows(paper, pair)
+    rows = dry_run_closed_rows(paper, pair, slug=slug, feed=feed)
     if rows is None:
         return f'{opening}</div><p class="sc-line">Paper trades unavailable right now</p></section>'
     if not rows:
@@ -10025,7 +10187,7 @@ def dry_run_closed_section(paper: dict, pair: str | None, read_ms: int | None) -
     if len(rows) > SCANNER_CLOSED_SHOWN:
         note += f" &middot; latest {SCANNER_CLOSED_SHOWN} shown"
     table = scanner_closed_table(
-        rows, read_ms=read_ms, note_html=PAPER_CLOSED_NOTE, feed_html=PAPER_MISSING_FIELDS_NOTE,
+        rows, read_ms=read_ms, note_html=PAPER_CLOSED_NOTE, feed_html=dry_run_feed_note(feed),
     )
     return f'{opening}<p class="sc-note">{note}</p></div>{table}</section>'
 
@@ -10238,6 +10400,7 @@ def dry_run_card(
     parts.append("</aside></div>")
 
     read_ms = entry.get("read_ms")
+    feed = entry.get("feed") if isinstance(entry.get("feed"), dict) else None
     if not started:
         parts.append(
             '<p class="dry-config">This card picks up the paper run by itself once its state.json appears.</p>'
@@ -10245,10 +10408,10 @@ def dry_run_card(
     parts.append(
         dry_run_open_section(
             run["slug"], paper, state, pair, price if pair is not None else None,
-            market if pair is not None else {}, version, read_ms, now_ms,
+            market if pair is not None else {}, version, read_ms, now_ms, feed=feed,
         )
     )
-    parts.append(dry_run_closed_section(paper, pair, read_ms))
+    parts.append(dry_run_closed_section(paper, pair, read_ms, slug=run["slug"], feed=feed))
 
     if started and read:
         balance = state.get("balance")
@@ -11035,6 +11198,38 @@ def scanner_text_cell(value: str | None, label: str, title: str = "") -> str:
     return f'<td data-label="{html.escape(label, quote=True)}"{attrs}>{html.escape(value)}</td>'
 
 
+def scanner_feed_tooltip(trade: dict) -> str:
+    """The alignment cell's tooltip: every recorded trend and provenance field, dash for null."""
+    dash = "\u2014"
+    rule = trade.get("trend_rule") or dash
+    price = scanner_price(trade["trend_price"]) if trade.get("trend_price") is not None else dash
+    sma = scanner_price(trade["trend_sma50"]) if trade.get("trend_sma50") is not None else dash
+    distance = btc_signed_pct(trade.get("trend_sma_distance"))
+    change = btc_signed_pct(trade.get("trend_change_24h"))
+    source = trade.get("quote_source") or dash
+    sample = manila_time(trade["last_sample_ms"]) if trade.get("last_sample_ms") is not None else dash
+    already = trade.get("already_open")
+    already_text = ("Yes" if already else "No") if isinstance(already, bool) else dash
+    return (
+        f"Trend rule: {rule} \u00b7 Trend price: {price} \u00b7 SMA50: {sma} \u00b7 "
+        f"SMA50 distance: {distance} \u00b7 24h change: {change} \u00b7 Quote source: {source} \u00b7 "
+        f"Last sample: {sample} \u00b7 Already open at start: {already_text}"
+    )
+
+
+def scanner_alignment_cell(trade: dict, label: str = "Trend alignment") -> str:
+    """The alignment cell, with the full feed tooltip when a feed row matched this trade."""
+    alignment = trade.get("alignment")
+    if trade.get("feed_matched"):
+        tooltip = scanner_feed_tooltip(trade)
+        if not alignment:
+            tooltip = f"Not recorded yet \u00b7 {tooltip}"
+        title = html.escape(tooltip, quote=True)
+        value = html.escape(alignment) if alignment else "&mdash;"
+        return f'<td data-label="{html.escape(label, quote=True)}" title="{title}">{value}</td>'
+    return scanner_text_cell(alignment, label)
+
+
 def scanner_open_table(
     trades: list[dict], version: str | None, with_strategy: bool, markets: dict | None = None,
     read_ms: int | None = None, pair_filter: str = "",
@@ -11070,7 +11265,7 @@ def scanner_open_table(
         )
         cells.append(scanner_side_cell(trade["side"], "Side"))
         cells.append(scanner_text_cell(trade.get("direction"), "Market direction"))
-        cells.append(scanner_text_cell(trade.get("alignment"), "Trend alignment", trade.get("trend_rule") or ""))
+        cells.append(scanner_alignment_cell(trade))
         size = btc_usd(trade["size"]) if trade["size"] is not None else dash
         cells.append(f'<td class="num" data-label="Size">{size}</td>')
         entry = scanner_price(trade["entry"]) if trade["entry"] is not None else dash
@@ -11130,13 +11325,7 @@ def scanner_closed_rows(version: dict, strategy: str | None = None) -> list[dict
             row["opened_ms"], row["closed_ms"], True, index,
         )
         fields = scanner_metrics_fields(matched)
-        if matched is not None and matched["holding_minutes"] is not None:
-            holding = matched["holding_minutes"]
-        elif row["opened_ms"] is not None and row["closed_ms"] is not None and row["closed_ms"] >= row["opened_ms"]:
-            holding = Decimal(row["closed_ms"] - row["opened_ms"]) / Decimal(60000)
-        else:
-            holding = None
-        rows.append({**row, "pair": pair, **fields, "holding_minutes": holding})
+        rows.append({**row, "pair": pair, **fields})
     return rows
 
 
@@ -11147,7 +11336,6 @@ def scanner_open_trades(version: dict, strategy: str | None = None) -> list[dict
     if state.get("file") != "ok":
         return None
     index = scanner_feed_index(scanner_feed_rows(version))
-    read_ms = version.get("read_ms")
     trades = []
     for position in state.get("positions") or ():
         if strategy is not None and position["strategy"] != strategy:
@@ -11158,10 +11346,7 @@ def scanner_open_trades(version: dict, strategy: str | None = None) -> list[dict
             position.get("trade_id") or "", trade["strategy"], pair, trade["side"],
             trade["opened_ms"], None, False, index,
         )
-        holding = None
-        if trade["opened_ms"] is not None and read_ms is not None and read_ms >= trade["opened_ms"]:
-            holding = Decimal(read_ms - trade["opened_ms"]) / Decimal(60000)
-        trades.append({**trade, "pair": pair, **scanner_metrics_fields(matched), "holding_minutes": holding})
+        trades.append({**trade, "pair": pair, **scanner_metrics_fields(matched)})
     order = {slug: index for index, slug in enumerate(SCANNER_STRATEGY_NAMES)}
     trades.sort(key=lambda trade: (order.get(trade["strategy"], len(order)), trade["coin"]))
     trades.sort(key=lambda trade: trade["opened_ms"] or 0, reverse=True)
@@ -11265,6 +11450,21 @@ def scanner_analytics_table(css: str, headers: list[tuple[str, bool]], rows: lis
     return (
         f'<div class="sc-table-wrap"><table class="sc-table an-table {css}"><thead><tr>{head}</tr></thead>'
         f'<tbody>{"".join(rows)}</tbody></table></div>'
+    )
+
+
+def scanner_feed_provenance_line(rows: list[dict]) -> str:
+    """Feed update time, quote source and trades already open at start, dash for anything null."""
+    dash = "\u2014"
+    updated = [row["updated_ms"] for row in rows if row.get("updated_ms") is not None]
+    when = manila_time(max(updated)) if updated else dash
+    sources = sorted({row["quote_source"] for row in rows if row.get("quote_source")})
+    source_text = ", ".join(sources) if sources else dash
+    recorded = [row["already_open"] for row in rows if isinstance(row.get("already_open"), bool)]
+    already_text = f"{sum(1 for value in recorded if value)} of {len(recorded)}" if recorded else dash
+    return (
+        f'<p class="sc-note an-provenance">Feed updated {html.escape(when)} &middot; '
+        f'Quote source {html.escape(source_text)} &middot; Already open at start {html.escape(already_text)}</p>'
     )
 
 
@@ -11405,6 +11605,7 @@ def scanner_analytics_part(
         )
     elif metrics.get("unread"):
         parts.append(f'<p class="sc-note an-feed">{metrics["unread"]} unreadable metrics lines left out.</p>')
+    parts.append(scanner_feed_provenance_line(closed_rows))
 
     def cell(label: str, text: str, numeric: bool = False, cls: str = "", colspan: int = 0) -> str:
         classes = [name for name in (("num" if numeric else ""), cls) if name]
@@ -11549,6 +11750,27 @@ def scanner_analytics_part(
         block6_rows,
     )
 
+    # 7. Trend at entry, percentages only: prices and SMA50 differ by coin and are not averaged.
+    block7_rows = []
+    for field_name, label in (("trend_sma_distance", "SMA50 distance %"), ("trend_change_24h", "24h change %")):
+        values = [row[field_name] for row in closed_rows if row.get(field_name) is not None]
+        if not values:
+            block7_rows.append(
+                "<tr>" + cell("Metric", label) + cell("Recorded trades", "0", True)
+                + cell("Average / median", "Not recorded yet", cls="an-none", colspan=2) + "</tr>"
+            )
+        else:
+            average, median = scanner_avg_median(values)
+            block7_rows.append(
+                "<tr>" + cell("Metric", label) + cell("Recorded trades", str(len(values)), True)
+                + cell("Average", btc_signed_pct(average), True)
+                + cell("Median", btc_signed_pct(median), True) + "</tr>"
+            )
+    block7 = scanner_analytics_table(
+        "an-trend-entry", [("Metric", False), ("Recorded trades", True), ("Average", True), ("Median", True)],
+        block7_rows,
+    )
+
     blocks = [
         ("Holding minutes by outcome", block1),
         ("Long vs short scorecard", block2),
@@ -11556,6 +11778,7 @@ def scanner_analytics_part(
         ("MAE and MFE %", block4),
         ("Underwater and recovery &mdash; winners", block5),
         ("Post-exit movement &mdash; +15 and +60 min", block6),
+        ("Trend at entry", block7),
     ]
     parts.append(
         '<div class="an-grid">'
@@ -11687,7 +11910,7 @@ def scanner_closed_table(
             + f'<td class="sg-coin" data-label="Coin">{html.escape(row["coin"]) or dash}</td>'
             + scanner_side_cell(row["side"], "Side")
             + scanner_text_cell(row.get("direction"), "Market direction")
-            + scanner_text_cell(row.get("alignment"), "Trend alignment", row.get("trend_rule") or "")
+            + scanner_alignment_cell(row)
             + f'<td class="num" data-label="Size">{btc_usd(row["size"]) if row["size"] is not None else dash}</td>'
             f'<td class="num" data-label="Entry price">{scanner_price(row["entry"]) if row["entry"] is not None else dash}</td>'
             f'<td class="num" data-label="Exit price">{scanner_price(row["exit"]) if row["exit"] is not None else dash}</td>'
