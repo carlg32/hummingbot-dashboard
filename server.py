@@ -703,19 +703,24 @@ def rows_for_type(rows: list[dict], slug: str) -> list[dict]:
     return [row for row in rows if bot_type(row.get("style")) == slug]
 
 
-def pnl_sum(rows: list[dict]) -> tuple[Decimal, int]:
+def pnl_sum(
+    rows: list[dict], market_prices: dict[str, Decimal] | None = None
+) -> tuple[Decimal, int]:
     """Latest-run P&L for these bots, plus how many runs had no P&L read.
 
     A bot with no run and no fills adds nothing; a run whose review left P&L null,
     or whose trading numbers could not be read, is skipped and counted. A BTC Spot
     Directional bot counts with its card's P&L: balances now minus Start capital.
+    When market_prices holds the account snapshot's prices, the BTC bot uses that same
+    price so P&L and balances stay in step.
     """
     total = Decimal(0)
     skipped = 0
     for row in rows:
         if isinstance(row.get("btc"), dict) and not on_standby(row):
             # This bot sells BTC it already held, so its fills alone give no profit.
-            pnl = btc_result(row)["pnl"]
+            btc_price = (market_prices or {}).get("BTC")
+            pnl = btc_result(row, market_price=btc_price)["pnl"]
             if pnl is None:
                 skipped += 1
             else:
@@ -1762,19 +1767,20 @@ def normalize_asset(symbol: str) -> str:
     return BASE_ALIASES.get(key, key)
 
 
-def unit_price_usdt(symbol: str, fill_prices: dict[str, Decimal]) -> Decimal | None:
+def unit_price_usdt(symbol: str, prices: dict[str, Decimal]) -> Decimal | None:
     """USDT price of one unit: stables at $1, otherwise a price from the given map.
 
-    The map is filled from bot fills first, then the local Hummingbot API market rates
-    for anything still missing. An asset with no entry has no price here and is left out
-    of USDT totals and the pie so the card can say so instead of guessing.
+    The map is filled from current market quotes first, with the latest bot fill price
+    only as fallback when no market quote exists. An asset with no entry has no price
+    here and is left out of USDT totals and the pie so the card says so instead of
+    guessing.
     """
     key = normalize_asset(symbol)
     if not key:
         return None
     if key in PAR_QUOTES:
         return Decimal(1)
-    return fill_prices.get(key)
+    return prices.get(key)
 
 
 def collect_fill_prices(container_names: list[str]) -> dict[str, Decimal]:
@@ -1842,7 +1848,7 @@ def _take_usdt_prices(price_map: object, assets: set[str], found: dict[str, Deci
 
 
 def collect_market_prices(assets: set[str]) -> dict[str, Decimal]:
-    """USDT unit prices from the local Hummingbot API for assets with no bot fill.
+    """USDT unit prices from the local Hummingbot API for the requested assets.
 
     Uses the shared ticker pool when it already has a pair, then asks Binance public
     prices for any still missing. Failures leave the asset unpriced so the card notes
@@ -1905,14 +1911,22 @@ def collect_market_prices(assets: set[str]) -> dict[str, Decimal]:
     return found
 
 
+PRICE_SOURCE_MARKET = "market"
+PRICE_SOURCE_FILL = "fill"
+PRICE_SOURCE_STABLE = "stable"
+
+
 def value_account_assets(
-    assets: list[tuple[str, str]], fill_prices: dict[str, Decimal]
+    assets: list[tuple[str, str]],
+    prices: dict[str, Decimal],
+    price_sources: dict[str, str] | None = None,
 ) -> dict:
     """USDT values for one account's non-zero balances.
 
     The card total sums every priced asset, including those under $1. The pie and legend
     keep only slices of at least DUST_USDT. Unpriced assets are listed but left out of
-    both the total and the chart.
+    both the total and the chart. Each priced asset carries the source of its price so
+    the card can show whether a market quote or the last-fill fallback was used.
     """
     priced: list[dict] = []
     unpriced: list[tuple[str, str]] = []
@@ -1922,10 +1936,15 @@ def value_account_assets(
         except Exception:
             unpriced.append((symbol, amount_text))
             continue
-        unit = unit_price_usdt(symbol, fill_prices)
+        unit = unit_price_usdt(symbol, prices)
         if unit is None:
             unpriced.append((symbol, amount_text))
             continue
+        key = normalize_asset(symbol)
+        if key in PAR_QUOTES:
+            source = PRICE_SOURCE_STABLE
+        else:
+            source = (price_sources or {}).get(key)
         usdt = amount * unit
         priced.append(
             {
@@ -1933,6 +1952,7 @@ def value_account_assets(
                 "amount": amount_text,
                 "usdt": usdt,
                 "unit": unit,
+                "source": source,
             }
         )
     priced.sort(key=lambda item: (-item["usdt"], item["symbol"].upper()))
@@ -1946,6 +1966,58 @@ def value_account_assets(
         "unpriced": unpriced,
         "priced_count": len(priced),
     }
+
+
+def btc_candle_price() -> Decimal | None:
+    """The latest daily candle's close, the BTC price shown on the BTC card, or None."""
+    try:
+        market = load_btc_candles()
+    except Exception as exc:
+        logger.warning("BTC candles unavailable: %s", type(exc).__name__)
+        return None
+    return btc_market_price({"btc_market": market})
+
+
+def account_price_snapshot(
+    assets: set[str], container_names: list[str]
+) -> tuple[dict[str, Decimal], dict[str, str]]:
+    """Prices and their sources for every non-stable asset Accounts holds.
+
+    Current market quotes are fetched for every held asset, whether or not a bot fill
+    exists, so a fill price can only fill a gap when no market quote is available. BTC
+    falls back to the BTC card's daily-close market price before any fill price, keeping
+    Accounts in step with the BTC card and its P&L.
+    """
+    wanted = {
+        normalize_asset(asset)
+        for asset in assets
+        if normalize_asset(asset) and normalize_asset(asset) not in PAR_QUOTES
+    }
+    prices: dict[str, Decimal] = {}
+    sources: dict[str, str] = {}
+    if not wanted:
+        return prices, sources
+    market_prices = dict(collect_market_prices(wanted))
+    if "BTC" in wanted and "BTC" not in market_prices:
+        candle_price = btc_candle_price()
+        if candle_price is not None:
+            market_prices["BTC"] = candle_price
+    missing = [
+        asset for asset in sorted(wanted)
+        if not (market_prices.get(asset) is not None and market_prices[asset] > 0)
+    ]
+    fill_prices = collect_fill_prices(container_names) if missing else {}
+    for asset in sorted(wanted):
+        market_price = market_prices.get(asset)
+        if market_price is not None and market_price > 0:
+            prices[asset] = market_price
+            sources[asset] = PRICE_SOURCE_MARKET
+            continue
+        fill_price = fill_prices.get(asset)
+        if fill_price is not None and fill_price > 0:
+            prices[asset] = fill_price
+            sources[asset] = PRICE_SOURCE_FILL
+    return prices, sources
 
 
 def pie_svg(slices: list[dict]) -> str:
@@ -2445,6 +2517,12 @@ def data_age_caption(built_at: float | None) -> str:
     if built_at is None:
         return ""
     return f"Updated {format_age(time.monotonic() - built_at)}"
+
+
+def snapshot_age_caption(built_at: float | None) -> str:
+    if built_at is None:
+        return ""
+    return f"Snapshot updated {format_age(time.monotonic() - built_at)}"
 
 
 def balances_strip(balances: dict | None) -> str:
@@ -4586,8 +4664,15 @@ def build_rows() -> tuple[list[dict], str]:
         except Exception as exc:  # candles cost only the BTC card's chart and values
             logger.warning("BTC candles unavailable: %s", type(exc).__name__)
             market = {"state": "unavailable"}
+        btc_live_price = None
+        try:
+            btc_live_price = collect_market_prices({"BTC"}).get("BTC")
+        except Exception as exc:  # a missing quote falls back to the daily close on the card
+            logger.warning("BTC market quote unavailable: %s", type(exc).__name__)
         for row in btc_rows:
             row["btc_market"] = market
+            if btc_live_price is not None and btc_live_price > 0:
+                row["btc_live_price"] = btc_live_price
 
     def attach_balances(row: dict) -> dict:
         if not row["wallet"]:
@@ -4617,9 +4702,10 @@ def build_accounts() -> tuple[list[dict], str]:
 
     The bridge decrypts each connector that has keys, so the Accounts page lists those
     venues (Binance, Hyperliquid, GRVT, and the rest) rather than only strategy legs.
-    Each row also carries a USDT valuation from stables at $1, bot fill prices, and
-    local market rates for anything still missing (so vault holdings like BTC join the
-    card and page totals when priced above dust). Containers are read in parallel;
+    Each row also carries a USDT valuation from stables at $1, current market quotes for
+    every held asset, and the latest bot fill price only as a fallback when no market
+    quote exists (so vault holdings like BTC join the card and page totals when priced
+    above dust). Containers are read in parallel;
     their balance sweeps share BRIDGE_SLOT up to BRIDGE_CONCURRENCY at a time, and the
     password-free connectors listings run on their own CONNECTOR_SLOT so they never
     queue behind a sweep. Each container still makes one balance call and shares
@@ -4664,7 +4750,6 @@ def build_accounts() -> tuple[list[dict], str]:
         for part in pool.map(one_container, names):
             collected.extend(part)
         running_in = running_future.result()
-    fill_prices = collect_fill_prices(names)
     rows = merge_account_rows(collected)
     rows = apply_account_labels(rows, load_account_labels())
     # Dropped here, after labels add label-only Vault cards, so the Total Balance, the
@@ -4675,17 +4760,16 @@ def build_accounts() -> tuple[list[dict], str]:
     ]
     for row in rows:
         row["running_in"] = list(running_in.get(row.get("account") or "", []))
-    needed: set[str] = set()
+    held: set[str] = set()
     for row in rows:
         for symbol, _amount in row.get("assets") or []:
-            key = normalize_asset(symbol)
-            if key and key not in PAR_QUOTES and key not in fill_prices:
-                needed.add(key)
-    # Fills win when both sources have a price; market rates only fill the gaps.
-    prices = dict(collect_market_prices(needed))
-    prices.update(fill_prices)
+            held.add(symbol)
+    # Market quotes always win; bot fills only stand in where no market quote exists.
+    prices, price_sources = account_price_snapshot(held, names)
     for row in rows:
-        row["valuation"] = value_account_assets(row.get("assets") or [], prices)
+        row["valuation"] = value_account_assets(
+            row.get("assets") or [], prices, price_sources
+        )
     return rows, ""
 
 
@@ -4939,6 +5023,7 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .bal-row dd { margin: 3px 0 0; font: 600 14px/1.35 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--ink); overflow-wrap: anywhere; }
 .bal-row dd.bal-none { font: 500 12.5px/1.4 system-ui, sans-serif; color: var(--muted); }
 .bal-asof { margin-top: 7px; font-size: 12px; color: var(--muted); }
+.acct-fresh { margin: -5px 0 0; }
 .bal-unavailable { border: 1px dashed var(--line); border-radius: 10px; padding: 9px 10px; }
 .unl { margin-top: 7px; text-align: center; font-size: 12px; color: var(--muted); }
 .markets table { width: 100%; border-collapse: separate; border-spacing: 0 8px; margin: -8px 0; }
@@ -5607,7 +5692,15 @@ def btc_balance_view(row: dict, price: Decimal | None) -> dict:
 
 
 def btc_market_price(row: dict) -> Decimal | None:
-    """The latest daily candle's close, which is the BTC price now, or None."""
+    """The current market BTC price, the latest daily close as fallback, or None."""
+    live = row.get("btc_live_price")
+    if live is not None:
+        try:
+            quote = Decimal(str(live))
+        except Exception:
+            quote = None
+        if quote is not None and quote.is_finite() and quote > 0:
+            return quote
     market = row.get("btc_market") if isinstance(row.get("btc_market"), dict) else {}
     candles = market.get("candles") if market.get("state") == "ok" else None
     try:
@@ -5617,13 +5710,13 @@ def btc_market_price(row: dict) -> Decimal | None:
     return price if price.is_finite() and price > 0 else None
 
 
-def btc_result(row: dict) -> dict:
+def btc_result(row: dict, market_price: Decimal | None = None) -> dict:
     """Start capital, fixed at the bot's first start, and P&L: balances now minus it."""
     btc = row.get("btc") if isinstance(row.get("btc"), dict) else {}
     config = btc.get("config") if isinstance(btc.get("config"), dict) else {}
     starting_btc = config.get("starting_btc")
     start_price = btc.get("start_price")
-    price = btc_market_price(row)
+    price = market_price if market_price is not None else btc_market_price(row)
     balance = btc_balance_view(row, price)
     start_capital = pnl = None
     if starting_btc is not None and start_price is not None:
@@ -6342,6 +6435,34 @@ def document(
     return page.encode()
 
 
+def account_market_prices(accounts: list[dict]) -> dict[str, Decimal]:
+    """Market prices used in the account valuations, keyed by normalized asset.
+
+    The Dashboard's BTC P&L reads the same price as the account snapshot, so a price
+    move changes Current Balances and Current P&L by the same amount and Start Balance
+    stays fixed between refreshes.
+    """
+    prices: dict[str, Decimal] = {}
+    for row in accounts:
+        if row.get("unavailable"):
+            continue
+        valuation = account_valuation(row)
+        for item in list(valuation.get("slices") or []) + list(valuation.get("dust") or []):
+            if item.get("source") != PRICE_SOURCE_MARKET:
+                continue
+            key = normalize_asset(item.get("symbol") or "")
+            unit = item.get("unit")
+            if not key or key in prices:
+                continue
+            try:
+                price = unit if isinstance(unit, Decimal) else Decimal(str(unit))
+            except Exception:
+                continue
+            if price.is_finite() and price > 0:
+                prices[key] = price
+    return prices
+
+
 def account_totals(accounts: list[dict]) -> tuple[Decimal, dict, dict]:
     """Total Balance, account counts and USDT totals split Spot, Perps and Vault.
 
@@ -6947,7 +7068,9 @@ def balance_cards_section(
 
     Start Balance is what the two profit-making strategies started with: current balances less
     BTC Spot Directional's and Spot XEMM's profits, so Current P&L is the two together. Perps
-    XEMM's own P&L stays on its Bots row and never enters these cards.
+    XEMM's own P&L stays on its Bots row and never enters these cards. Both sides use the same
+    market prices, so a price move moves Current Balances and Current P&L together and leaves
+    Start Balance fixed.
     """
     placeholder = count_value
     pnl = btc_pnl + spot_total if btc_pnl is not None and spot_total is not None else None
@@ -7002,12 +7125,14 @@ def bots_section(
     accounts_ready: bool,
     inventory: dict | None,
     now: datetime,
+    market_prices: dict[str, Decimal] | None = None,
 ) -> str:
     """1g-1j: Bots, one row per connected type, each with its own balances and P&L.
 
     A type with no bots is left out entirely. Each row's Current Balances sums the full account
     valuations of the connectors its bots use (each account once), Start Balance is that less
     the type's own P&L, and Current P&L is the same figure the type's page header shows.
+    market_prices holds the same account-snapshot prices the balance totals use.
     """
     parts = [
         '<section class="pnl-section bots-section" aria-label="Bots">',
@@ -7030,7 +7155,7 @@ def bots_section(
         if slug == SPOT_XEMM_SLUG:
             pnl, notes = spot_tile_figures(inventory, now)
         else:
-            pnl, skipped = pnl_sum(type_rows)
+            pnl, skipped = pnl_sum(type_rows, market_prices=market_prices)
             notes = [skipped_note(skipped)] if skipped else []
         balances = type_balance_total(type_rows, accounts or []) if accounts_ready else None
         if balances is not None and pnl is not None:
@@ -7100,20 +7225,29 @@ def dashboard_body(
     if accounts_ready:
         grand, counts, totals = account_totals(accounts or [])
         count_value = str(len(accounts or []))
+        market_prices = account_market_prices(accounts or [])
     else:
         grand, counts, totals = None, None, None
         count_value = "Unavailable" if accounts_problem else "Loading"
+        market_prices = {}
     if accounts_problem:
         body.append(f"<p class='problem'>{html.escape(accounts_problem)}</p>")
     now = now or datetime.now(timezone.utc)
-    btc_pnl, btc_skipped = pnl_sum(rows_for_type(rows, BTC_SPOT_SLUG))
+    btc_pnl, btc_skipped = pnl_sum(
+        rows_for_type(rows, BTC_SPOT_SLUG), market_prices=market_prices
+    )
     spot_total, _spot_notes = spot_tile_figures(inventory, now)
     body.append(
         balance_cards_section(
-            accounts_ready, grand, counts, totals, count_value, btc_pnl, btc_skipped, spot_total,
+            accounts_ready, grand, counts, totals, count_value, btc_pnl, btc_skipped,
+            spot_total,
         )
     )
-    body.append(bots_section(rows, accounts, accounts_ready, inventory, now))
+    body.append(
+        bots_section(
+            rows, accounts, accounts_ready, inventory, now, market_prices=market_prices
+        )
+    )
 
     if untyped:
         untyped_standby = [row.get("bot") or "Unknown bot" for row in untyped if on_standby(row)]
@@ -11662,6 +11796,54 @@ def account_valuation(row: dict) -> dict:
     return value_account_assets(row.get("assets") or [], {})
 
 
+def valuation_price_source_text(valuation: dict) -> str:
+    """Plain words naming the price source used for each non-stable holding."""
+    items = list(valuation.get("slices") or []) + list(valuation.get("dust") or [])
+    non_stable = [
+        item for item in items
+        if normalize_asset(item.get("symbol") or "") not in PAR_QUOTES
+    ]
+    if not non_stable:
+        return "Prices: stablecoins at $1" if items else ""
+    market = sorted(
+        {str(item.get("symbol") or "") for item in non_stable
+         if item.get("source") == PRICE_SOURCE_MARKET}, key=str.upper
+    )
+    fill = sorted(
+        {str(item.get("symbol") or "") for item in non_stable
+         if item.get("source") == PRICE_SOURCE_FILL}, key=str.upper
+    )
+    unknown = sorted(
+        {str(item.get("symbol") or "") for item in non_stable
+         if item.get("source") not in {PRICE_SOURCE_MARKET, PRICE_SOURCE_FILL}}, key=str.upper
+    )
+    parts = []
+    if market:
+        parts.append(
+            f"market quote for {', '.join(market)}" if fill or unknown else "market quotes"
+        )
+    if fill:
+        parts.append(f"last fill fallback for {', '.join(fill)}")
+    if unknown:
+        parts.append(f"source not recorded for {', '.join(unknown)}")
+    return "Prices: " + "; ".join(parts)
+
+
+def account_freshness_text(row: dict, valuation: dict) -> str:
+    """The real exchange or chain read age and the price source used by one card."""
+    if row.get("balance_source") == "chain":
+        when = f"Read from the chain &middot; {html.escape(chain_age(row.get('fetched_unix')))}"
+    elif row.get("fetched_at") is not None:
+        when = (
+            "Reported by the exchanges &middot; "
+            + html.escape(cache_caption(row.get("fetched_at")))
+        )
+    else:
+        when = "Reported by the exchanges &middot; fetch time not recorded"
+    source = valuation_price_source_text(valuation)
+    return when + (f" &middot; {html.escape(source)}" if source else "")
+
+
 def account_card(row: dict) -> str:
     venue = html.escape(row.get("venue") or "Venue")
     account = html.escape(row.get("account") or "")
@@ -11696,6 +11878,11 @@ def account_card(row: dict) -> str:
             parts.append(
                 f'<p class="bal-asof">No non-zero balances reported &middot; {chain_age(row.get("fetched_unix"))}</p>'
             )
+        elif row.get("fetched_at") is not None:
+            parts.append(
+                '<p class="bal-asof">No non-zero balances reported &middot; '
+                f'{html.escape(cache_caption(row.get("fetched_at")))}</p>'
+            )
         else:
             parts.append('<p class="bal-asof">No non-zero balances reported</p>')
     else:
@@ -11705,6 +11892,9 @@ def account_card(row: dict) -> str:
         parts.append(
             f'<p class="acct-total">{html.escape(money(total))}'
             "<span>USDT equivalent</span></p>"
+        )
+        parts.append(
+            f'<p class="bal-asof acct-fresh">{account_freshness_text(row, valuation)}</p>'
         )
         parts.append('<section class="balances" aria-label="Account balances">')
         if slices:
@@ -11730,7 +11920,7 @@ def accounts_body(accounts: list[dict], problem: str, built_at: float | None = N
         '<header class="head"><div><h1>Accounts</h1>',
         "<p>Read only. Connected Hummingbot venue accounts and the balances each exchange reports.</p>",
     ]
-    age = data_age_caption(built_at)
+    age = snapshot_age_caption(built_at)
     if age:
         body.append(f'<p class="acct">{html.escape(age)}</p>')
     body.append("</div>")
