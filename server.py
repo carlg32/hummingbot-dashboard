@@ -29,7 +29,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 HOST = "127.0.0.1"
 PORT = 8091
@@ -158,6 +158,8 @@ SCANNER_STATUS_FILE = "status.json"
 SCANNER_SIGNALS_FILE = "signals.jsonl"
 SCANNER_STATE_FILE = "state.json"
 SCANNER_TRADES_FILE = "trades.jsonl"
+# Optional trade-quality feed the Strategy Lab writes beside the scanner's records.
+SCANNER_METRICS_FILE = "metrics.jsonl"
 # The run's own settings, copied into the records folder at the start: the paper balance each
 # strategy starts with is read from here, never assumed.
 SCANNER_CONFIG_FILE = "code/config_scanner_{version}.yml"
@@ -209,6 +211,8 @@ SCANNER_FIELDS = {
     "result_net": "net_pnl_usdt",
     "result_balance": "virtual_balance_usdt",
     # trades.jsonl: one object per closed paper trade, appended when it closes.
+    "closed_trade_id": "trade_id",
+    "closed_pair": "pair",
     "closed_strategy": "strategy",
     "closed_coin": "coin",
     "closed_side": "side",
@@ -222,6 +226,25 @@ SCANNER_FIELDS = {
     "closed_opened": "entry_ts_utc",
     "closed_closed": "exit_ts_utc",
     "closed_reason": "close_reason",
+    # metrics.jsonl: one object per line, optional trade-quality feed (missing is normal).
+    "metrics_trade_id": "trade_id",
+    "metrics_strategy": "strategy",
+    "metrics_pair": "pair",
+    "metrics_side": "side",
+    "metrics_status": "status",
+    "metrics_entry_ts": "entry_ts_utc",
+    "metrics_exit_ts": "exit_ts_utc",
+    "metrics_holding": "holding_minutes",
+    "metrics_direction": "market_direction_at_entry",
+    "metrics_alignment": "trend_alignment",
+    "metrics_trend_rule": "trend_rule",
+    "metrics_mae": "mae_pct",
+    "metrics_mfe": "mfe_pct",
+    "metrics_underwater": "underwater_minutes",
+    "metrics_recovery": "recovery_minutes",
+    "metrics_post_15": "post_exit_move_15m_pct",
+    "metrics_post_60": "post_exit_move_60m_pct",
+    "metrics_updated": "updated_at",
 }
 # Why a closed trade closed, from the v1 controllers and paper classes the scanner runs.
 SCANNER_CLOSE_REASONS = {
@@ -243,6 +266,15 @@ SCANNER_CELL_STATES = {
 }
 SCANNER_SIDES = {"long": "Long", "short": "Short"}
 SCANNER_ACTIONS = {"opened": "Opened", "skipped": "Skipped"}
+# Metrics feed words, accepting the display words and the underscore forms.
+SCANNER_DIRECTIONS = {"up": "Up", "down": "Down", "sideways": "Sideways"}
+SCANNER_TREND_ALIGNMENTS = {
+    "with trend": "With trend",
+    "against trend": "Against trend",
+    "neutral": "Neutral",
+    "unknown": "Unknown",
+}
+SCANNER_FEED_SIDES = {"long": "BUY", "buy": "BUY", "short": "SELL", "sell": "SELL"}
 # Grid columns, Squeeze Breakout first and Kalman SuperTrend second as they are switched on;
 # each has its id in the files, its name, and the short name the grid uses on phones.
 SCANNER_STRATEGIES = (
@@ -3767,6 +3799,7 @@ def parse_scanner_state(raw: bytes) -> dict | None:
                 "entry": scanner_positive(dry_run_decimal(held.get(fields["position_entry"]))),
                 "qty": scanner_positive(dry_run_decimal(held.get(fields["position_qty"]))),
                 "opened_ms": btc_timestamp_ms(held.get(fields["position_time"])),
+                "trade_id": scanner_text(held.get(fields["metrics_trade_id"]), 80),
                 "stop": stop,
                 "at_entry": at_entry,
                 "bid": bid,
@@ -3808,6 +3841,8 @@ def parse_scanner_trades(raw: bytes) -> dict:
             size = entry * qty
         rows.append(
             {
+                "trade_id": scanner_text(item.get(fields["closed_trade_id"]), 80),
+                "pair": dry_run_record_pair(item) or "",
                 "strategy": scanner_text(item.get(fields["closed_strategy"])).lower(),
                 "coin": scanner_text(item.get(fields["closed_coin"])),
                 "side": dry_run_side(item.get(fields["closed_side"])),
@@ -3826,6 +3861,141 @@ def parse_scanner_trades(raw: bytes) -> dict:
         range(len(rows)), key=lambda i: (rows[i]["closed_ms"] is not None, rows[i]["closed_ms"] or 0, i), reverse=True
     )
     return {"rows": [rows[i] for i in order], "unread": unread}
+
+
+def scanner_word(value: object, known: dict) -> str:
+    """A feed word matched against its table, accepting display words and underscore forms."""
+    if not isinstance(value, str):
+        return ""
+    text = " ".join(value.replace("_", " ").strip().lower().split())
+    return known.get(text, "")
+
+
+def scanner_feed_number(value: object) -> Decimal | None:
+    """A finite feed number; text, true/false, NaN and infinity read as missing."""
+    number = dry_run_decimal(value)
+    if number is None or abs(number) >= Decimal("1e15"):
+        return None
+    return number
+
+
+def parse_scanner_metrics(raw: bytes) -> dict:
+    """Readable metrics.jsonl rows, one per trade, and how many lines could not be read.
+
+    A repeated trade_id keeps the row with the newest valid updated_at, and the later line on a
+    tie. Every number is checked as finite and a missing field stays None, never zero.
+    """
+    fields = SCANNER_FIELDS
+    rows, unread = [], 0
+    for line_no, line in enumerate(raw.decode("utf-8", errors="replace").splitlines()):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            item = None
+        if not isinstance(item, dict):
+            unread += 1
+            continue
+        rows.append(
+            {
+                "line": line_no,
+                "trade_id": scanner_text(item.get(fields["metrics_trade_id"]), 80),
+                "strategy": scanner_text(item.get(fields["metrics_strategy"])).lower(),
+                "pair": dry_run_pair_text(item.get(fields["metrics_pair"])) or scanner_text(item.get(fields["metrics_pair"])),
+                "side": SCANNER_FEED_SIDES.get(scanner_text(item.get(fields["metrics_side"])).lower(), ""),
+                "status": scanner_text(item.get(fields["metrics_status"])).lower(),
+                "entry_ms": btc_timestamp_ms(item.get(fields["metrics_entry_ts"])),
+                "exit_ms": btc_timestamp_ms(item.get(fields["metrics_exit_ts"])),
+                "holding_minutes": scanner_feed_number(item.get(fields["metrics_holding"])),
+                "direction": scanner_word(item.get(fields["metrics_direction"]), SCANNER_DIRECTIONS) or None,
+                "alignment": scanner_word(item.get(fields["metrics_alignment"]), SCANNER_TREND_ALIGNMENTS) or None,
+                "trend_rule": scanner_text(item.get(fields["metrics_trend_rule"]), 200),
+                "mae_pct": scanner_feed_number(item.get(fields["metrics_mae"])),
+                "mfe_pct": scanner_feed_number(item.get(fields["metrics_mfe"])),
+                "underwater_minutes": scanner_feed_number(item.get(fields["metrics_underwater"])),
+                "recovery_minutes": scanner_feed_number(item.get(fields["metrics_recovery"])),
+                "post_15": scanner_feed_number(item.get(fields["metrics_post_15"])),
+                "post_60": scanner_feed_number(item.get(fields["metrics_post_60"])),
+                "updated_ms": btc_timestamp_ms(item.get(fields["metrics_updated"])),
+            }
+        )
+    newest_by_id = {}
+    for row in rows:
+        trade_id = row["trade_id"]
+        if not trade_id:
+            continue
+        key = (row["updated_ms"] is not None, row["updated_ms"] or 0, row["line"])
+        previous = newest_by_id.get(trade_id)
+        if previous is None or key >= (previous["updated_ms"] is not None, previous["updated_ms"] or 0, previous["line"]):
+            newest_by_id[trade_id] = row
+    kept_ids = {id(row) for row in newest_by_id.values()}
+    kept = [row for row in rows if not row["trade_id"] or id(row) in kept_ids]
+    return {"rows": kept, "unread": unread}
+
+
+def scanner_feed_index(rows: list[dict]) -> tuple[dict, dict]:
+    """Feed rows by trade_id and by normalized (strategy, pair, side, entry s, exit s)."""
+    by_id, by_sig = {}, {}
+    for row in rows:
+        if row["trade_id"]:
+            by_id[row["trade_id"]] = row
+        signature = (
+            row["strategy"],
+            dry_run_pair_text(row["pair"]) or "",
+            row["side"],
+            None if row["entry_ms"] is None else row["entry_ms"] // 1000,
+            None if row["exit_ms"] is None else row["exit_ms"] // 1000,
+        )
+        by_sig.setdefault(signature, []).append(row)
+    return by_id, by_sig
+
+
+def scanner_feed_match(
+    record_id: str,
+    strategy: str,
+    pair: str,
+    side: str,
+    entry_ms: int | None,
+    exit_ms: int | None,
+    closed: bool,
+    index: tuple[dict, dict],
+) -> dict | None:
+    """The one feed row for a trade: by trade_id when the record has one, else by its signature."""
+    by_id, by_sig = index
+    if record_id:
+        return by_id.get(record_id)
+    signature = (
+        (strategy or "").lower(),
+        dry_run_pair_text(pair) or "",
+        side or "",
+        None if entry_ms is None else entry_ms // 1000,
+        (None if exit_ms is None else exit_ms // 1000) if closed else None,
+    )
+    matches = by_sig.get(signature) or []
+    return matches[0] if len(matches) == 1 else None
+
+
+def scanner_metrics_fields(matched: dict | None) -> dict:
+    """The feed-only fields of one matched row, each missing when not recorded."""
+    if matched is None:
+        matched = {}
+    return {
+        "direction": matched.get("direction"),
+        "alignment": matched.get("alignment"),
+        "trend_rule": matched.get("trend_rule") or "",
+        "mae_pct": matched.get("mae_pct"),
+        "mfe_pct": matched.get("mfe_pct"),
+        "underwater_minutes": matched.get("underwater_minutes"),
+        "recovery_minutes": matched.get("recovery_minutes"),
+        "post_15": matched.get("post_15"),
+        "post_60": matched.get("post_60"),
+    }
+
+
+def scanner_feed_rows(version: dict) -> list[dict]:
+    metrics = version.get("metrics") if isinstance(version.get("metrics"), dict) else {}
+    return list(metrics.get("rows") or ()) if metrics.get("file") == "ok" else []
 
 
 def parse_scanner_start(raw: bytes) -> Decimal | None:
@@ -3858,7 +4028,7 @@ def read_scanner_version(version: str, read_ms: int) -> dict:
         result["state"] = {"file": "ok", **parsed} if parsed is not None else {"file": "unreadable"}
     result["started"] = result["status"]["file"] != "missing" or result["state"]["file"] != "missing"
     if not result["started"]:
-        result.update(signals={"file": "missing"}, trades={"file": "missing"}, start=None)
+        result.update(signals={"file": "missing"}, trades={"file": "missing"}, metrics={"file": "missing"}, start=None)
         return result
     # signals.jsonl and trades.jsonl only grow, so a long one is read from its newest whole lines.
     status, raw = dry_run_pull(f"{folder}/{SCANNER_SIGNALS_FILE}", keep_tail=True)
@@ -3870,6 +4040,13 @@ def read_scanner_version(version: str, read_ms: int) -> dict:
         result["trades"] = {"file": "ok", "rows": [], "unread": 0}
     else:
         result["trades"] = {"file": "failed"}
+    status, raw = dry_run_pull(f"{folder}/{SCANNER_METRICS_FILE}", keep_tail=True)
+    if status == "ok":
+        result["metrics"] = {"file": "ok", **parse_scanner_metrics(raw)}
+    elif status == "missing":
+        result["metrics"] = {"file": "missing", "rows": [], "unread": 0}
+    else:
+        result["metrics"] = {"file": "failed"}
     status, raw = dry_run_pull(f"{folder}/{SCANNER_CONFIG_FILE.format(version=version)}")
     result["start"] = parse_scanner_start(raw) if status == "ok" else None
     return result
@@ -9845,7 +10022,9 @@ DRY_RUN_CSS = """
 """
 
 
-def dry_run_body(slug: str, snapshot: dict, problem: str = "", built_at: float | None = None) -> str:
+def dry_run_body(
+    slug: str, snapshot: dict, problem: str = "", built_at: float | None = None, pair_filter: str = "",
+) -> str:
     run = DRY_RUN_BY_SLUG[slug]
     runs = snapshot.get("runs") if isinstance(snapshot.get("runs"), dict) else {}
     entry = runs.get(slug) if isinstance(runs.get(slug), dict) else {}
@@ -9875,7 +10054,7 @@ def dry_run_body(slug: str, snapshot: dict, problem: str = "", built_at: float |
     # Before the first snapshot there is no scanner reading at all, which is not "not started".
     if isinstance(snapshot.get("scanner"), dict):
         cards += "".join(
-            scanner_strategy_card(slug, run["name"], version, markets)
+            scanner_strategy_card(slug, run["name"], version, markets, pair_filter)
             for version in scanner_versions(snapshot)
         )
     body.append(f'<div class="grid btc-grid">{cards}</div>')
@@ -9883,12 +10062,14 @@ def dry_run_body(slug: str, snapshot: dict, problem: str = "", built_at: float |
     return "".join(body)
 
 
-def dry_run_page(slug: str, snapshot: dict, problem: str = "", built_at: float | None = None) -> bytes:
+def dry_run_page(
+    slug: str, snapshot: dict, problem: str = "", built_at: float | None = None, pair_filter: str = "",
+) -> bytes:
     """One paper run's page under the Dry Runs rail icon, with its own named tabs."""
     return document(
         f"{DRY_RUN_BY_SLUG[slug]['name']} · Hummingbot",
         "dryruns",
-        dry_run_body(slug, snapshot, problem=problem, built_at=built_at),
+        dry_run_body(slug, snapshot, problem=problem, built_at=built_at, pair_filter=pair_filter),
         tabs=dry_run_tabs(slug),
         extra_css=DRY_RUN_CSS + SCANNER_CSS,
         extra_body=SCANNER_CHART_SCRIPTS,
@@ -9912,6 +10093,11 @@ SCANNER_PART_LINES = {
         f"Will show one bar per switched-on strategy, counting its closed paper trades up to "
         f"{SCANNER_TRADES_TARGET}."
     ),
+    "analytics": (
+        "Will show closed paper trades by outcome, side, exit reason and pair: trade counts with "
+        "averages and medians, worst dip and best gain, time underwater and to recovery, and "
+        "movement after exit."
+    ),
     "signals": (
         "Will list every signal, newest first: its time, coin, strategy, side, whether a trade "
         "opened or was skipped, and the reason in plain words."
@@ -9928,11 +10114,14 @@ SCANNER_STATE_MEANINGS = {
 SCANNER_SIGNAL_COLUMNS = ("Time", "Coin", "Strategy", "Side", "Result", "Reason")
 SCANNER_FILES_HTML = " &middot; ".join(
     f"<code>{name}</code>"
-    for name in (SCANNER_STATUS_FILE, SCANNER_SIGNALS_FILE, SCANNER_STATE_FILE, SCANNER_TRADES_FILE)
+    for name in (
+        SCANNER_STATUS_FILE, SCANNER_SIGNALS_FILE, SCANNER_STATE_FILE, SCANNER_TRADES_FILE,
+        SCANNER_METRICS_FILE,
+    )
 )
 
 SCANNER_CSS = """
-.card[data-style="scanner"] { --acc: var(--mm); min-height: 0; gap: 16px; padding: 18px 20px 16px; }
+.card[data-style="scanner"] { --acc: var(--mm); min-height: 0; min-width: 0; gap: 16px; padding: 18px 20px 16px; }
 .sc-card h2 { margin: 0; font: 28px/1.1 Georgia, serif; }
 .sc-intro { font-size: 13.5px; color: var(--soft); }
 .sc-part { padding: 12px 14px; background: var(--bg); border: 1px solid var(--line); border-radius: 12px; min-width: 0; }
@@ -10007,7 +10196,7 @@ SCANNER_CSS = """
 .sc-table { width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; }
 .sc-table th, .sc-table td { padding: 8px 0 8px 14px; text-align: left; vertical-align: top; border-top: 1px solid var(--line); color: var(--ink); white-space: nowrap; }
 .sc-table th:first-child, .sc-table td:first-child { padding-left: 0; }
-.sc-table thead th { border-top: none; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.sc-table thead th { border-top: none; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); white-space: normal; }
 .sc-table .num { text-align: right; }
 .sc-table td.pos { color: var(--ok); }
 .sc-table td.neg { color: var(--bad); }
@@ -10090,6 +10279,36 @@ SCANNER_CSS = """
   .sc-grid thead th { text-transform: none; }
   .sc-grid tbody th { font-size: 10.5px; }
   .sc-cell span { font-size: 10px; }
+}
+.an-filters { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.an-filter { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; font-size: 12.5px; color: var(--muted); }
+.an-filter > span:first-child { font-weight: 650; color: var(--soft); }
+.an-filter a, .an-filter .an-cur {
+  padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); text-decoration: none; white-space: nowrap;
+}
+.an-filter a { color: var(--soft); background: var(--card); }
+.an-filter a:hover { color: var(--ink); }
+.an-filter .an-cur {
+  color: var(--ink); background: color-mix(in srgb, var(--mm) 22%, var(--card));
+  border-color: color-mix(in srgb, var(--mm) 45%, var(--line));
+}
+.an-open { margin-top: 8px; }
+.an-summary { margin-top: 4px; color: var(--soft); }
+.an-feed { margin-top: 4px; color: var(--soft); }
+.an-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
+.an-block { padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); min-width: 0; }
+.an-block h4 { margin: 0 0 6px; font-size: 13.5px; }
+.an-block .sc-note { margin: 0; }
+.an-table th, .an-table td { padding: 6px 0 6px 10px; }
+.an-table td.an-none { color: var(--muted); white-space: normal; }
+.an-pair-block { margin-top: 10px; }
+.an-sel td { background: color-mix(in srgb, var(--mm) 10%, transparent); }
+@media (max-width: 900px) {
+  .an-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 600px) {
+  .sc-table.an-table tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .an-block { padding: 8px; }
 }
 """
 
@@ -10299,6 +10518,7 @@ def scanner_signals_part(
     size: int = SCANNER_SIGNAL_PAGE_DEFAULT,
     page: int = 1,
     base: str = SCANNER_PATH,
+    filter_params: list[tuple[str, str]] | None = None,
 ) -> str:
     """The latest signals, newest first, paged by the server: 10 rows by default, 50 and 100 on
     ask, with Prev and Next links that carry the chosen page size through the query string."""
@@ -10338,8 +10558,12 @@ def scanner_signals_part(
             f'<td class="sg-reason">{html.escape(row["reason"]) or dash}</td>'
             "</tr>"
         )
+    extras = [(key, value) for key, value in (filter_params or []) if value]
+
     def pager_link(page_size: int, page_number: int, label: str, cls: str) -> str:
-        return f'<a class="{cls}" href="{base}?signals={page_size}&amp;page={page_number}">{label}</a>'
+        params = [("signals", str(page_size)), ("page", str(page_number))] + extras
+        href = html.escape(f"{base}?{urlencode(params)}", quote=True)
+        return f'<a class="{cls}" href="{href}">{label}</a>'
 
     sizes = []
     for option in SCANNER_SIGNAL_PAGE_SIZES:
@@ -10463,21 +10687,48 @@ def scanner_trade_chart(trade: dict, market: dict | None, dom_id: str, columns: 
     )
 
 
+def scanner_feed_note(version: dict | None) -> str:
+    """One short note under a trade table naming the feed source and snapshot read time."""
+    read_ms = version.get("read_ms") if isinstance(version, dict) else None
+    when = html.escape(manila_time(read_ms)) if read_ms is not None else "&mdash;"
+    return (
+        f'<p class="sc-note">Market direction, trend alignment and holding fields come from '
+        f'<code>{SCANNER_METRICS_FILE}</code>; snapshot read {when}. Missing fields show a dash.</p>'
+    )
+
+
+def scanner_whole_minutes(value: Decimal | None) -> str:
+    if value is None:
+        return "&mdash;"
+    return f"{int(value.quantize(Decimal(1), rounding=ROUND_HALF_UP)):,} min"
+
+
+def scanner_text_cell(value: str | None, label: str, title: str = "") -> str:
+    if not value:
+        return f'<td data-label="{html.escape(label, quote=True)}" title="Not recorded yet">&mdash;</td>'
+    attrs = f' title="{html.escape(title, quote=True)}"' if title else ""
+    return f'<td data-label="{html.escape(label, quote=True)}"{attrs}>{html.escape(value)}</td>'
+
+
 def scanner_open_table(
     trades: list[dict], version: str | None, with_strategy: bool, markets: dict | None = None,
+    read_ms: int | None = None, pair_filter: str = "",
 ) -> str:
-    """Open paper trades, newest first: coin, side, size in USDT, entry, price now, unrealised
-    result, stop-loss and the Manila time it opened, with each one's strategy on the Scanner tab.
-    Each row's coin opens an accordion with that coin's daily chart from the snapshot's candles."""
+    """Open paper trades, newest first: coin, side, market direction, trend alignment, size in
+    USDT, entry, price now, unrealised result, stop-loss, opening time and running holding
+    minutes, with each one's strategy on the Scanner tab. Each row's coin opens an accordion with
+    that coin's daily chart from the snapshot's candles."""
     dash = "&mdash;"
     heads = (["Strategy"] if with_strategy else []) + [
-        "Coin", "Side", "Size", "Entry price", "Price now", "Unrealised", "Stop-loss", "Opened",
+        "Coin", "Side", "Market direction", "Trend alignment", "Size", "Entry price", "Price now",
+        "Unrealised", "Stop-loss", "Opened", "Holding (running)",
     ]
-    numeric = {"Size", "Entry price", "Price now", "Unrealised", "Stop-loss"}
+    numeric = {"Size", "Entry price", "Price now", "Unrealised", "Stop-loss", "Holding (running)"}
     num = ' class="num"'
     head = "".join(f'<th scope="col"{num if name in numeric else ""}>{name}</th>' for name in heads)
     rows = []
     safe_version = html.escape(version or "x")
+    pair_q = f"?pair={quote(pair_filter, safe='')}" if pair_filter else ""
     for index, trade in enumerate(trades):
         dom_id = f"otc-{safe_version}-{index}"
         cells = []
@@ -10485,7 +10736,7 @@ def scanner_open_table(
             name = html.escape(scanner_strategy_name(trade["strategy"]))
             if trade["strategy"] in DRY_RUN_BY_SLUG:
                 anchor = f"#scanner-{version}" if version else ""
-                name = f'<a class="ot-link" href="/dry-runs/{trade["strategy"]}{anchor}">{name}</a>'
+                name = f'<a class="ot-link" href="/dry-runs/{trade["strategy"]}{pair_q}{anchor}">{name}</a>'
             cells.append(f'<td class="ot-strategy" data-label="Strategy">{name}</td>')
         cells.append(
             f'<td class="sg-coin" data-label="Coin">'
@@ -10493,6 +10744,8 @@ def scanner_open_table(
             f'aria-controls="{dom_id}" title="Daily chart">{html.escape(trade["coin"])}</button></td>'
         )
         cells.append(scanner_side_cell(trade["side"], "Side"))
+        cells.append(scanner_text_cell(trade.get("direction"), "Market direction"))
+        cells.append(scanner_text_cell(trade.get("alignment"), "Trend alignment", trade.get("trend_rule") or ""))
         size = btc_usd(trade["size"]) if trade["size"] is not None else dash
         cells.append(f'<td class="num" data-label="Size">{size}</td>')
         entry = scanner_price(trade["entry"]) if trade["entry"] is not None else dash
@@ -10516,38 +10769,81 @@ def scanner_open_table(
         cells.append(f'<td class="num" data-label="Stop-loss">{stop}</td>')
         opened = html.escape(manila_time(trade["opened_ms"])) if trade["opened_ms"] is not None else dash
         cells.append(f'<td class="ot-time" data-label="Opened">{opened}</td>')
+        holding = scanner_whole_minutes(trade.get("holding_minutes"))
+        if trade.get("holding_minutes") is None:
+            cells.append(f'<td class="num" data-label="Holding (running)" title="Not recorded yet">{dash}</td>')
+        else:
+            cells.append(f'<td class="num" data-label="Holding (running)">{holding}</td>')
         row_class = ' class="ot-row"' if with_strategy and trade["strategy"] in DRY_RUN_BY_SLUG else ""
         rows.append(f"<tr{row_class}>{''.join(cells)}</tr>")
         pair = f"{trade['coin']}-USDT" if trade.get("coin") else None
         rows.append(scanner_trade_chart(trade, (markets or {}).get(pair), dom_id, len(heads)))
     quoted = [trade["quote_ms"] for trade in trades if trade.get("quote_ms") is not None]
     when = f" Prices are from its check at {html.escape(manila_time(max(quoted)))}." if quoted else ""
+    feed_note = scanner_feed_note({"read_ms": read_ms})
     return (
         f'<div class="sc-table-wrap"><table class="sc-table sc-open"><thead><tr>{head}</tr></thead>'
         f'<tbody>{"".join(rows)}</tbody></table></div>'
         f'<p class="sc-note">{SCANNER_UNREALISED_NOTE}{when} Prices are in USDT. '
-        'Click a coin to open its daily chart.</p>'
+        f'Click a coin to open its daily chart.</p>{feed_note}'
     )
 
 
+def scanner_closed_rows(version: dict, strategy: str | None = None) -> list[dict] | None:
+    """Closed paper trades with feed matches and holding minutes; None when trades.jsonl failed."""
+    trades_file = version.get("trades") if isinstance(version.get("trades"), dict) else {"file": "failed"}
+    if trades_file.get("file") != "ok":
+        return None
+    index = scanner_feed_index(scanner_feed_rows(version))
+    rows = []
+    for row in trades_file.get("rows") or ():
+        if strategy is not None and row["strategy"] != strategy:
+            continue
+        pair = row.get("pair") or dry_run_pair_text(row.get("coin")) or ""
+        matched = scanner_feed_match(
+            row.get("trade_id") or "", row["strategy"], pair, row["side"],
+            row["opened_ms"], row["closed_ms"], True, index,
+        )
+        fields = scanner_metrics_fields(matched)
+        if matched is not None and matched["holding_minutes"] is not None:
+            holding = matched["holding_minutes"]
+        elif row["opened_ms"] is not None and row["closed_ms"] is not None and row["closed_ms"] >= row["opened_ms"]:
+            holding = Decimal(row["closed_ms"] - row["opened_ms"]) / Decimal(60000)
+        else:
+            holding = None
+        rows.append({**row, "pair": pair, **fields, "holding_minutes": holding})
+    return rows
+
+
 def scanner_open_trades(version: dict, strategy: str | None = None) -> list[dict] | None:
-    """The version's open paper trades, newest first, of one strategy or all; None when its
-    state file was not read."""
+    """The version's open paper trades, newest first, of one strategy or all, with feed matches
+    and running holding minutes; None when its state file was not read."""
     state = version.get("state") if isinstance(version.get("state"), dict) else {}
     if state.get("file") != "ok":
         return None
-    trades = [
-        scanner_open_trade(position)
-        for position in state.get("positions") or ()
-        if strategy is None or position["strategy"] == strategy
-    ]
+    index = scanner_feed_index(scanner_feed_rows(version))
+    read_ms = version.get("read_ms")
+    trades = []
+    for position in state.get("positions") or ():
+        if strategy is not None and position["strategy"] != strategy:
+            continue
+        trade = scanner_open_trade(position)
+        pair = dry_run_pair_text(trade["coin"]) or ""
+        matched = scanner_feed_match(
+            position.get("trade_id") or "", trade["strategy"], pair, trade["side"],
+            trade["opened_ms"], None, False, index,
+        )
+        holding = None
+        if trade["opened_ms"] is not None and read_ms is not None and read_ms >= trade["opened_ms"]:
+            holding = Decimal(read_ms - trade["opened_ms"]) / Decimal(60000)
+        trades.append({**trade, "pair": pair, **scanner_metrics_fields(matched), "holding_minutes": holding})
     order = {slug: index for index, slug in enumerate(SCANNER_STRATEGY_NAMES)}
     trades.sort(key=lambda trade: (order.get(trade["strategy"], len(order)), trade["coin"]))
     trades.sort(key=lambda trade: trade["opened_ms"] or 0, reverse=True)
     return trades
 
 
-def scanner_open_part(version: dict, markets: dict | None = None) -> str:
+def scanner_open_part(version: dict, markets: dict | None = None, pair_filter: str = "") -> str:
     """The Scanner tab's Open trades: every open paper trade, each linked to its strategy's tab."""
     opening = '<section class="sc-part sc-trades" aria-label="Open trades"><div class="sc-top"><h3>Open trades</h3>'
     state = version.get("state") if isinstance(version.get("state"), dict) else {"file": "missing"}
@@ -10562,7 +10858,420 @@ def scanner_open_part(version: dict, markets: dict | None = None) -> str:
     if not trades:
         return f'{opening}</div><p class="sc-line">No open trades</p></section>'
     count = f"{len(trades)} open &middot; newest first, Manila time"
-    return f'{opening}<p class="sc-note">{count}</p></div>{scanner_open_table(trades, version.get("version"), True, markets)}</section>'
+    table = scanner_open_table(
+        trades, version.get("version"), True, markets, read_ms=version.get("read_ms"), pair_filter=pair_filter,
+    )
+    return f'{opening}<p class="sc-note">{count}</p></div>{table}</section>'
+
+
+def scanner_avg_median(values: list[Decimal]) -> tuple[Decimal | None, Decimal | None]:
+    """Mean and usual middle value; the two middle values are averaged for an even count."""
+    if not values:
+        return None, None
+    average = sum(values, Decimal(0)) / Decimal(len(values))
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        median = ordered[middle]
+    else:
+        median = (ordered[middle - 1] + ordered[middle]) / Decimal(2)
+    return average, median
+
+
+def scanner_minutes_dec(value: Decimal | None) -> str:
+    if value is None:
+        return "&mdash;"
+    rounded = value.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+    return f"{rounded} min"
+
+
+def scanner_close_reason(reason: str) -> str:
+    if reason in SCANNER_CLOSE_REASONS:
+        return SCANNER_CLOSE_REASONS[reason]
+    if reason:
+        return reason.replace("_", " ").capitalize()
+    return "Unknown"
+
+
+def scanner_outcome(row: dict) -> str | None:
+    net = row.get("net")
+    if net is None:
+        return None
+    if net > 0:
+        return "win"
+    if net < 0:
+        return "loss"
+    return "even"
+
+
+def scanner_feed_state(version: dict) -> str:
+    metrics = version.get("metrics") if isinstance(version.get("metrics"), dict) else {}
+    return metrics.get("file") or "missing"
+
+
+def scanner_valid_filters(
+    version: dict, strategy_slug: str | None, strategy_filter: str, pair_filter: str,
+) -> tuple[str, str]:
+    """The requested strategy and pair when they exist in this version's closed trades, else all."""
+    closed = scanner_closed_rows(version, strategy_slug) or []
+    if strategy_slug is None:
+        strategies = {row["strategy"] for row in closed}
+        strategy = strategy_filter if strategy_filter in strategies else ""
+        scope = [row for row in closed if not strategy or row["strategy"] == strategy]
+    else:
+        strategy = ""
+        scope = closed
+    pairs = {row["pair"] for row in scope if row["pair"]}
+    pair = pair_filter if pair_filter in pairs else ""
+    return strategy, pair
+
+
+def scanner_link(base: str, params: list[tuple[str, str]]) -> str:
+    pairs = [(key, value) for key, value in params if value not in (None, "")]
+    return base + ("?" + urlencode(pairs) if pairs else "")
+
+
+def scanner_analytics_table(css: str, headers: list[tuple[str, bool]], rows: list[str]) -> str:
+    heads = []
+    for label, numeric in headers:
+        cls = ' class="num"' if numeric else ""
+        heads.append(f'<th scope="col"{cls}>{label}</th>')
+    head = "".join(heads)
+    return (
+        f'<div class="sc-table-wrap"><table class="sc-table an-table {css}"><thead><tr>{head}</tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></div>'
+    )
+
+
+def scanner_open_line(open_scope: list[dict] | None) -> str:
+    if open_scope is None:
+        return (
+            '<p class="sc-note an-open">Open trades &mdash; &middot; median running &mdash; &middot; '
+            'direction recorded &mdash; &middot; alignment recorded &mdash;</p>'
+        )
+    count = len(open_scope)
+    if count == 0:
+        return (
+            '<p class="sc-note an-open">Open trades 0 &middot; median running &mdash; &middot; '
+            'direction recorded 0 of 0 &middot; alignment recorded 0 of 0</p>'
+        )
+    running = [trade["holding_minutes"] for trade in open_scope if trade.get("holding_minutes") is not None]
+    _average, median = scanner_avg_median(running)
+    directions = sum(1 for trade in open_scope if trade.get("direction"))
+    alignments = sum(1 for trade in open_scope if trade.get("alignment"))
+    return (
+        f'<p class="sc-note an-open">Open trades {count} &middot; median running {scanner_minutes_dec(median)} '
+        f'&middot; direction recorded {directions} of {count} &middot; alignment recorded {alignments} of {count}</p>'
+    )
+
+
+def scanner_analytics_part(
+    version: dict,
+    strategy_slug: str | None = None,
+    strategy_filter: str = "",
+    pair_filter: str = "",
+) -> str:
+    """Read-only Trade analytics for closed paper trades, plus one open-trades line.
+
+    Strategy and pair filters are plain page links; unknown values fall back to all. Every
+    average sits beside its trade count and median, and feed-only metrics say Not recorded yet
+    when none were recorded, never zero.
+    """
+    scope = scanner_strategy_name(strategy_slug) if strategy_slug else "All strategies"
+    opening = (
+        '<section class="sc-part sc-analytics" aria-label="Trade analytics">'
+        f'<div class="sc-top"><h3>Trade analytics &middot; {html.escape(scope)}</h3></div>'
+    )
+    if not version.get("started"):
+        return f'{opening}<p class="sc-line">{SCANNER_PART_LINES["analytics"]}</p></section>'
+    closed_all = scanner_closed_rows(version, strategy_slug)
+    open_all = scanner_open_trades(version, strategy_slug)
+    metrics = version.get("metrics") if isinstance(version.get("metrics"), dict) else {"file": "missing"}
+    if closed_all is None:
+        body = [opening, scanner_open_line(open_all)]
+        body.append(
+            '<p class="sc-msg" role="status">The scanner&#x27;s trades file was not read, so closed-trade '
+            "analytics are not shown.</p></section>"
+        )
+        return "".join(body)
+
+    seen = {row["strategy"] for row in closed_all}
+    known_order = [slug for slug, _name, _short in SCANNER_STRATEGIES if slug in seen]
+    available_strategies = known_order + sorted(slug for slug in seen if slug not in SCANNER_STRATEGY_NAMES)
+    valid_strategy = strategy_filter if strategy_slug is None and strategy_filter in seen else ""
+    strategy_rows = [
+        row for row in closed_all
+        if strategy_slug is not None or not valid_strategy or row["strategy"] == valid_strategy
+    ]
+    if valid_strategy and strategy_slug is None:
+        opening = (
+            '<section class="sc-part sc-analytics" aria-label="Trade analytics">'
+            f'<div class="sc-top"><h3>Trade analytics &middot; '
+            f'{html.escape(scanner_strategy_name(valid_strategy))}</h3></div>'
+        )
+    available_pairs = sorted({row["pair"] for row in strategy_rows if row["pair"]})
+    valid_pair = pair_filter if pair_filter in available_pairs else ""
+    closed_rows = [row for row in strategy_rows if not valid_pair or row["pair"] == valid_pair]
+    if open_all is None:
+        open_scope = None
+    else:
+        open_scope = [
+            trade for trade in open_all
+            if (strategy_slug is not None or not valid_strategy or trade["strategy"] == valid_strategy)
+            and (not valid_pair or trade["pair"] == valid_pair)
+        ]
+
+    parts = [opening]
+
+    filters = []
+    if strategy_slug is None and available_strategies:
+        bits = ['<div class="an-filter" role="group" aria-label="Strategy filter"><span>Strategy</span>']
+        options = [("", "All strategies")] + [
+            (slug, scanner_strategy_name(slug)) for slug in available_strategies
+        ]
+        for value, label in options:
+            href = scanner_link(SCANNER_PATH, [("strategy", value), ("pair", valid_pair)])
+            if value == valid_strategy:
+                bits.append(f'<span class="an-cur" aria-current="true">{html.escape(label)}</span>')
+            else:
+                bits.append(f'<a href="{html.escape(href, quote=True)}">{html.escape(label)}</a>')
+        bits.append("</div>")
+        filters.append("".join(bits))
+    if available_pairs:
+        base = SCANNER_PATH if strategy_slug is None else f"/dry-runs/{strategy_slug}"
+        bits = ['<div class="an-filter" role="group" aria-label="Pair filter"><span>Pair</span>']
+        options = [("", "All pairs")] + [(pair, pair) for pair in available_pairs]
+        for value, label in options:
+            params = []
+            if strategy_slug is None:
+                params.append(("strategy", valid_strategy))
+            params.append(("pair", value))
+            href = scanner_link(base, params)
+            if value == valid_pair:
+                bits.append(f'<span class="an-cur" aria-current="true">{html.escape(label)}</span>')
+            else:
+                bits.append(f'<a href="{html.escape(href, quote=True)}">{html.escape(label)}</a>')
+        bits.append("</div>")
+        filters.append("".join(bits))
+    if filters:
+        parts.append(f'<div class="an-filters">{"".join(filters)}</div>')
+
+    parts.append(scanner_open_line(open_scope))
+
+    wins_rows = [row for row in closed_rows if scanner_outcome(row) == "win"]
+    loss_rows = [row for row in closed_rows if scanner_outcome(row) == "loss"]
+    even_rows = [row for row in closed_rows if scanner_outcome(row) == "even"]
+    unknown_rows = [row for row in closed_rows if scanner_outcome(row) is None]
+    parts.append(
+        f'<p class="sc-note an-summary">Closed trades {len(closed_rows)} &middot; Winners {len(wins_rows)} '
+        f'&middot; Losers {len(loss_rows)} &middot; Break-even {len(even_rows)} '
+        f'&middot; Outcome not recorded {len(unknown_rows)}</p>'
+    )
+    feed_state = metrics.get("file") or "missing"
+    if feed_state == "missing":
+        parts.append(
+            f'<p class="sc-note an-feed">The metrics feed ({SCANNER_METRICS_FILE}) is not there yet, so market '
+            "direction, trend alignment and trade-quality metrics show a dash or Not recorded yet.</p>"
+        )
+    elif feed_state != "ok":
+        parts.append(
+            f'<p class="sc-note an-feed">The metrics feed ({SCANNER_METRICS_FILE}) was not read, so market '
+            "direction, trend alignment and trade-quality metrics show a dash or Not recorded yet.</p>"
+        )
+    elif metrics.get("unread"):
+        parts.append(f'<p class="sc-note an-feed">{metrics["unread"]} unreadable metrics lines left out.</p>')
+
+    def cell(label: str, text: str, numeric: bool = False, cls: str = "", colspan: int = 0) -> str:
+        classes = [name for name in (("num" if numeric else ""), cls) if name]
+        attrs = f' class="{" ".join(classes)}"' if classes else ""
+        if colspan:
+            attrs += f' colspan="{colspan}"'
+        return f'<td{attrs} data-label="{html.escape(label, quote=True)}">{text}</td>'
+
+    # 1. Holding minutes by outcome: winners and losers apart, with trade count beside each value.
+    block1_rows = []
+    for label, group in (("Winners", wins_rows), ("Losers", loss_rows)):
+        values = [row["holding_minutes"] for row in group if row.get("holding_minutes") is not None]
+        average, median = scanner_avg_median(values)
+        block1_rows.append(
+            "<tr>" + cell("Outcome", label) + cell("Trades", str(len(group)), True)
+            + cell("Average", scanner_minutes_dec(average), True)
+            + cell("Median", scanner_minutes_dec(median), True) + "</tr>"
+        )
+    block1 = scanner_analytics_table(
+        "an-holding", [("Outcome", False), ("Trades", True), ("Average", True), ("Median", True)], block1_rows,
+    )
+
+    # 2. Long vs short scorecard.
+    block2_rows = []
+    for label, side in (("Long", "BUY"), ("Short", "SELL")):
+        group = [row for row in closed_rows if row["side"] == side]
+        known = [row["net"] for row in group if row.get("net") is not None]
+        wins = sum(1 for net in known if net > 0)
+        if known:
+            pct = (Decimal(wins) / Decimal(len(known)) * Decimal(100)).quantize(
+                Decimal("0.1"), rounding=ROUND_HALF_UP
+            )
+            win_rate = f"{pct}% ({wins} of {len(known)})"
+        else:
+            win_rate = "&mdash;"
+        if known:
+            average_net = sum(known, Decimal(0)) / Decimal(len(known))
+            net_text = btc_usd(average_net, signed=True)
+        else:
+            net_text = "&mdash;"
+        holdings = [row["holding_minutes"] for row in group if row.get("holding_minutes") is not None]
+        h_avg, h_med = scanner_avg_median(holdings)
+        block2_rows.append(
+            "<tr>" + cell("Side", label) + cell("Trades", str(len(group)), True)
+            + cell("Win rate", win_rate, True) + cell("Average net result", net_text, True)
+            + cell("Average holding", scanner_minutes_dec(h_avg), True)
+            + cell("Median holding", scanner_minutes_dec(h_med), True) + "</tr>"
+        )
+    block2 = scanner_analytics_table(
+        "an-score",
+        [("Side", False), ("Trades", True), ("Win rate", True), ("Average net result", True),
+         ("Average holding", True), ("Median holding", True)],
+        block2_rows,
+    )
+
+    # 3. Holding time by exit reason.
+    reason_groups = {}
+    for row in closed_rows:
+        label = scanner_close_reason(row.get("reason") or "")
+        reason_groups.setdefault(label, []).append(row)
+    if not reason_groups:
+        block3 = '<p class="sc-note">No closed trades yet.</p>'
+    else:
+        block3_rows = []
+        for label, group in sorted(reason_groups.items(), key=lambda item: (-len(item[1]), item[0])):
+            values = [row["holding_minutes"] for row in group if row.get("holding_minutes") is not None]
+            average, median = scanner_avg_median(values)
+            block3_rows.append(
+                "<tr>" + cell("Why it closed", html.escape(label)) + cell("Trades", str(len(group)), True)
+                + cell("Average", scanner_minutes_dec(average), True)
+                + cell("Median", scanner_minutes_dec(median), True) + "</tr>"
+            )
+        block3 = scanner_analytics_table(
+            "an-reasons", [("Why it closed", False), ("Trades", True), ("Average", True), ("Median", True)],
+            block3_rows,
+        )
+
+    # 4. MAE and MFE % for winners and losers separately.
+    block4_rows = []
+    for outcome, group in (("Winners", wins_rows), ("Losers", loss_rows)):
+        for field_name, metric_label in (("mae_pct", "MAE %"), ("mfe_pct", "MFE %")):
+            values = [row[field_name] for row in group if row.get(field_name) is not None]
+            if not values:
+                block4_rows.append(
+                    "<tr>" + cell("Outcome", outcome) + cell("Metric", metric_label)
+                    + cell("Recorded trades", "0", True)
+                    + cell("Average / median", "Not recorded yet", cls="an-none", colspan=2) + "</tr>"
+                )
+            else:
+                average, median = scanner_avg_median(values)
+                block4_rows.append(
+                    "<tr>" + cell("Outcome", outcome) + cell("Metric", metric_label)
+                    + cell("Recorded trades", str(len(values)), True)
+                    + cell("Average", btc_signed_pct(average), True)
+                    + cell("Median", btc_signed_pct(median), True) + "</tr>"
+                )
+    block4 = scanner_analytics_table(
+        "an-mae-mfe",
+        [("Outcome", False), ("Metric", False), ("Recorded trades", True), ("Average", True), ("Median", True)],
+        block4_rows,
+    )
+
+    # 5. Time underwater and time to recovery, winners only.
+    block5_rows = []
+    for field_name, label in (("underwater_minutes", "Time underwater"), ("recovery_minutes", "Time to recovery")):
+        values = [row[field_name] for row in wins_rows if row.get(field_name) is not None]
+        if not values:
+            block5_rows.append(
+                "<tr>" + cell("Metric", label) + cell("Recorded trades", "0", True)
+                + cell("Average / median", "Not recorded yet", cls="an-none", colspan=2) + "</tr>"
+            )
+        else:
+            average, median = scanner_avg_median(values)
+            block5_rows.append(
+                "<tr>" + cell("Metric", label) + cell("Recorded trades", str(len(values)), True)
+                + cell("Average", scanner_minutes_dec(average), True)
+                + cell("Median", scanner_minutes_dec(median), True) + "</tr>"
+            )
+    block5 = scanner_analytics_table(
+        "an-underwater", [("Metric", False), ("Recorded trades", True), ("Average", True), ("Median", True)],
+        block5_rows,
+    )
+
+    # 6. Post-exit movement at +15 and +60 minutes.
+    block6_rows = []
+    for field_name, label in (("post_15", "+15 min"), ("post_60", "+60 min")):
+        values = [row[field_name] for row in closed_rows if row.get(field_name) is not None]
+        if not values:
+            block6_rows.append(
+                "<tr>" + cell("Metric", label) + cell("Recorded trades", "0", True)
+                + cell("Average / median", "Not recorded yet", cls="an-none", colspan=2) + "</tr>"
+            )
+        else:
+            average, median = scanner_avg_median(values)
+            block6_rows.append(
+                "<tr>" + cell("Metric", label) + cell("Recorded trades", str(len(values)), True)
+                + cell("Average", btc_signed_pct(average), True)
+                + cell("Median", btc_signed_pct(median), True) + "</tr>"
+            )
+    block6 = scanner_analytics_table(
+        "an-post", [("Metric", False), ("Recorded trades", True), ("Average", True), ("Median", True)],
+        block6_rows,
+    )
+
+    blocks = [
+        ("Holding minutes by outcome", block1),
+        ("Long vs short scorecard", block2),
+        ("Holding time by exit reason", block3),
+        ("MAE and MFE %", block4),
+        ("Underwater and recovery &mdash; winners", block5),
+        ("Post-exit movement &mdash; +15 and +60 min", block6),
+    ]
+    parts.append(
+        '<div class="an-grid">'
+        + "".join(f'<div class="an-block"><h4>{title}</h4>{body}</div>' for title, body in blocks)
+        + "</div>"
+    )
+
+    # By-pair table: every pair in the strategy scope, with counts, averages and medians.
+    pair_groups = {}
+    for row in strategy_rows:
+        pair_groups.setdefault(row["pair"], []).append(row)
+    if not pair_groups:
+        pair_block = '<p class="sc-note">No closed trades yet.</p>'
+    else:
+        pair_rows = []
+        for pair in sorted(pair_groups):
+            group = pair_groups[pair]
+            wins = sum(1 for row in group if scanner_outcome(row) == "win")
+            losses = sum(1 for row in group if scanner_outcome(row) == "loss")
+            holdings = [row["holding_minutes"] for row in group if row.get("holding_minutes") is not None]
+            h_avg, h_med = scanner_avg_median(holdings)
+            nets = [row["net"] for row in group if row.get("net") is not None]
+            net_text = btc_usd(sum(nets, Decimal(0)) / Decimal(len(nets)), signed=True) if nets else "&mdash;"
+            row_cls = ' class="an-sel"' if valid_pair and pair == valid_pair else ""
+            pair_rows.append(
+                f"<tr{row_cls}>" + cell("Pair", html.escape(pair) or "&mdash;")
+                + cell("Trades", str(len(group)), True) + cell("Winners", str(wins), True)
+                + cell("Losers", str(losses), True)
+                + cell("Average holding", scanner_minutes_dec(h_avg), True)
+                + cell("Median holding", scanner_minutes_dec(h_med), True)
+                + cell("Average net result", net_text, True) + "</tr>"
+            )
+        pair_block = scanner_analytics_table(
+            "an-pairs",
+            [("Pair", False), ("Trades", True), ("Winners", True), ("Losers", True),
+             ("Average holding", True), ("Median holding", True), ("Average net result", True)],
+            pair_rows,
+        )
+    parts.append(f'<div class="an-block an-pair-block"><h4>By pair</h4>{pair_block}</div>')
+    parts.append("</section>")
+    return "".join(parts)
 
 
 def scanner_card(
@@ -10570,14 +11279,17 @@ def scanner_card(
     markets: dict | None = None,
     signals_size: int = SCANNER_SIGNAL_PAGE_DEFAULT,
     signals_page: int = 1,
+    strategy_filter: str = "",
+    pair_filter: str = "",
 ) -> str:
     """The Scanner tab's one card: status line with its money stats, open trades with row charts,
-    coin grid, progress and the paged latest signals."""
+    coin grid, progress, Trade analytics and the paged latest signals."""
     status = scanner.get("status") if isinstance(scanner.get("status"), dict) else {"file": "unreadable"}
     signals = scanner.get("signals") if isinstance(scanner.get("signals"), dict) else {"file": "failed"}
     started = bool(scanner.get("started")) or status.get("file") != "missing"
     version = scanner.get("version")
     chip = f'<span class="chip">{html.escape(version)}</span>' if version else ""
+    valid_strategy, valid_pair = scanner_valid_filters(scanner, None, strategy_filter, pair_filter) if started else ("", "")
     parts = ['<article class="card sc-card" data-style="scanner">']
     if not started:
         parts.append(f'<div class="dry-note" role="status">{SCANNER_NOT_STARTED}</div>')
@@ -10597,10 +11309,16 @@ def scanner_card(
             f"numbers, and it picks the scanner up by itself once its {SCANNER_STATUS_FILE} appears.</p>"
         )
     parts.append(scanner_status_part(status, scanner.get("read_ms"), scanner))
-    parts.append(scanner_open_part(scanner, markets))
+    parts.append(scanner_open_part(scanner, markets, valid_pair))
     parts.append(scanner_grid_part(status))
     parts.append(scanner_progress_part(status))
-    parts.append(scanner_signals_part(signals, started, signals_size, signals_page))
+    parts.append(scanner_analytics_part(scanner, None, valid_strategy, valid_pair))
+    parts.append(
+        scanner_signals_part(
+            signals, started, signals_size, signals_page,
+            filter_params=[("strategy", valid_strategy), ("pair", valid_pair)],
+        )
+    )
     parts.append(
         '<footer class="sc-foot">'
         f"<div><h3>Files</h3>{SCANNER_FILES_HTML}</div>"
@@ -10610,30 +11328,37 @@ def scanner_card(
     return "".join(parts)
 
 
-def scanner_closed_table(rows: list[dict]) -> str:
-    """Closed paper trades, newest close first, with their fees, the paper balance after each
-    close, and their result after fees and funding."""
+def scanner_closed_table(rows: list[dict], read_ms: int | None = None) -> str:
+    """Closed paper trades, newest close first, with their holding minutes, fees, the paper
+    balance after each close, and their result after fees and funding."""
     dash = "&mdash;"
     heads = (
-        "Closed", "Coin", "Side", "Size", "Entry price", "Exit price", "Fee", "Total value",
-        "Result", "Why it closed",
+        "Closed", "Holding (minutes)", "Coin", "Side", "Market direction", "Trend alignment",
+        "Size", "Entry price", "Exit price", "Fee", "Total value", "Result", "Why it closed",
     )
-    numeric = {"Size", "Entry price", "Exit price", "Fee", "Total value", "Result"}
+    numeric = {"Holding (minutes)", "Size", "Entry price", "Exit price", "Fee", "Total value", "Result"}
     num = ' class="num"'
     head = "".join(f'<th scope="col"{num if name in numeric else ""}>{name}</th>' for name in heads)
     lines = []
     for row in rows[:SCANNER_CLOSED_SHOWN]:
         closed = html.escape(manila_time(row["closed_ms"])) if row["closed_ms"] is not None else dash
+        if row.get("holding_minutes") is None:
+            holding = f'<td class="num" data-label="Holding (minutes)" title="Not recorded yet">{dash}</td>'
+        else:
+            holding = f'<td class="num" data-label="Holding (minutes)">{scanner_whole_minutes(row["holding_minutes"])}</td>'
         if row["net"] is None:
             result = f'<td class="num" data-label="Result">{dash}</td>'
         else:
             result = f'<td class="num {scanner_tone(row["net"])}" data-label="Result">{btc_usd(row["net"], signed=True)}</td>'
-        reason = SCANNER_CLOSE_REASONS.get(row["reason"]) or row["reason"].replace("_", " ").capitalize()
+        reason = scanner_close_reason(row.get("reason") or "")
         lines.append(
             "<tr>"
             f'<td class="ot-time" data-label="Closed">{closed}</td>'
-            f'<td class="sg-coin" data-label="Coin">{html.escape(row["coin"]) or dash}</td>'
+            + holding
+            + f'<td class="sg-coin" data-label="Coin">{html.escape(row["coin"]) or dash}</td>'
             + scanner_side_cell(row["side"], "Side")
+            + scanner_text_cell(row.get("direction"), "Market direction")
+            + scanner_text_cell(row.get("alignment"), "Trend alignment", row.get("trend_rule") or "")
             + f'<td class="num" data-label="Size">{btc_usd(row["size"]) if row["size"] is not None else dash}</td>'
             f'<td class="num" data-label="Entry price">{scanner_price(row["entry"]) if row["entry"] is not None else dash}</td>'
             f'<td class="num" data-label="Exit price">{scanner_price(row["exit"]) if row["exit"] is not None else dash}</td>'
@@ -10643,16 +11368,19 @@ def scanner_closed_table(rows: list[dict]) -> str:
             + f'<td class="sc-why" data-label="Why it closed">{html.escape(reason) or dash}</td>'
             "</tr>"
         )
+    feed_note = scanner_feed_note({"read_ms": read_ms})
     return (
         f'<div class="sc-table-wrap"><table class="sc-table sc-closed"><thead><tr>{head}</tr></thead>'
         f'<tbody>{"".join(lines)}</tbody></table></div>'
         '<p class="sc-note">Fee is the trade\'s whole fees, entry and exit together. Total value is the '
         "paper balance after the close. Result is after fees and funding, as the scanner books each "
-        "trade when it closes. Prices are in USDT.</p>"
+        f"trade when it closes. Prices are in USDT.</p>{feed_note}"
     )
 
 
-def scanner_strategy_card(slug: str, name: str, version: dict, markets: dict | None = None) -> str:
+def scanner_strategy_card(
+    slug: str, name: str, version: dict, markets: dict | None = None, pair_filter: str = "",
+) -> str:
     """A strategy tab's Scanner section: the scanner's own paper trades for this strategy.
 
     Where the tab still has its own paper run it shares nothing with it: the scanner's balance,
@@ -10666,6 +11394,8 @@ def scanner_strategy_card(slug: str, name: str, version: dict, markets: dict | N
     state = version.get("state") if isinstance(version.get("state"), dict) else {"file": "unreadable"}
     pill = scanner_state_pill(status, version.get("read_ms"))[0] if status.get("file") == "ok" else ""
     chip = f'<span class="chip">{html.escape(label)}</span>' if label else ""
+    _strategy_filter, valid_pair = scanner_valid_filters(version, slug, "", pair_filter)
+    scanner_href = scanner_link(SCANNER_PATH, [("strategy", slug), ("pair", valid_pair)])
     parts = [
         f'<article class="card sc-card sc-strategy" data-style="scanner" id="scanner-{html.escape(label or "none")}">'
         '<header class="btc-head"><div class="btc-id">'
@@ -10679,7 +11409,7 @@ def scanner_strategy_card(slug: str, name: str, version: dict, markets: dict | N
     footer = (
         '<footer class="sc-foot">'
         f'<div><h3>Folder in the practice box</h3><code>{html.escape(version.get("folder") or SCANNER_ROOT)}/</code></div>'
-        f'<div><h3>Every strategy</h3><a class="sc-tab-link" href="{SCANNER_PATH}">Scanner tab</a></div>'
+        f'<div><h3>Every strategy</h3><a class="sc-tab-link" href="{html.escape(scanner_href, quote=True)}">Scanner tab</a></div>'
         "</footer></article>"
     )
     if not version.get("started"):
@@ -10687,6 +11417,7 @@ def scanner_strategy_card(slug: str, name: str, version: dict, markets: dict | N
             f'<div class="dry-note" role="status">{SCANNER_NOT_STARTED}</div>'
             '<p class="sc-line">This section picks the scanner up by itself once its records appear.</p>'
         )
+        parts.append(scanner_analytics_part(version, slug, "", pair_filter))
         return "".join(parts) + footer
     if status.get("file") != "ok" and state.get("file") != "ok":
         parts.append('<div class="dry-note" role="status">The scanner&#x27;s records were not read</div>')
@@ -10711,11 +11442,7 @@ def scanner_strategy_card(slug: str, name: str, version: dict, markets: dict | N
         )
     results = (state.get("results") or {}).get(slug) if state.get("file") == "ok" else None
     trades_file = version.get("trades") if isinstance(version.get("trades"), dict) else {"file": "failed"}
-    closed_rows = (
-        [row for row in trades_file.get("rows") or () if row["strategy"] == slug]
-        if trades_file.get("file") == "ok"
-        else None
-    )
+    closed_rows = scanner_closed_rows(version, slug)
     closed = item.get("closed") if item else None
     if closed is None and results:
         closed = results["closed"]
@@ -10754,7 +11481,7 @@ def scanner_strategy_card(slug: str, name: str, version: dict, markets: dict | N
             held_sub = "None open" if not open_trades else "Unrealised not known for every trade"
     stats = (
         ("Paper balance", balance, balance_sub),
-        (f"Closed trades", count, count_sub),
+        ("Closed trades", count, count_sub),
         ("Result", outcome, outcome_sub),
         ("Open trades", held, held_sub),
     )
@@ -10776,9 +11503,10 @@ def scanner_strategy_card(slug: str, name: str, version: dict, markets: dict | N
         parts.append(f'{opening}</div><p class="sc-line">No open trades</p></section>')
     else:
         note = f"{len(open_trades)} open &middot; newest first, Manila time"
-        parts.append(
-            f'{opening}<p class="sc-note">{note}</p></div>{scanner_open_table(open_trades, label, False, markets)}</section>'
+        table = scanner_open_table(
+            open_trades, label, False, markets, read_ms=version.get("read_ms"), pair_filter=valid_pair,
         )
+        parts.append(f'{opening}<p class="sc-note">{note}</p></div>{table}</section>')
 
     opening = '<section class="sc-part sc-trades" aria-label="Scanner closed trades"><div class="sc-top"><h3>Closed trades</h3>'
     unread = trades_file.get("unread") or 0
@@ -10791,10 +11519,10 @@ def scanner_strategy_card(slug: str, name: str, version: dict, markets: dict | N
         note = f"{len(closed_rows)} closed &middot; newest first, Manila time"
         if len(closed_rows) > SCANNER_CLOSED_SHOWN:
             note += f" &middot; latest {SCANNER_CLOSED_SHOWN} shown"
-        parts.append(
-            f'{opening}<p class="sc-note">{note}</p></div>{scanner_closed_table(closed_rows)}{unread_note}</section>'
-        )
+        table = scanner_closed_table(closed_rows, read_ms=version.get("read_ms"))
+        parts.append(f'{opening}<p class="sc-note">{note}</p></div>{table}{unread_note}</section>')
 
+    parts.append(scanner_analytics_part(version, slug, "", pair_filter))
     return "".join(parts) + footer
 
 
@@ -10809,9 +11537,10 @@ def scanner_versions(snapshot: dict) -> list[dict]:
     if scanner.get("folders") == "failed":
         files = {"file": "unreadable"}
         return [{**stand_in, "started": True, "status": files, "state": files, "signals": {"file": "failed"},
-                 "trades": {"file": "failed"}}]
+                 "trades": {"file": "failed"}, "metrics": {"file": "failed"}}]
     files = {"file": "missing"}
-    return [{**stand_in, "started": False, "status": files, "state": files, "signals": files, "trades": files}]
+    return [{**stand_in, "started": False, "status": files, "state": files, "signals": files, "trades": files,
+             "metrics": files}]
 
 
 def scanner_body(
@@ -10820,6 +11549,8 @@ def scanner_body(
     built_at: float | None = None,
     signals_size: int = SCANNER_SIGNAL_PAGE_DEFAULT,
     signals_page: int = 1,
+    strategy_filter: str = "",
+    pair_filter: str = "",
 ) -> str:
     body = [f'<header class="head"><div><h1>{SCANNER_NAME}</h1>']
     body.append("<p>Read only. This page cannot trade, start, or stop a bot. It refreshes every 10 minutes.</p>")
@@ -10831,7 +11562,8 @@ def scanner_body(
         body.append(f"<p class='problem'>{html.escape(problem)}</p>")
     markets = snapshot.get("markets") if isinstance(snapshot.get("markets"), dict) else {}
     cards = "".join(
-        scanner_card(version, markets, signals_size, signals_page) for version in scanner_versions(snapshot)
+        scanner_card(version, markets, signals_size, signals_page, strategy_filter, pair_filter)
+        for version in scanner_versions(snapshot)
     )
     body.append(f'<div class="grid btc-grid">{cards}</div>')
     return "".join(body)
@@ -10843,12 +11575,17 @@ def scanner_page(
     built_at: float | None = None,
     signals_size: int = SCANNER_SIGNAL_PAGE_DEFAULT,
     signals_page: int = 1,
+    strategy_filter: str = "",
+    pair_filter: str = "",
 ) -> bytes:
     """The Scanner tab, first under the Dry Runs rail icon; it only displays the scanner's files."""
     return document(
         f"{SCANNER_NAME} · Hummingbot",
         "dryruns",
-        scanner_body(snapshot, problem=problem, built_at=built_at, signals_size=signals_size, signals_page=signals_page),
+        scanner_body(
+            snapshot, problem=problem, built_at=built_at, signals_size=signals_size,
+            signals_page=signals_page, strategy_filter=strategy_filter, pair_filter=pair_filter,
+        ),
         tabs=dry_run_tabs(SCANNER_SLUG),
         extra_css=DRY_RUN_CSS + SCANNER_CSS,
         extra_body=SCANNER_CHART_SCRIPTS,
@@ -13320,7 +14057,7 @@ def serve_accounts() -> bytes:
     return accounts_page(accounts or [], problem, built_at=built_at)
 
 
-def serve_dry_run(slug: str) -> bytes:
+def serve_dry_run(slug: str, pair_filter: str = "") -> bytes:
     """Last known Dry Runs snapshot at once; the practice box and candle reads stay in the background."""
     schedule_page_refresh("dryruns")
     with PAGE_CACHE_LOCK:
@@ -13336,7 +14073,7 @@ def serve_dry_run(slug: str) -> bytes:
             "Loading the dry run…",
             tabs=dry_run_tabs(slug),
         )
-    return dry_run_page(slug, runs or {}, problem=problem, built_at=built_at)
+    return dry_run_page(slug, runs or {}, problem=problem, built_at=built_at, pair_filter=pair_filter)
 
 
 def scanner_signal_size(query: dict) -> int:
@@ -13357,7 +14094,23 @@ def scanner_signal_page(query: dict) -> int:
     return max(1, page)
 
 
-def serve_scanner(signals_size: int | None = None, signals_page: int | None = None) -> bytes:
+def scanner_strategy_query(query: dict) -> str:
+    value = (query.get("strategy") or [""])[0]
+    text = value.strip().lower() if isinstance(value, str) else ""
+    return text if SCANNER_ID_RE.match(text) else ""
+
+
+def scanner_pair_query(query: dict) -> str:
+    value = (query.get("pair") or [""])[0]
+    return (dry_run_pair_text(value) or "") if isinstance(value, str) else ""
+
+
+def serve_scanner(
+    signals_size: int | None = None,
+    signals_page: int | None = None,
+    strategy_filter: str = "",
+    pair_filter: str = "",
+) -> bytes:
     """Last known Dry Runs snapshot's Scanner part at once; the file reads stay in the
     background. The query string picks the signals page size and page, as links the page itself
     carries, so paging works without a script and survives the page's refresh."""
@@ -13380,6 +14133,8 @@ def serve_scanner(signals_size: int | None = None, signals_page: int | None = No
         built_at=built_at,
         signals_size=signals_size or SCANNER_SIGNAL_PAGE_DEFAULT,
         signals_page=signals_page or 1,
+        strategy_filter=strategy_filter,
+        pair_filter=pair_filter,
     )
 
 
@@ -13485,11 +14240,14 @@ class Handler(BaseHTTPRequestHandler):
                 serve_scanner(
                     signals_size=scanner_signal_size(query),
                     signals_page=scanner_signal_page(query),
+                    strategy_filter=scanner_strategy_query(query),
+                    pair_filter=scanner_pair_query(query),
                 )
             )
             return
         if path in DRY_RUN_PATHS:
-            self._send_html(serve_dry_run(DRY_RUN_PATHS[path]))
+            query = parse_qs(urlsplit(self.path).query)
+            self._send_html(serve_dry_run(DRY_RUN_PATHS[path], pair_filter=scanner_pair_query(query)))
             return
         if self._serve_api_get(path):
             return

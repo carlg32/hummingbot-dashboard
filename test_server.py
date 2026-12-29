@@ -192,6 +192,7 @@ Intents:
   BTC Spot / Spot XEMM lines under it.
 """
 
+import copy
 import html
 import http.client
 import io
@@ -9024,7 +9025,8 @@ class ScannerTest(unittest.TestCase):
         # The five parts in order, each with one line on what it will show.
         self.assertEqual(
             re.findall(r'<section class="sc-part[^"]*" aria-label="([^"]+)">', markup),
-            ["Status", "Open trades", "Coins and strategies", "Progress to 30 closed trades", "Latest signals"],
+            ["Status", "Open trades", "Coins and strategies", "Progress to 30 closed trades",
+             "Trade analytics", "Latest signals"],
         )
         self.assertEqual(
             self.lines(page),
@@ -9035,6 +9037,9 @@ class ScannerTest(unittest.TestCase):
                 "unrealised result before fees and funding, stop-loss and opening time.",
                 "Will show one row per coin and one column per strategy, each cell one state in words and colour.",
                 "Will show one bar per switched-on strategy, counting its closed paper trades up to 30.",
+                "Will show closed paper trades by outcome, side, exit reason and pair: trade counts with "
+                "averages and medians, worst dip and best gain, time underwater and to recovery, and "
+                "movement after exit.",
                 "Will list every signal, newest first: its time, coin, strategy, side, whether a trade opened "
                 "or was skipped, and the reason in plain words.",
             ],
@@ -9059,7 +9064,7 @@ class ScannerTest(unittest.TestCase):
         self.assertNotIn('role="progressbar"', markup)
         self.assertNotRegex(markup, r"<(form|button|input|select|textarea)\b")
         self.assertIn(
-            "Files status.json · signals.jsonl · state.json · trades.jsonl Folder in the practice box "
+            "Files status.json · signals.jsonl · state.json · trades.jsonl · metrics.jsonl Folder in the practice box "
             "/home/team/hummingbot/scanner/data/dry_run/scanner/",
             text,
         )
@@ -9331,20 +9336,26 @@ class ScannerTradesTest(unittest.TestCase):
             "kalman-supertrend": (
                 "Kalman SuperTrend Sentinel",
                 [
-                    ["ETH", "Long", "$20.00", "1,612.13", "1,609.32", "\u2212$0.03 \u22120.17%", "1,587.12", "Dec 25, 7:00 PM"],
-                    ["PUMP", "Short", "$20.00", "0.003112", "0.003115", "\u2212$0.02 \u22120.10%", "0.0032021", "Dec 25, 7:00 PM"],
-                    ["BNB", "Long", "$20.00", "473.49", "471.49", "\u2212$0.08 \u22120.42%", "468.20", "Dec 25, 7:00 PM"],
-                    ["1000PEPE", "Long", "$20.00", "0.0039583", "0.0040044", "+$0.23 +1.16%", "0.0039583 at entry",
-                     "Dec 25, 6:00 PM"],
-                    ["ZIL", "Short", "$20.00", "0.0010206", "0.0010641", "\u2212$0.85 \u22124.26%", "0.001089", "Dec 25, 3:00 PM"],
+                    ["ETH", "Long", "\u2014", "\u2014", "$20.00", "1,612.13", "1,609.32",
+                     "\u2212$0.03 \u22120.17%", "1,587.12", "Dec 25, 7:00 PM", "83 min"],
+                    ["PUMP", "Short", "\u2014", "\u2014", "$20.00", "0.003112", "0.003115",
+                     "\u2212$0.02 \u22120.10%", "0.0032021", "Dec 25, 7:00 PM", "83 min"],
+                    ["BNB", "Long", "\u2014", "\u2014", "$20.00", "473.49", "471.49",
+                     "\u2212$0.08 \u22120.42%", "468.20", "Dec 25, 7:00 PM", "84 min"],
+                    ["1000PEPE", "Long", "\u2014", "\u2014", "$20.00", "0.0039583", "0.0040044", "+$0.23 +1.16%",
+                     "0.0039583 at entry", "Dec 25, 6:00 PM", "144 min"],
+                    ["ZIL", "Short", "\u2014", "\u2014", "$20.00", "0.0010206", "0.0010641",
+                     "\u2212$0.85 \u22124.26%", "0.001089", "Dec 25, 3:00 PM", "324 min"],
                 ],
                 "Open trades 5 \u2212$0.76 unrealised, before fees and funding",
             ),
             "squeeze-breakout": (
                 "Squeeze Breakout",
                 [
-                    ["1000PEPE", "Long", "$20.00", "0.0040612", "0.0040044", "\u2212$0.28 \u22121.40%", "0.0038324", "Dec 25, 7:00 PM"],
-                    ["SKYAI", "Short", "$20.00", "0.07321", "0.08587", "\u2212$3.46 \u221217.29%", "0.095196", "Dec 25, 4:00 PM"],
+                    ["1000PEPE", "Long", "\u2014", "\u2014", "$20.00", "0.0040612", "0.0040044",
+                     "\u2212$0.28 \u22121.40%", "0.0038324", "Dec 25, 7:00 PM", "84 min"],
+                    ["SKYAI", "Short", "\u2014", "\u2014", "$20.00", "0.07321", "0.08587",
+                     "\u2212$3.46 \u221217.29%", "0.095196", "Dec 25, 4:00 PM", "264 min"],
                 ],
                 "Open trades 2 \u2212$3.74 unrealised, before fees and funding",
             ),
@@ -9368,7 +9379,8 @@ class ScannerTradesTest(unittest.TestCase):
                 parser = parse_btc(card)
                 self.assertEqual(
                     btc_text(parser, "th", anc_cls="sc-open"),
-                    ["Coin", "Side", "Size", "Entry price", "Price now", "Unrealised", "Stop-loss", "Opened"],
+                    ["Coin", "Side", "Market direction", "Trend alignment", "Size", "Entry price", "Price now",
+                     "Unrealised", "Stop-loss", "Opened", "Holding (running)"],
                 )
                 self.assertEqual(self.rows(card, "sc-open"), open_rows)
                 self.assertIn(
@@ -9419,13 +9431,15 @@ class ScannerTradesTest(unittest.TestCase):
         page = server.scanner_page(snapshot).decode()
         self.assertEqual(
             re.findall(r'<section class="sc-part[^"]*" aria-label="([^"]+)">', page),
-            ["Status", "Open trades", "Coins and strategies", "Progress to 30 closed trades", "Latest signals"],
+            ["Status", "Open trades", "Coins and strategies", "Progress to 30 closed trades",
+             "Trade analytics", "Latest signals"],
         )
         part = page[page.rindex("<", 0, page.index('aria-label="Open trades"')):]
         part = part[: part.index("</section>")]
         self.assertEqual(
             btc_text(parse_btc(part), "th"),
-            ["Strategy", "Coin", "Side", "Size", "Entry price", "Price now", "Unrealised", "Stop-loss", "Opened"],
+            ["Strategy", "Coin", "Side", "Market direction", "Trend alignment", "Size", "Entry price",
+             "Price now", "Unrealised", "Stop-loss", "Opened", "Holding (running)"],
         )
         self.assertIn("7 open · newest first, Manila time", visible_text(part))
         self.assertIn("Unrealised is before fees and funding", visible_text(part))
@@ -9480,7 +9494,8 @@ class ScannerTradesTest(unittest.TestCase):
         # opened at 13:10 UTC.
         self.assertEqual(
             self.rows(self.cards(server.dry_run_page("session-breakout", snapshot))[0], "sc-open"),
-            [["ETH", "Long", "$20.00", "1,591.15", "1,586.04", "−$0.06 −0.32%", "1,575.24", "Dec 25, 9:10 PM"]],
+            [["ETH", "Long", "—", "—", "$20.00", "1,591.15", "1,586.04",
+              "−$0.06 −0.32%", "1,575.24", "Dec 25, 9:10 PM", "—"]],
         )
 
     def test_the_scanners_balance_results_and_count_stay_apart_from_the_runs(self):
@@ -9512,13 +9527,13 @@ class ScannerTradesTest(unittest.TestCase):
         )
         self.assertEqual(
             self.rows(card, "sc-closed"),
-            [["Dec 25, 8:23 PM", "SKYAI", "Short", "$20.00", "0.07321", "0.08587", "$0.02", "$96.51",
-              "\u2212$3.49", "Opposite signal"]],
+            [["Dec 25, 8:23 PM", "263 min", "SKYAI", "Short", "\u2014", "\u2014", "$20.00", "0.07321",
+              "0.08587", "$0.02", "$96.51", "\u2212$3.49", "Opposite signal"]],
         )
         self.assertEqual(
             btc_text(parse_btc(card), "th", anc_cls="sc-closed"),
-            ["Closed", "Coin", "Side", "Size", "Entry price", "Exit price", "Fee", "Total value", "Result",
-             "Why it closed"],
+            ["Closed", "Holding (minutes)", "Coin", "Side", "Market direction", "Trend alignment", "Size",
+             "Entry price", "Exit price", "Fee", "Total value", "Result", "Why it closed"],
         )
         self.assertIn(
             "Fee is the trade's whole fees, entry and exit together. Total value is the paper balance after the "
@@ -9891,7 +9906,10 @@ class DryRunsV1RemovedTest(unittest.TestCase):
                     self.assertEqual(re.findall(r'id="(scanner-v\d+)"', page), ["scanner-v2"])
         # v2's own records show: its 8:23 PM check, and on Session Breakout's tab the ETH long.
         self.assertIn("State Running Last check Dec 25, 8:23 PM", section_text(pages["scanner"], "Status"))
-        self.assertIn("ETH Long $20.00 1,591.15", section_text(pages["session-breakout"], "Scanner open trades"))
+        self.assertIn(
+            "ETH Long — — $20.00 1,591.15",
+            section_text(pages["session-breakout"], "Scanner open trades"),
+        )
 
         # v2 still updates: its next check, five minutes on, shows in the next snapshot.
         files["scanner/v2"] = dict(files["scanner/v2"], **{"status.json": scanner_edit(
@@ -10917,6 +10935,681 @@ class DashboardRowsTest(unittest.TestCase):
             [tile["aria"] for tile in dash.dash_tiles], ["Start balance", "Current balances", "Current P&L"]
         )
         self.assertEqual(parse_dashboard(server.accounts_page(accounts, "")).stats, {"Connected": "3"})
+
+
+class ScannerMetricsAnalyticsTest(unittest.TestCase):
+    """HUD-140 build of the accepted Dry Runs trade analytics plan: new trade-table columns,
+    metrics.jsonl feed parsing and matching, Trade analytics blocks, strategy and pair filters,
+    missing-data wording, and the metrics feed read from the newest started version only."""
+
+    READ_AT = datetime(2026, 12, 25, 12, 30, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        server.reset_page_cache()
+        server.reset_dry_run_candles_cache()
+        self.addCleanup(server.reset_page_cache)
+        self.addCleanup(server.reset_dry_run_candles_cache)
+        self.read_ms = int(self.READ_AT.timestamp() * 1000)
+        self.version = self.make_version()
+        self.snapshot = {
+            "scanner": {"read_ms": self.read_ms, "folders": "ok", "versions": [self.version]},
+            "markets": {},
+        }
+
+    @staticmethod
+    def trade_line(**fields):
+        return json.dumps(fields).encode()
+
+    @staticmethod
+    def metric_line(**fields):
+        return json.dumps(fields).encode()
+
+    def make_version(self):
+        trades = b"".join(line + b"\n" for line in (
+            self.trade_line(
+                trade_id="t1", pair="BTC-USDT", strategy="squeeze-breakout", coin="BTC", side="BUY",
+                entry_price="100", exit_price="110", quantity="0.1", notional_usdt="10",
+                net_pnl_usdt="1.0", fees_usdt="0.02", virtual_balance_after_usdt="101",
+                entry_ts_utc="2026-12-25T10:00:00Z", exit_ts_utc="2026-12-25T10:10:00Z", close_reason="tp3",
+            ),
+            self.trade_line(
+                pair="ETH-USDT", strategy="squeeze-breakout", coin="ETH", side="SELL",
+                entry_price="200", exit_price="190", quantity="0.1", notional_usdt="20",
+                net_pnl_usdt="-2.0", fees_usdt="0.02", virtual_balance_after_usdt="98",
+                entry_ts_utc="2026-12-25T09:00:00.900Z", exit_ts_utc="2026-12-25T09:06:00.900Z",
+                close_reason="reversal",
+            ),
+            self.trade_line(
+                pair="BTC-USDT", strategy="squeeze-breakout", coin="BTC", side="BUY",
+                entry_price="100", exit_price="100", quantity="0.1", notional_usdt="10",
+                net_pnl_usdt="0", fees_usdt="0.01", virtual_balance_after_usdt="100",
+                entry_ts_utc="2026-12-25T08:00:00Z", exit_ts_utc="2026-12-25T08:30:00Z", close_reason="backstop",
+            ),
+            self.trade_line(
+                pair="SOL-USDT", strategy="kalman-supertrend", coin="SOL", side="BUY",
+                entry_price="50", exit_price="49", quantity="0.1", notional_usdt="5",
+                net_pnl_usdt="-1.5", fees_usdt="0.01", virtual_balance_after_usdt="98.5",
+                entry_ts_utc="2026-12-25T07:00:00Z", exit_ts_utc="2026-12-25T07:20:00Z",
+                close_reason="weird_reason",
+            ),
+            self.trade_line(
+                pair="BTC-USDT", strategy="squeeze-breakout", coin="BTC", side="BUY",
+                entry_price="100", exit_price="101", quantity="0.1", notional_usdt="10",
+                fees_usdt="0.01", virtual_balance_after_usdt="100",
+                entry_ts_utc="2026-12-25T06:00:00Z", exit_ts_utc="2026-12-25T06:15:00Z", close_reason="reversal",
+            ),
+            self.trade_line(
+                pair="BTC-USDT", strategy="squeeze-breakout", coin="BTC", side="BUY",
+                entry_price="100", exit_price="100.5", quantity="0.1", notional_usdt="10",
+                net_pnl_usdt="0.5", fees_usdt="0.01", virtual_balance_after_usdt="100.5",
+                entry_ts_utc="2026-12-25T05:00:00Z", exit_ts_utc="2026-12-25T05:05:00Z", close_reason="tp3",
+            ),
+            self.trade_line(
+                trade_id="t7", pair="BTC-USDT", strategy="squeeze-breakout", coin="BTC", side="BUY",
+                entry_price="100", exit_price="99.5", quantity="0.1", notional_usdt="10",
+                net_pnl_usdt="-0.25", fees_usdt="0.01", virtual_balance_after_usdt="99.75",
+                entry_ts_utc="2026-12-25T04:00:00Z", exit_ts_utc="2026-12-25T04:10:00Z",
+                close_reason="7day_autostop",
+            ),
+        ))
+        metrics = b"".join(line + b"\n" for line in (
+            self.metric_line(
+                trade_id="open-1", strategy="squeeze-breakout", pair="BTC-USDT", side="long", status="open",
+                entry_ts_utc="2026-12-25T11:30:00Z", market_direction_at_entry="Up",
+                trend_alignment="with_trend", trend_rule="price above EMA20", updated_at="2026-12-25T12:29:00Z",
+            ),
+            self.metric_line(
+                trade_id="t1", strategy="squeeze-breakout", pair="BTC-USDT", side="long", status="closed",
+                entry_ts_utc="2026-12-25T10:00:01Z", exit_ts_utc="2026-12-25T10:10:01Z", holding_minutes=12,
+                market_direction_at_entry="up", trend_alignment="with_trend", trend_rule="EMA up",
+                mae_pct=-1.5, mfe_pct=6.0, underwater_minutes=2, recovery_minutes=4,
+                post_exit_move_15m_pct=0.4, post_exit_move_60m_pct=-0.8, updated_at="2026-12-25T10:20:00Z",
+            ),
+            self.metric_line(
+                trade_id="f2", strategy="Squeeze-Breakout", pair="ETHUSDT", side="short", status="closed",
+                entry_ts_utc="2026-12-25T09:00:00.100Z", exit_ts_utc="2026-12-25T09:06:00.500Z",
+                market_direction_at_entry="DOWN", trend_alignment="against_trend", trend_rule="EMA down",
+                mae_pct=-3.0, mfe_pct=1.0, underwater_minutes=3, recovery_minutes=6,
+                post_exit_move_15m_pct=0.2, updated_at="2026-12-25T09:10:00Z",
+            ),
+            self.metric_line(
+                strategy="squeeze-breakout", pair="BTC-USDT", side="long", status="closed",
+                entry_ts_utc="2026-12-25T08:00:00Z", exit_ts_utc="2026-12-25T08:30:00Z", holding_minutes=30,
+                market_direction_at_entry="Sideways", trend_alignment="Neutral",
+                mae_pct=-2.0, mfe_pct=2.0, underwater_minutes=10, recovery_minutes=0,
+                post_exit_move_15m_pct=0.1, post_exit_move_60m_pct=0.3, updated_at="2026-12-25T08:40:00Z",
+            ),
+            self.metric_line(
+                strategy="kalman-supertrend", pair="SOL-USDT", side="long", status="closed",
+                entry_ts_utc="2026-12-25T07:00:00Z", exit_ts_utc="2026-12-25T07:20:00Z", holding_minutes=20,
+                market_direction_at_entry="down", trend_alignment="unknown",
+                mae_pct=-5.0, mfe_pct=0.5, underwater_minutes=8, post_exit_move_60m_pct=0.9,
+                updated_at="2026-12-25T07:30:00Z",
+            ),
+            self.metric_line(
+                trade_id="amb1", strategy="squeeze-breakout", pair="BTC-USDT", side="long", status="closed",
+                entry_ts_utc="2026-12-25T05:00:00Z", exit_ts_utc="2026-12-25T05:05:00Z", holding_minutes=1,
+                market_direction_at_entry="up", trend_alignment="with_trend",
+                mae_pct=-9.0, updated_at="2026-12-25T05:10:00Z",
+            ),
+            self.metric_line(
+                trade_id="amb2", strategy="squeeze-breakout", pair="BTC-USDT", side="long", status="closed",
+                entry_ts_utc="2026-12-25T05:00:00Z", exit_ts_utc="2026-12-25T05:05:00Z", holding_minutes=2,
+                market_direction_at_entry="down", trend_alignment="against_trend",
+                mae_pct=-8.0, updated_at="2026-12-25T05:11:00Z",
+            ),
+            self.metric_line(
+                trade_id="other", strategy="squeeze-breakout", pair="BTC-USDT", side="long", status="closed",
+                entry_ts_utc="2026-12-25T04:00:00Z", exit_ts_utc="2026-12-25T04:10:00Z", holding_minutes=4,
+                market_direction_at_entry="down", trend_alignment="neutral",
+                mae_pct=-7.0, updated_at="2026-12-25T04:20:00Z",
+            ),
+        ))
+        status = json.dumps({
+            "schema": 1, "state": "running", "checked_at": "2026-12-25T12:29:00Z",
+            "check_interval_s": 300,
+            "coins": [
+                {"coin": "BTC", "cells": {"squeeze-breakout": "long_open", "kalman-supertrend": "quiet",
+                                          "amd-po3": "off", "session-breakout": "off",
+                                          "adaptive-volatility-trend": "off"}},
+                {"coin": "ETH", "cells": {"squeeze-breakout": "short_open", "kalman-supertrend": "quiet",
+                                          "amd-po3": "off", "session-breakout": "off",
+                                          "adaptive-volatility-trend": "off"}},
+            ],
+            "strategies": {
+                "squeeze-breakout": {"enabled": True, "closed_trades": 6},
+                "kalman-supertrend": {"enabled": True, "closed_trades": 1},
+                "amd-po3": {"enabled": False, "closed_trades": 0},
+                "session-breakout": {"enabled": False, "closed_trades": 0},
+                "adaptive-volatility-trend": {"enabled": False, "closed_trades": 0},
+            },
+        }).encode()
+        signals = b"".join(
+            json.dumps({
+                "ts": f"2026-12-25T12:{index:02d}:00Z", "coin": "BTC", "strategy": "squeeze-breakout",
+                "side": "long", "action": "skipped", "reason": "volume below average",
+            }).encode() + b"\n"
+            for index in range(12)
+        )
+        open_btc_ms = int(datetime(2026, 12, 25, 11, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        open_eth_ms = int(datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        state = {
+            "file": "ok",
+            "positions": [
+                {
+                    "strategy": "squeeze-breakout", "coin": "BTC", "side": "BUY",
+                    "entry": Decimal("100"), "qty": Decimal("0.2"), "opened_ms": open_btc_ms,
+                    "trade_id": "open-1", "stop": Decimal("95"), "at_entry": False,
+                    "bid": Decimal("101"), "ask": Decimal("101.1"), "quote_ms": self.read_ms,
+                },
+                {
+                    "strategy": "squeeze-breakout", "coin": "ETH", "side": "SELL",
+                    "entry": Decimal("200"), "qty": Decimal("0.1"), "opened_ms": open_eth_ms,
+                    "trade_id": "", "stop": Decimal("210"), "at_entry": False,
+                    "bid": Decimal("199"), "ask": Decimal("199.1"), "quote_ms": self.read_ms,
+                },
+            ],
+            "results": {},
+        }
+        parsed_status = server.parse_scanner_status(status)
+        return {
+            "version": "v3", "folder": "/scanner/v3", "read_ms": self.read_ms, "started": True,
+            "status": {"file": "ok", **parsed_status},
+            "state": state,
+            "signals": {"file": "ok", **server.parse_scanner_signals(signals)},
+            "trades": {"file": "ok", **server.parse_scanner_trades(trades)},
+            "metrics": {"file": "ok", **server.parse_scanner_metrics(metrics)},
+            "start": Decimal("100"),
+        }
+
+    def rows(self, page, table):
+        parser = parse_btc(page)
+        found = []
+        for line in btc_find(parser, "tr", anc_cls=table):
+            if "ot-chart-row" in line["classes"]:
+                continue
+            cells = [clean(e["text"]) for e in parser.elements
+                     if e["tag"] == "td" and any(a is line for a in e["ancestors"])]
+            if cells:
+                found.append(cells)
+        return found
+
+    def text_value(self, page, cls):
+        return btc_text(parse_btc(page), "p", cls=cls)
+
+    def test_metrics_parser_validates_lines_dedupes_and_maps_values(self):
+        raw = b"".join(line + b"\n" for line in (
+            b'{"trade_id": "a", "strategy": "squeeze-breakout", "pair": "ethusdt", "side": "short", '
+            b'"status": "closed", "entry_ts_utc": "2026-12-25T10:00:00Z", '
+            b'"exit_ts_utc": "2026-12-25T10:10:00Z", "holding_minutes": 10, '
+            b'"market_direction_at_entry": "Up", "trend_alignment": "with_trend", "trend_rule": "rule one", '
+            b'"mae_pct": -1.5, "mfe_pct": 2.0, "underwater_minutes": 3, "recovery_minutes": 4, '
+            b'"post_exit_move_15m_pct": 0.0, "post_exit_move_60m_pct": null, '
+            b'"updated_at": "2026-12-25T10:20:00Z"}',
+            b'{"trade_id": "a", "market_direction_at_entry": "Down", '
+            b'"trend_alignment": "against_trend", "updated_at": "2026-12-25T09:00:00Z"}',
+            b'{"trade_id": "a", "pair": "ethusdt", "side": "short", "market_direction_at_entry": "sideways", '
+            b'"trend_alignment": "against_trend", "holding_minutes": 10, "mae_pct": -1.5, "mfe_pct": 2.0, '
+            b'"underwater_minutes": 3, "recovery_minutes": 4, "post_exit_move_15m_pct": 0.0, '
+            b'"updated_at": "2026-12-25T10:20:00Z"}',
+            b'{"trade_id": "b", "market_direction_at_entry": "badword", "trend_alignment": "unknown", '
+            b'"holding_minutes": "NaN", "mae_pct": "Infinity", "mfe_pct": true, '
+            b'"underwater_minutes": "not-a-number", "recovery_minutes": 0}',
+            b'{"market_direction_at_entry": "Down", "trend_alignment": "against trend"}',
+            b'{"trade_id": "c", "market_direction_at_entry": "Down"}',
+            b'not json at all',
+            b'[1, 2, 3]',
+            b'',
+        ))
+        parsed = server.parse_scanner_metrics(raw)
+        self.assertEqual(parsed["unread"], 2)
+        self.assertEqual(len(parsed["rows"]), 4)
+        rows_by_id = {}
+        no_id = []
+        for row in parsed["rows"]:
+            if row["trade_id"]:
+                rows_by_id.setdefault(row["trade_id"], []).append(row)
+            else:
+                no_id.append(row)
+        self.assertEqual(list(rows_by_id), ["a", "b", "c"])
+        kept_a = rows_by_id["a"][0]
+        # Same updated_at ties go to the later line; the older updated_at row loses.
+        self.assertEqual(kept_a["direction"], "Sideways")
+        self.assertEqual(kept_a["alignment"], "Against trend")
+        self.assertEqual(kept_a["pair"], "ETH-USDT")
+        self.assertEqual(kept_a["side"], "SELL")
+        self.assertEqual(kept_a["holding_minutes"], Decimal("10"))
+        self.assertEqual(kept_a["post_15"], Decimal("0.0"))
+        self.assertIsNone(kept_a["post_60"])
+        self.assertEqual(kept_a["updated_ms"], int(datetime(2026, 12, 25, 10, 20, tzinfo=timezone.utc).timestamp() * 1000))
+        row_b = rows_by_id["b"][0]
+        self.assertIsNone(row_b["direction"])
+        self.assertEqual(row_b["alignment"], "Unknown")
+        self.assertIsNone(row_b["holding_minutes"])
+        self.assertIsNone(row_b["mae_pct"])
+        self.assertIsNone(row_b["mfe_pct"])
+        self.assertIsNone(row_b["underwater_minutes"])
+        self.assertEqual(row_b["recovery_minutes"], Decimal("0"))
+        self.assertEqual(no_id[0]["direction"], "Down")
+        self.assertEqual(no_id[0]["alignment"], "Against trend")
+        self.assertEqual(rows_by_id["c"][0]["direction"], "Down")
+
+    def test_feed_matching_by_trade_id_signature_and_ambiguity(self):
+        closed = server.scanner_closed_rows(self.version)
+        self.assertEqual(len(closed), 7)
+        by_key = {(row["strategy"], row["coin"], row["closed_ms"]): row for row in closed}
+        rows = {row["trade_id"]: row for row in closed if row["trade_id"]}
+        t1 = rows["t1"]
+        self.assertEqual(t1["direction"], "Up")
+        self.assertEqual(t1["alignment"], "With trend")
+        self.assertEqual(t1["trend_rule"], "EMA up")
+        self.assertEqual(t1["holding_minutes"], Decimal("12"))
+        self.assertEqual(t1["mae_pct"], Decimal("-1.5"))
+        self.assertEqual(t1["post_60"], Decimal("-0.8"))
+        t7 = rows["t7"]
+        self.assertIsNone(t7["direction"])
+        self.assertIsNone(t7["alignment"])
+        self.assertEqual(t7["holding_minutes"], Decimal("10"))
+        eth = next(r for r in closed if r["coin"] == "ETH")
+        self.assertEqual(eth["direction"], "Down")
+        self.assertEqual(eth["alignment"], "Against trend")
+        self.assertEqual(eth["holding_minutes"], Decimal("6"))
+        self.assertEqual(eth["mae_pct"], Decimal("-3.0"))
+        even = next(r for r in closed if r["net"] == 0)
+        self.assertEqual(even["direction"], "Sideways")
+        self.assertEqual(even["alignment"], "Neutral")
+        self.assertEqual(even["holding_minutes"], Decimal("30"))
+        kalman = next(r for r in closed if r["strategy"] == "kalman-supertrend")
+        self.assertEqual(kalman["direction"], "Down")
+        self.assertEqual(kalman["alignment"], "Unknown")
+        self.assertIsNone(kalman["recovery_minutes"])
+        self.assertIsNone(kalman["post_15"])
+        self.assertEqual(kalman["post_60"], Decimal("0.9"))
+        unknown_net = next(r for r in closed if r["coin"] == "BTC" and r["net"] is None)
+        self.assertIsNone(unknown_net["direction"])
+        self.assertIsNone(unknown_net["alignment"])
+        self.assertEqual(unknown_net["holding_minutes"], Decimal("15"))
+        ambiguous = next(r for r in closed if r["coin"] == "BTC" and r["net"] == Decimal("0.5"))
+        self.assertIsNone(ambiguous["direction"])
+        self.assertIsNone(ambiguous["alignment"])
+        self.assertIsNone(ambiguous["mae_pct"])
+        self.assertEqual(ambiguous["holding_minutes"], Decimal("5"))
+
+        open_rows = server.scanner_open_trades(self.version)
+        self.assertEqual([row["coin"] for row in open_rows], ["ETH", "BTC"])
+        btc_open = open_rows[1]
+        self.assertEqual(btc_open["direction"], "Up")
+        self.assertEqual(btc_open["alignment"], "With trend")
+        self.assertEqual(btc_open["trend_rule"], "price above EMA20")
+        self.assertEqual(btc_open["holding_minutes"], Decimal("60"))
+        eth_open = open_rows[0]
+        self.assertIsNone(eth_open["direction"])
+        self.assertIsNone(eth_open["alignment"])
+        self.assertEqual(eth_open["holding_minutes"], Decimal("30"))
+
+    def test_trade_tables_show_new_columns_with_dashes_for_unrecorded(self):
+        page = server.dry_run_page("squeeze-breakout", self.snapshot).decode()
+        card = re.search(r'<article class="card sc-card sc-strategy".*?</article>', page, re.S).group(0)
+        self.assertEqual(
+            btc_text(parse_btc(card), "th", anc_cls="sc-open"),
+            ["Coin", "Side", "Market direction", "Trend alignment", "Size", "Entry price", "Price now",
+             "Unrealised", "Stop-loss", "Opened", "Holding (running)"],
+        )
+        open_rows = self.rows(card, "sc-open")
+        self.assertEqual([row[0] for row in open_rows], ["ETH", "BTC"])
+        self.assertEqual(open_rows[0][1:4], ["Short", "\u2014", "\u2014"])
+        self.assertEqual(open_rows[0][-1], "30 min")
+        self.assertEqual(open_rows[1][1:4], ["Long", "Up", "With trend"])
+        self.assertEqual(open_rows[1][-1], "60 min")
+        self.assertIn('title="price above EMA20"', card)
+        self.assertEqual(
+            btc_text(parse_btc(card), "th", anc_cls="sc-closed"),
+            ["Closed", "Holding (minutes)", "Coin", "Side", "Market direction", "Trend alignment", "Size",
+             "Entry price", "Exit price", "Fee", "Total value", "Result", "Why it closed"],
+        )
+        closed_rows = self.rows(card, "sc-closed")
+        self.assertEqual(len(closed_rows), 6)
+        self.assertEqual(closed_rows[0], [
+            "Dec 25, 6:10 PM", "12 min", "BTC", "Long", "Up", "With trend", "$10.00", "100.00", "110.00",
+            "$0.02", "$101.00", "+$1.00", "Final target",
+        ])
+        self.assertEqual(closed_rows[1][:6], ["Dec 25, 5:06 PM", "6 min", "ETH", "Short", "Down", "Against trend"])
+        self.assertEqual(closed_rows[2][1], "30 min")
+        self.assertEqual(closed_rows[2][4:6], ["Sideways", "Neutral"])
+        unknown = next(row for row in closed_rows if row[1] == "15 min")
+        self.assertEqual(unknown[4:6], ["\u2014", "\u2014"])
+        ambiguous = next(row for row in closed_rows if row[1] == "5 min")
+        self.assertEqual(ambiguous[4:6], ["\u2014", "\u2014"])
+        id_mismatch = next(row for row in closed_rows if row[9] == "$0.01" and row[11] == "\u2212$0.25")
+        self.assertEqual(id_mismatch[1:6], ["10 min", "BTC", "Long", "\u2014", "\u2014"])
+        self.assertIn('data-label="Market direction" title="Not recorded yet"', card)
+        self.assertIn("metrics.jsonl", card)
+        self.assertIn("snapshot read Dec 25, 8:30 PM", card)
+        # Scanner tab's open table carries Strategy first and the same three new columns.
+        scanner_page = server.scanner_page(self.snapshot).decode()
+        self.assertEqual(
+            btc_text(parse_btc(scanner_page), "th", anc_cls="sc-open"),
+            ["Strategy", "Coin", "Side", "Market direction", "Trend alignment", "Size", "Entry price",
+             "Price now", "Unrealised", "Stop-loss", "Opened", "Holding (running)"],
+        )
+        all_open = self.rows(scanner_page, "sc-open")
+        btc_row = next(row for row in all_open if row[1] == "BTC")
+        self.assertEqual(btc_row[2:5], ["Long", "Up", "With trend"])
+        self.assertEqual(btc_row[-1], "60 min")
+        self.assertIn("snapshot read Dec 25, 8:30 PM", section_text(scanner_page, "Open trades"))
+
+    def test_analytics_blocks_values_break_even_open_line_and_by_pair(self):
+        page = server.dry_run_page("squeeze-breakout", self.snapshot).decode()
+        self.assertEqual(
+            self.text_value(page, "an-open"),
+            ["Open trades 2 \u00b7 median running 45.0 min \u00b7 direction recorded 1 of 2 "
+             "\u00b7 alignment recorded 1 of 2"],
+        )
+        self.assertEqual(
+            self.text_value(page, "an-summary"),
+            ["Closed trades 6 \u00b7 Winners 2 \u00b7 Losers 2 \u00b7 Break-even 1 "
+             "\u00b7 Outcome not recorded 1"],
+        )
+        self.assertEqual(self.text_value(page, "an-feed"), [])
+        self.assertEqual(self.rows(page, "an-holding"), [
+            ["Winners", "2", "8.5 min", "8.5 min"],
+            ["Losers", "2", "8.0 min", "8.0 min"],
+        ])
+        self.assertEqual(self.rows(page, "an-score"), [
+            ["Long", "5", "50.0% (2 of 4)", "+$0.31", "14.4 min", "12.0 min"],
+            ["Short", "1", "0.0% (0 of 1)", "\u2212$2.00", "6.0 min", "6.0 min"],
+        ])
+        self.assertEqual(self.rows(page, "an-reasons"), [
+            ["Final target", "2", "8.5 min", "8.5 min"],
+            ["Opposite signal", "2", "10.5 min", "10.5 min"],
+            ["7-day end", "1", "10.0 min", "10.0 min"],
+            ["Safety stop", "1", "30.0 min", "30.0 min"],
+        ])
+        self.assertEqual(self.rows(page, "an-mae-mfe"), [
+            ["Winners", "MAE %", "1", "\u22121.50%", "\u22121.50%"],
+            ["Winners", "MFE %", "1", "+6.00%", "+6.00%"],
+            ["Losers", "MAE %", "1", "\u22123.00%", "\u22123.00%"],
+            ["Losers", "MFE %", "1", "+1.00%", "+1.00%"],
+        ])
+        self.assertEqual(self.rows(page, "an-underwater"), [
+            ["Time underwater", "1", "2.0 min", "2.0 min"],
+            ["Time to recovery", "1", "4.0 min", "4.0 min"],
+        ])
+        self.assertEqual(self.rows(page, "an-post"), [
+            ["+15 min", "3", "+0.23%", "+0.20%"],
+            ["+60 min", "2", "\u22120.25%", "\u22120.25%"],
+        ])
+        self.assertEqual(self.rows(page, "an-pairs"), [
+            ["BTC-USDT", "5", "2", "1", "14.4 min", "12.0 min", "+$0.31"],
+            ["ETH-USDT", "1", "0", "1", "6.0 min", "6.0 min", "\u2212$2.00"],
+        ])
+        # Kalman page: no winners, so winner-only blocks and +15 min show Not recorded yet, never 0%.
+        kalman = server.dry_run_page("kalman-supertrend", self.snapshot).decode()
+        self.assertEqual(self.rows(kalman, "an-mae-mfe"), [
+            ["Winners", "MAE %", "0", "Not recorded yet"],
+            ["Winners", "MFE %", "0", "Not recorded yet"],
+            ["Losers", "MAE %", "1", "\u22125.00%", "\u22125.00%"],
+            ["Losers", "MFE %", "1", "+0.50%", "+0.50%"],
+        ])
+        self.assertEqual(self.rows(kalman, "an-underwater"), [
+            ["Time underwater", "0", "Not recorded yet"],
+            ["Time to recovery", "0", "Not recorded yet"],
+        ])
+        self.assertEqual(self.rows(kalman, "an-post"), [
+            ["+15 min", "0", "Not recorded yet"],
+            ["+60 min", "1", "+0.90%", "+0.90%"],
+        ])
+        self.assertEqual(self.rows(kalman, "an-reasons"), [
+            ["Weird reason", "1", "20.0 min", "20.0 min"],
+        ])
+        self.assertEqual(
+            self.text_value(kalman, "an-summary"),
+            ["Closed trades 1 \u00b7 Winners 0 \u00b7 Losers 1 \u00b7 Break-even 0 "
+             "\u00b7 Outcome not recorded 0"],
+        )
+        # All strategies on the Scanner page adds Kalman's loser to the totals and pair table.
+        scanner = server.scanner_page(self.snapshot).decode()
+        self.assertEqual(
+            self.text_value(scanner, "an-summary"),
+            ["Closed trades 7 \u00b7 Winners 2 \u00b7 Losers 3 \u00b7 Break-even 1 "
+             "\u00b7 Outcome not recorded 1"],
+        )
+        self.assertEqual(self.rows(scanner, "an-score")[0][1:],
+                         ["6", "40.0% (2 of 5)", "\u2212$0.05", "15.3 min", "13.5 min"])
+        self.assertEqual(self.rows(scanner, "an-pairs")[2][0], "SOL-USDT")
+        # Analytics is read only: no form or button inside the section.
+        section = re.search(r'<section class="sc-part sc-analytics".*?</section>', scanner, re.S).group(0)
+        self.assertNotRegex(section, r"<(form|button|input|select|textarea)\b")
+
+    def test_filters_by_strategy_and_pair_and_links_preserve_values(self):
+        filtered = server.scanner_page(
+            self.snapshot, strategy_filter="squeeze-breakout", pair_filter="ETH-USDT",
+        ).decode()
+        self.assertIn("Trade analytics · Squeeze Breakout", visible_text(filtered))
+        self.assertEqual(self.rows(filtered, "an-holding"), [
+            ["Winners", "0", "\u2014", "\u2014"],
+            ["Losers", "1", "6.0 min", "6.0 min"],
+        ])
+        self.assertEqual(
+            self.text_value(filtered, "an-open"),
+            ["Open trades 1 \u00b7 median running 30.0 min \u00b7 direction recorded 0 of 1 "
+             "\u00b7 alignment recorded 0 of 1"],
+        )
+        self.assertEqual(
+            self.text_value(filtered, "an-summary"),
+            ["Closed trades 1 \u00b7 Winners 0 \u00b7 Losers 1 \u00b7 Break-even 0 "
+             "\u00b7 Outcome not recorded 0"],
+        )
+        # The by-pair table still counts every pair in the chosen strategy scope.
+        self.assertEqual([row[0] for row in self.rows(filtered, "an-pairs")], ["BTC-USDT", "ETH-USDT"])
+        self.assertIn('<span class="an-cur" aria-current="true">Squeeze Breakout</span>', filtered)
+        self.assertIn('<span class="an-cur" aria-current="true">ETH-USDT</span>', filtered)
+        self.assertIn(
+            '<a href="/dry-runs/scanner?strategy=kalman-supertrend&amp;pair=ETH-USDT">Kalman SuperTrend</a>',
+            filtered,
+        )
+        self.assertIn('<a href="/dry-runs/scanner?strategy=squeeze-breakout">All pairs</a>', filtered)
+        self.assertIn(
+            '<a href="/dry-runs/scanner?strategy=squeeze-breakout&amp;pair=BTC-USDT">BTC-USDT</a>',
+            filtered,
+        )
+        # Signals pager links carry both filters.
+        self.assertIn(
+            'href="/dry-runs/scanner?signals=10&amp;page=2&amp;strategy=squeeze-breakout&amp;pair=ETH-USDT"',
+            filtered,
+        )
+        self.assertIn(
+            'href="/dry-runs/scanner?signals=50&amp;page=1&amp;strategy=squeeze-breakout&amp;pair=ETH-USDT"',
+            filtered,
+        )
+        # Open-trade strategy links carry the pair filter to the strategy tab.
+        self.assertIn('/dry-runs/squeeze-breakout?pair=ETH-USDT#scanner-v3', filtered)
+
+        # Unknown values fall back to all and are dropped from generated links.
+        unknown = server.scanner_page(
+            self.snapshot, strategy_filter="bogus-strategy", pair_filter="BOGUS-USDT",
+        ).decode()
+        self.assertEqual(
+            self.text_value(unknown, "an-summary"),
+            ["Closed trades 7 \u00b7 Winners 2 \u00b7 Losers 3 \u00b7 Break-even 1 "
+             "\u00b7 Outcome not recorded 1"],
+        )
+        self.assertNotIn("bogus-strategy", unknown)
+        self.assertNotIn("BOGUS-USDT", unknown)
+
+        # A strategy tab's pair filter, its pair links and its Scanner tab link keep the pair.
+        tab = server.dry_run_page("squeeze-breakout", self.snapshot, pair_filter="BTC-USDT").decode()
+        self.assertEqual(
+            self.text_value(tab, "an-summary"),
+            ["Closed trades 5 \u00b7 Winners 2 \u00b7 Losers 1 \u00b7 Break-even 1 "
+             "\u00b7 Outcome not recorded 1"],
+        )
+        self.assertIn('<span class="an-cur" aria-current="true">BTC-USDT</span>', tab)
+        self.assertIn('<a href="/dry-runs/squeeze-breakout?pair=ETH-USDT">ETH-USDT</a>', tab)
+        self.assertIn(
+            '<a class="sc-tab-link" href="/dry-runs/scanner?strategy=squeeze-breakout&amp;pair=BTC-USDT">'
+            "Scanner tab</a>",
+            tab,
+        )
+        # Unknown pair on a strategy tab falls back to all its trades.
+        tab_unknown = server.dry_run_page("squeeze-breakout", self.snapshot, pair_filter="NOPE-USDT").decode()
+        self.assertEqual(
+            self.text_value(tab_unknown, "an-summary"),
+            ["Closed trades 6 \u00b7 Winners 2 \u00b7 Losers 2 \u00b7 Break-even 1 "
+             "\u00b7 Outcome not recorded 1"],
+        )
+        self.assertNotIn("NOPE-USDT", tab_unknown)
+
+    def test_missing_unreadable_feed_and_trades_show_plain_messages_never_zero(self):
+        missing = copy.deepcopy(self.version)
+        missing["metrics"] = {"file": "missing", "rows": [], "unread": 0}
+        snapshot = {"scanner": {"read_ms": self.read_ms, "folders": "ok", "versions": [missing]},
+                    "markets": {}}
+        page = server.dry_run_page("squeeze-breakout", snapshot).decode()
+        self.assertEqual(
+            self.text_value(page, "an-feed"),
+            ["The metrics feed (metrics.jsonl) is not there yet, so market direction, trend alignment "
+             "and trade-quality metrics show a dash or Not recorded yet."],
+        )
+        # Direction, alignment and feed-only metrics stay missing, not zero.
+        card = re.search(r'<article class="card sc-card sc-strategy".*?</article>', page, re.S).group(0)
+        btc_closed = next(row for row in self.rows(card, "sc-closed") if row[2] == "BTC" and row[11] == "+$1.00")
+        self.assertEqual(btc_closed[4:6], ["\u2014", "\u2014"])
+        self.assertEqual(btc_closed[1], "10 min")  # holding still comes from timestamps
+        self.assertEqual(self.rows(page, "an-mae-mfe")[0], ["Winners", "MAE %", "0", "Not recorded yet"])
+        self.assertEqual(self.rows(page, "an-underwater")[0], ["Time underwater", "0", "Not recorded yet"])
+        self.assertEqual(self.rows(page, "an-post")[0], ["+15 min", "0", "Not recorded yet"])
+        self.assertEqual(self.rows(page, "an-holding")[0], ["Winners", "2", "7.5 min", "7.5 min"])
+
+        failed = copy.deepcopy(self.version)
+        failed["metrics"] = {"file": "failed"}
+        failed_page = server.dry_run_page("squeeze-breakout", {
+            "scanner": {"read_ms": self.read_ms, "folders": "ok", "versions": [failed]}, "markets": {},
+        }).decode()
+        self.assertEqual(
+            self.text_value(failed_page, "an-feed"),
+            ["The metrics feed (metrics.jsonl) was not read, so market direction, trend alignment "
+             "and trade-quality metrics show a dash or Not recorded yet."],
+        )
+        self.assertIn("Closed trades 6", self.text_value(failed_page, "an-summary")[0])
+
+        unread = copy.deepcopy(self.version)
+        unread["metrics"] = {"file": "ok", "rows": self.version["metrics"]["rows"], "unread": 3}
+        unread_page = server.dry_run_page("squeeze-breakout", {
+            "scanner": {"read_ms": self.read_ms, "folders": "ok", "versions": [unread]}, "markets": {},
+        }).decode()
+        self.assertEqual(self.text_value(unread_page, "an-feed"), ["3 unreadable metrics lines left out."])
+
+        # Older snapshot with no metrics key at all reads as missing, not as an error.
+        legacy = copy.deepcopy(self.version)
+        del legacy["metrics"]
+        legacy_page = server.dry_run_page("squeeze-breakout", {
+            "scanner": {"read_ms": self.read_ms, "folders": "ok", "versions": [legacy]}, "markets": {},
+        }).decode()
+        self.assertIn("is not there yet", self.text_value(legacy_page, "an-feed")[0])
+
+        # Unreadable trades file: a plain message, no zero-filled closed-trade analytics, open line stays.
+        no_trades = copy.deepcopy(self.version)
+        no_trades["trades"] = {"file": "failed"}
+        no_trades_page = server.dry_run_page("squeeze-breakout", {
+            "scanner": {"read_ms": self.read_ms, "folders": "ok", "versions": [no_trades]}, "markets": {},
+        }).decode()
+        self.assertIn(
+            "The scanner's trades file was not read, so closed-trade analytics are not shown.",
+            visible_text(no_trades_page),
+        )
+        self.assertEqual(self.rows(no_trades_page, "an-holding"), [])
+        self.assertEqual(
+            self.text_value(no_trades_page, "an-open"),
+            ["Open trades 2 \u00b7 median running 45.0 min \u00b7 direction recorded 1 of 2 "
+             "\u00b7 alignment recorded 1 of 2"],
+        )
+        self.assertIn("The scanner's trades file was not read", visible_text(no_trades_page))
+
+        # Unreadable state file: open line shows dashes, never zero.
+        no_state = copy.deepcopy(self.version)
+        no_state["state"] = {"file": "failed"}
+        no_state_page = server.dry_run_page("squeeze-breakout", {
+            "scanner": {"read_ms": self.read_ms, "folders": "ok", "versions": [no_state]}, "markets": {},
+        }).decode()
+        self.assertEqual(
+            self.text_value(no_state_page, "an-open"),
+            ["Open trades \u2014 \u00b7 median running \u2014 \u00b7 direction recorded \u2014 "
+             "\u00b7 alignment recorded \u2014"],
+        )
+
+    def test_metrics_feed_read_from_newest_started_version_only_and_served_routes(self):
+        def feed_row(**fields):
+            return json.dumps(fields).encode() + b"\n"
+        metrics_v3 = feed_row(
+            strategy="amd-po3", pair="BTW-USDT", side="BUY", status="closed",
+            entry_ts_utc="2026-12-27T06:00:12.621183+00:00",
+            exit_ts_utc="2026-12-27T06:18:01.916756+00:00",
+            holding_minutes=10, market_direction_at_entry="up", trend_alignment="with_trend",
+            trend_rule="breakout above box", mae_pct=-1.0, mfe_pct=2.0,
+            updated_at="2026-12-27T06:20:00+00:00",
+        )
+        metrics_v2 = feed_row(
+            strategy="squeeze-breakout", pair="SKYAI-USDT", side="SHORT", status="closed",
+            market_direction_at_entry="down", trend_alignment="neutral",
+        )
+        files = {
+            "scanner/v2": scanner_live_files("v2", **{"metrics.jsonl": metrics_v2}),
+            "scanner/v3": {
+                "status.json": SCANNER_V3_STATUS,
+                "state.json": SCANNER_V3_STATE,
+                "trades.jsonl": SCANNER_V3_AMD_TRADES,
+                "code/config_scanner_v3.yml": SCANNER_V3_CONFIG,
+                "metrics.jsonl": metrics_v3,
+            },
+        }
+        box = FakePracticeBox(files=files, containers=dict(SCANNER_V3_FOLLOWER_CONTAINERS))
+        with mock.patch.object(server.subprocess, "run", side_effect=box), \
+                mock.patch.object(server.urllib.request, "urlopen", side_effect=FakeKlines()), \
+                mock.patch.object(server.time, "time", return_value=SCANNER_V3_READ_AT):
+            snapshot = server.build_dry_runs()
+        pulled = box.pulled()
+        self.assertIn(f"{SCANNER_ROOT_PULLED}/v3/metrics.jsonl", pulled)
+        self.assertFalse(any("/scanner/v2/" in path for path in pulled))
+        page = server.dry_run_page("amd-po3", snapshot).decode()
+        rows = self.rows(page, "sc-closed")
+        btw = next(row for row in rows if row[2] == "BTW")
+        self.assertEqual(btw[1], "10 min")
+        self.assertEqual(btw[4:6], ["Up", "With trend"])
+        self.assertIn('title="breakout above box"', page)
+
+        # Routes carry the filters through query parameters and leave plain pages working.
+        server.PAGE_STATE["dryruns"].update(runs=snapshot, problem="", built_at=time.monotonic())
+        sent = []
+        with mock.patch.object(server, "schedule_page_refresh"):
+            direct_handler("/dry-runs/scanner?strategy=amd-po3&pair=BTW-USDT", lambda body: sent.append(body)).do_GET()
+            direct_handler("/dry-runs/amd-po3?pair=BTW-USDT", lambda body: sent.append(body)).do_GET()
+            direct_handler("/dry-runs/scanner", lambda body: sent.append(body)).do_GET()
+        filtered_scanner, filtered_tab, plain_scanner = [item.decode() for item in sent]
+        self.assertIn("Trade analytics · AMD Po3", visible_text(filtered_scanner))
+        self.assertEqual(
+            self.text_value(filtered_scanner, "an-summary"),
+            ["Closed trades 1 \u00b7 Winners 1 \u00b7 Losers 0 \u00b7 Break-even 0 "
+             "\u00b7 Outcome not recorded 0"],
+        )
+        self.assertEqual(
+            [row[0] for row in self.rows(filtered_scanner, "an-pairs")],
+            ["BTW-USDT", "INIT-USDT", "SKYAI-USDT"],
+        )
+        self.assertIn('<span class="an-cur" aria-current="true">BTW-USDT</span>', filtered_scanner)
+        self.assertIn("Trade analytics · AMD Po3", visible_text(filtered_tab))
+        self.assertIn('<span class="an-cur" aria-current="true">BTW-USDT</span>', filtered_tab)
+        self.assertEqual(
+            self.text_value(filtered_tab, "an-summary"),
+            ["Closed trades 1 · Winners 1 · Losers 0 · Break-even 0 "
+             "· Outcome not recorded 0"],
+        )
+        self.assertIn("Trade analytics · All strategies", visible_text(plain_scanner))
+        self.assertEqual(
+            self.text_value(plain_scanner, "an-summary"),
+            ["Closed trades 3 \u00b7 Winners 2 \u00b7 Losers 1 \u00b7 Break-even 0 "
+             "\u00b7 Outcome not recorded 0"],
+        )
 
 
 class ServedPagesTest(unittest.TestCase):
