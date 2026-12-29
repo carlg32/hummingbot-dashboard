@@ -8296,11 +8296,17 @@ def keep_every_v1(test):
     """Shows every strategy's own v1 run card for the rest of one test. Every v1 is retired now,
     but the run card and Dashboard row these tests check are the ones each later follower run
     still uses; the tests feed them the real v1 records Session Breakout and Squeeze Breakout
-    wrote."""
-    for name in ("DRY_RUN_RETIRED_V1", "DRY_RUN_SCANNER_ONLY"):
-        patcher = mock.patch.object(server, name, frozenset())
-        patcher.start()
-        test.addCleanup(patcher.stop)
+    wrote. The Scanner's own v1 stays retired."""
+    rows = {
+        slug: (
+            {**row, "retired_versions": frozenset(), "scanner_only": False}
+            if row["paper_run"] else row
+        )
+        for slug, row in server.STRATEGY_BY_SLUG.items()
+    }
+    patcher = mock.patch.object(server, "STRATEGY_BY_SLUG", rows)
+    patcher.start()
+    test.addCleanup(patcher.stop)
 
 
 class FakeKlines:

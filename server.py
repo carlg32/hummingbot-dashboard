@@ -116,43 +116,98 @@ def paper_run(slug: str, name: str, version: str = "v1") -> dict:
     }
 
 
-DRY_RUNS = (
-    paper_run("session-breakout", "Session Breakout"),
-    paper_run("squeeze-breakout", "Squeeze Breakout"),
-    paper_run("amd-po3", "AMD Po3"),
-    paper_run("adaptive-volatility-trend", "Adaptive Volatility Trend"),
-    paper_run("kalman-supertrend", "Kalman SuperTrend Sentinel"),
+# One table for every Dry Runs page: the Scanner tab first, then the five paper strategies in tab
+# order. Each row carries its display rules: the name on its tab and run card, the name the
+# scanner's grid, progress bars, signals and links use, the short name the grid uses on phones,
+# whether its tab shows only its Scanner section, its column in the scanner's coin grid (None
+# for the Scanner itself), and the version folders retired for good. A retired version's folder
+# and container are never read, kept in a snapshot or shown, even while either is still in the
+# practice box or no newer run is read; every strategy's v1 is retired, including AMD Po3's and
+# Adaptive Volatility Trend's SOL-only v1 once their followers ran. The scanner runs all five
+# strategies, as asked on Dec 26 for the first three and on Dec 28 for AMD Po3 and Adaptive
+# Volatility Trend, so their tabs show only their Scanner section while a later run still has its
+# Dashboard row.
+SCANNER_SLUG = "scanner"
+DRY_RUN_TABLE = (
+    {
+        "slug": SCANNER_SLUG,
+        "name": "Scanner",
+        "scanner_name": "Scanner",
+        "short": "",
+        "paper_run": False,
+        "scanner_only": False,
+        "grid_order": None,
+        "retired_versions": frozenset({"v1"}),
+    },
+    {
+        "slug": "session-breakout",
+        "name": "Session Breakout",
+        "scanner_name": "Session Breakout",
+        "short": "Session",
+        "paper_run": True,
+        "scanner_only": True,
+        "grid_order": 3,
+        "retired_versions": frozenset({"v1"}),
+    },
+    {
+        "slug": "squeeze-breakout",
+        "name": "Squeeze Breakout",
+        "scanner_name": "Squeeze Breakout",
+        "short": "Squeeze",
+        "paper_run": True,
+        "scanner_only": True,
+        "grid_order": 0,
+        "retired_versions": frozenset({"v1"}),
+    },
+    {
+        "slug": "amd-po3",
+        "name": "AMD Po3",
+        "scanner_name": "AMD Po3",
+        "short": "AMD Po3",
+        "paper_run": True,
+        "scanner_only": True,
+        "grid_order": 2,
+        "retired_versions": frozenset({"v1"}),
+    },
+    {
+        "slug": "adaptive-volatility-trend",
+        "name": "Adaptive Volatility Trend",
+        "scanner_name": "Adaptive Volatility Trend",
+        "short": "Adaptive Vol",
+        "paper_run": True,
+        "scanner_only": True,
+        "grid_order": 4,
+        "retired_versions": frozenset({"v1"}),
+    },
+    {
+        "slug": "kalman-supertrend",
+        "name": "Kalman SuperTrend Sentinel",
+        "scanner_name": "Kalman SuperTrend",
+        "short": "Kalman",
+        "paper_run": True,
+        "scanner_only": True,
+        "grid_order": 1,
+        "retired_versions": frozenset({"v1"}),
+    },
 )
-# Strategies whose own v1 paper run is taken off the page for good now that a later follower run
-# trades for it; AMD Po3's and Adaptive Volatility Trend's SOL-only v1 joined once their followers
-# ran. Its folder and container are never read, kept in a snapshot or shown, even while either is
-# still in the practice box or no later run is read, so the tab and the Dashboard row show the
-# later runs alone.
-DRY_RUN_RETIRED_V1 = frozenset(
-    {"session-breakout", "squeeze-breakout", "kalman-supertrend", "amd-po3", "adaptive-volatility-trend"}
-)
-# Tabs that show their Scanner section alone, with no paper-run card of their own: the scanner
-# runs these strategies, as asked on Dec 26 for the first three and on Dec 28 for AMD Po3 and
-# Adaptive Volatility Trend. Their newest run still has its Dashboard row.
-DRY_RUN_SCANNER_ONLY = frozenset(
-    {"session-breakout", "squeeze-breakout", "kalman-supertrend", "amd-po3", "adaptive-volatility-trend"}
-)
+STRATEGY_BY_SLUG = {row["slug"]: row for row in DRY_RUN_TABLE}
+DRY_RUNS = tuple(paper_run(row["slug"], row["name"]) for row in DRY_RUN_TABLE if row["paper_run"])
 DRY_RUN_BY_SLUG = {run["slug"]: run for run in DRY_RUNS}
 DRY_RUN_PATHS = {f"/dry-runs/{run['slug']}": run["slug"] for run in DRY_RUNS}
+
+
+def retired_versions(slug: str) -> frozenset[str]:
+    """The version folders retired for one Dry Runs slug, read from the strategy table."""
+    return STRATEGY_BY_SLUG[slug]["retired_versions"]
 
 # The Scanner tab: one paper-only program that watches Binance perps coins and checks every
 # strategy's rules. Its folder, file names and every field and value the page reads are kept
 # here alone, so an agreed format changes in one place; README's Scanner section lists them.
-SCANNER_SLUG = "scanner"
-SCANNER_NAME = "Scanner"
+SCANNER_NAME = STRATEGY_BY_SLUG[SCANNER_SLUG]["name"]
 SCANNER_PATH = f"/dry-runs/{SCANNER_SLUG}"
 # The scanner keeps one records folder per version (v1, v2, ...) under this folder. The page
 # lists it on every snapshot, so a new version shows up with no change here.
 SCANNER_ROOT = "/home/team/hummingbot/scanner/data/dry_run/scanner"
-# Versions taken off the page for good: their folder is passed over by name before any of its
-# files is pulled, so nothing of theirs is read, kept in a snapshot or shown, even while the
-# folder is still in the practice box.
-SCANNER_RETIRED_VERSIONS = frozenset({"v1"})
 VERSION_FOLDER_RE = re.compile(r"^v([0-9]{1,4})$")
 SCANNER_STATUS_FILE = "status.json"
 SCANNER_SIGNALS_FILE = "signals.jsonl"
@@ -275,16 +330,17 @@ SCANNER_TREND_ALIGNMENTS = {
     "unknown": "Unknown",
 }
 SCANNER_FEED_SIDES = {"long": "BUY", "buy": "BUY", "short": "SELL", "sell": "SELL"}
-# Grid columns, Squeeze Breakout first and Kalman SuperTrend second as they are switched on;
-# each has its id in the files, its name, and the short name the grid uses on phones.
-SCANNER_STRATEGIES = (
-    ("squeeze-breakout", "Squeeze Breakout", "Squeeze"),
-    ("kalman-supertrend", "Kalman SuperTrend", "Kalman"),
-    ("amd-po3", "AMD Po3", "AMD Po3"),
-    ("session-breakout", "Session Breakout", "Session"),
-    ("adaptive-volatility-trend", "Adaptive Volatility Trend", "Adaptive Vol"),
+# Grid columns, Squeeze Breakout first and Kalman SuperTrend second as they were switched on;
+# each row of the Dry Runs table that has a grid place, in that order, as its id, its name and
+# the short name the grid uses on phones.
+SCANNER_STRATEGIES = tuple(
+    (row["slug"], row["scanner_name"], row["short"])
+    for row in sorted(
+        (row for row in DRY_RUN_TABLE if row["grid_order"] is not None),
+        key=lambda row: row["grid_order"],
+    )
 )
-SCANNER_STRATEGY_NAMES = {slug: name for slug, name, _short in SCANNER_STRATEGIES}
+SCANNER_STRATEGY_NAMES = {row["slug"]: row["scanner_name"] for row in DRY_RUN_TABLE if row["grid_order"] is not None}
 SCANNER_TRADES_TARGET = 30
 # Data is too old when the last check is this far behind the moment the page read the file.
 # 30 minutes leaves room for a scanner that checks on each 15-minute candle; one that names a
@@ -3738,15 +3794,29 @@ def version_folders(root: str) -> tuple[str, list[str]]:
     return "ok", sorted(versions, key=lambda name: int(name[1:]), reverse=True)
 
 
-def scanner_version_folders() -> tuple[str, list[str]]:
-    listing, names = version_folders(SCANNER_ROOT)
-    return listing, [name for name in names if name not in SCANNER_RETIRED_VERSIONS]
+def newest_started_version(
+    versions: list[str], retired: frozenset[str], read,
+) -> tuple[str | None, dict | None, bool]:
+    """The newest version that has started, skipping retired version folders.
 
-
-def dry_run_later_versions(slug: str) -> list[str]:
-    """The strategy's version folders after v1, newest first; none when the folder is not listed."""
-    _listing, names = version_folders(DRY_RUN_ROOT.format(slug=slug))
-    return [name for name in names if int(name[1:]) > 1]
+    versions are version folder names newest first, and read(name) returns that version's
+    reading (a dict carrying "started") or None when its files could not be read. Folders are
+    tried newest first and the walk stops at the first started one, so no older version's files
+    or container is read. When none has started, the newest readable unstarted version and its
+    reading stand in, or (None, None, False) when every folder is retired or unreadable.
+    """
+    fallback: tuple[str | None, dict | None, bool] = (None, None, False)
+    for name in versions:
+        if name in retired:
+            continue
+        reading = read(name)
+        if reading is None:
+            continue
+        if reading.get("started") is not False:
+            return name, reading, True
+        if fallback[0] is None:
+            fallback = (name, reading, False)
+    return fallback
 
 
 def scanner_positive(value: Decimal | None) -> Decimal | None:
@@ -4062,14 +4132,12 @@ def read_scanner_files() -> dict:
     started.
     """
     read_ms = int(time.time() * 1000)
-    listing, names = scanner_version_folders()
-    newest = None
-    for name in names:
-        version = read_scanner_version(name, read_ms)
-        if version["started"]:
-            return {"read_ms": read_ms, "folders": listing, "versions": [version]}
-        newest = newest or version
-    return {"read_ms": read_ms, "folders": listing, "versions": [newest] if newest else []}
+    listing, names = version_folders(SCANNER_ROOT)
+    _version, reading, _started = newest_started_version(
+        names, retired_versions(SCANNER_SLUG),
+        lambda version: read_scanner_version(version, read_ms),
+    )
+    return {"read_ms": read_ms, "folders": listing, "versions": [reading] if reading else []}
 
 
 def dry_run_entry(run: dict, paper: dict | None = None) -> dict:
@@ -4091,49 +4159,64 @@ def dry_run_entry(run: dict, paper: dict | None = None) -> dict:
     return entry
 
 
-def dry_run_later_entries(run: dict) -> list[dict]:
-    """The newest later version of one strategy that has started, alone; none when no later
-    version has started.
+def dry_run_newest_entry(run: dict) -> dict | None:
+    """The newest started version of one strategy that is not retired, alone; none when the
+    strategy has no such run.
 
-    Only the latest version is shown, so the folders are tried newest first and the walk stops
-    at the first started one, leaving every older version's files and container unread. A
+    Only the latest started version is shown, so the folders are tried newest first and the walk
+    stops at the first started one, leaving every older version's files and container unread. A
     version folder with no state.json yet (its code copied in, its runner not started) is passed
     over, so the tab keeps the version still running until the newer run writes its first state.
+    When no listed version has started and v1 is still shown, its own run card stands in so the
+    tab can say it has not started.
     """
-    for version in dry_run_later_versions(run["slug"]):
+    _listing, names = version_folders(DRY_RUN_ROOT.format(slug=run["slug"]))
+    retired = retired_versions(run["slug"])
+
+    def read(version: str) -> dict | None:
         later = paper_run(run["slug"], run["name"], version)
         try:
-            paper = read_dry_run_files(later["folder"])
+            return read_dry_run_files(later["folder"])
         except Exception as exc:
             logger.warning("dry-run file read failed: %s", type(exc).__name__)
-            continue
-        if paper.get("started") is not False:
-            return [dry_run_entry(later, paper)]
-    return []
+            return None
+
+    version, paper, started = newest_started_version(names, retired, read)
+    if started:
+        return dry_run_entry(paper_run(run["slug"], run["name"], version), paper)
+    if "v1" in retired:
+        return None
+    if version == "v1" and paper is not None:
+        return dry_run_entry(run, paper)
+    return dry_run_entry(run)
 
 
 def build_dry_runs() -> dict:
     """One snapshot for every Dry Runs page: each strategy's newest started run, its files and
     Docker state, the candles of every coin they show, and the Scanner's files.
 
-    v1 is read only while no later version has started, so a strategy whose follower runs never
-    has its v1 folder or container read.
+    The newest version selector skips every retired version folder before any of its files is
+    read, so a retired run's folder or container is never read.
     """
     runs = {}
-    later = {}
+    later = {run["slug"]: [] for run in DRY_RUNS}
     markets = {}
     for run in DRY_RUNS:
+        slug = run["slug"]
         try:
-            later[run["slug"]] = dry_run_later_entries(run)
+            entry = dry_run_newest_entry(run)
         except Exception as exc:
             logger.warning("dry-run versions not read: %s", type(exc).__name__)
-            later[run["slug"]] = []
-        if run["slug"] not in DRY_RUN_RETIRED_V1 and not later[run["slug"]]:
-            runs[run["slug"]] = dry_run_entry(run)
-        for entry in later[run["slug"]]:
-            pair = dry_run_card_pair(paper_run(run["slug"], run["name"], entry["version"]), entry["paper"])
-            if pair and pair != DRY_RUN_PAIR and pair not in markets:
-                markets[pair] = load_dry_run_candles(pair)
+            entry = None
+        if entry is None:
+            continue
+        if entry["version"] == "v1":
+            runs[slug] = entry
+            continue
+        later[slug] = [entry]
+        pair = dry_run_card_pair(paper_run(slug, run["name"], entry["version"]), entry["paper"])
+        if pair and pair != DRY_RUN_PAIR and pair not in markets:
+            markets[pair] = load_dry_run_candles(pair)
     try:
         scanner = read_scanner_files()
     except Exception as exc:
@@ -6452,6 +6535,7 @@ def dry_runs_row(snapshot: dict | None, problem: str = "", built_at: float | Non
                 '<td class="num" data-label="Open position">&mdash;</td><td class="num" data-label="Time left">&mdash;</td></tr>'
             )
             continue
+        strategy = STRATEGY_BY_SLUG[run["slug"]]
         entry = runs.get(run["slug"]) if isinstance(runs.get(run["slug"]), dict) else {}
         newer = (later.get(run["slug"]) or [None])[0]
         version_line = ""
@@ -6461,7 +6545,7 @@ def dry_runs_row(snapshot: dict | None, problem: str = "", built_at: float | Non
             paper = newer.get("paper") if isinstance(newer.get("paper"), dict) else {}
             pair = dry_run_card_pair(shown, paper)
             version_line = f"Run {shown['version']} &middot; {pair or DRY_RUN_NO_COIN}"
-        elif run["slug"] in DRY_RUN_RETIRED_V1:
+        elif "v1" in strategy["retired_versions"]:
             # No later run was read and v1 is never shown, so the row names no run or coin.
             pair = None
         else:
@@ -10026,6 +10110,7 @@ def dry_run_body(
     slug: str, snapshot: dict, problem: str = "", built_at: float | None = None, pair_filter: str = "",
 ) -> str:
     run = DRY_RUN_BY_SLUG[slug]
+    strategy = STRATEGY_BY_SLUG[slug]
     runs = snapshot.get("runs") if isinstance(snapshot.get("runs"), dict) else {}
     entry = runs.get(slug) if isinstance(runs.get(slug), dict) else {}
     market = snapshot.get("market") if isinstance(snapshot.get("market"), dict) else {}
@@ -10040,24 +10125,25 @@ def dry_run_body(
     later = snapshot.get("later") if isinstance(snapshot.get("later"), dict) else {}
     later = [item for item in later.get(slug) or () if isinstance(item, dict) and item.get("version")]
     markets = snapshot.get("markets") if isinstance(snapshot.get("markets"), dict) else {}
-    cards = ""
-    if slug in DRY_RUN_SCANNER_ONLY:
-        pass
-    elif later:
-        newest = later[0]
-        later_run = paper_run(slug, run["name"], newest["version"])
-        pair = dry_run_card_pair(later_run, newest.get("paper") if isinstance(newest.get("paper"), dict) else {})
-        later_market = market if pair == DRY_RUN_PAIR else markets.get(pair) or {}
-        cards += dry_run_card(later_run, newest, later_market if isinstance(later_market, dict) else {}, True)
-    elif slug not in DRY_RUN_RETIRED_V1:
-        cards += dry_run_card(run, entry, market, False)
+    cards = []
+    if not strategy["scanner_only"]:
+        if later:
+            newest = later[0]
+            later_run = paper_run(slug, run["name"], newest["version"])
+            pair = dry_run_card_pair(
+                later_run, newest.get("paper") if isinstance(newest.get("paper"), dict) else {}
+            )
+            later_market = market if pair == DRY_RUN_PAIR else markets.get(pair) or {}
+            cards.append(dry_run_card(later_run, newest, later_market if isinstance(later_market, dict) else {}, True))
+        elif "v1" not in strategy["retired_versions"]:
+            cards.append(dry_run_card(run, entry, market, False))
     # Before the first snapshot there is no scanner reading at all, which is not "not started".
     if isinstance(snapshot.get("scanner"), dict):
-        cards += "".join(
+        cards.extend(
             scanner_strategy_card(slug, run["name"], version, markets, pair_filter)
             for version in scanner_versions(snapshot)
         )
-    body.append(f'<div class="grid btc-grid">{cards}</div>')
+    body.append(f'<div class="grid btc-grid">{"".join(cards)}</div>')
     body.append(DRY_RUN_RANGE_SCRIPT)
     return "".join(body)
 
