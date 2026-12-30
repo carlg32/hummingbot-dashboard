@@ -77,8 +77,15 @@ DRY_RUN_PAIR_RE = re.compile(r"^([A-Z0-9]{1,20})-USDT$")
 DRY_RUN_VENUE = "Binance perps"
 # USD-M perps, the market the paper runner prices against; public, so no key is sent. The
 # symbol is a checked pair's coin plus USDT (dry_run_symbol), so nothing else reaches the URL.
-DRY_RUN_KLINES_URL = "https://fapi.binance.com/fapi/v1/klines?symbol={symbol}&interval=1d&limit=370"
-# One entry per symbol: {"candles": [...], "attempt_at": monotonic seconds}.
+DRY_RUN_KLINES_URL = (
+    "https://fapi.binance.com/fapi/v1/klines?symbol={symbol}&interval={interval}&limit={limit}"
+)
+DRY_RUN_DAILY_LIMIT = 370
+# The Open Trades chart's 1H and 4H candles, by Binance interval: how many to ask for, 31 days
+# of each, so the longest range (30D) is covered with the candle still forming to spare.
+DRY_RUN_INTRADAY_LIMITS = {"1h": 744, "4h": 186}
+# One entry per (symbol, interval): {"candles": [...], "attempt_at": monotonic seconds,
+# "fetched_at": monotonic seconds}.
 DRY_RUN_CANDLES_CACHE: dict = {}
 DRY_RUN_CANDLES_LOCK = threading.Lock()
 DRY_RUN_KIND_RE = re.compile(r"^[a-z0-9_]{1,40}$")
@@ -3166,8 +3173,8 @@ def btc_timestamp_ms(value: object) -> int | None:
     return int(number)
 
 
-def normalize_btc_candles(payload: object) -> list[dict]:
-    """Daily candles from the local API's records or Binance's kline rows."""
+def normalize_btc_candles(payload: object, keep: int = 370) -> list[dict]:
+    """The newest `keep` candles, oldest first, from the local API's records or Binance's kline rows."""
     items = payload
     if isinstance(payload, dict):
         items = next(
@@ -3210,7 +3217,7 @@ def normalize_btc_candles(payload: object) -> list[dict]:
         if high < low:
             continue
         by_time[moment] = {"ts": moment, "open": open_, "high": high, "low": low, "close": close}
-    return [by_time[key] for key in sorted(by_time)][-370:]
+    return [by_time[key] for key in sorted(by_time)][-keep:]
 
 
 def _api_btc_candles(start: int, end: int) -> list[dict]:
@@ -3637,41 +3644,68 @@ def dry_run_symbol(pair: str | None) -> str | None:
     return f"{match.group(1)}USDT" if match else None
 
 
-def fetch_dry_run_candles(symbol: str) -> list[dict]:
-    """Daily perps candles for one symbol from Binance's public klines; no key, nothing sent back."""
+def fetch_dry_run_candles(symbol: str, interval: str = "1d") -> list[dict]:
+    """Perps candles of one interval for one symbol from Binance's public klines; no key, nothing sent back."""
+    limit = DRY_RUN_INTRADAY_LIMITS.get(interval, DRY_RUN_DAILY_LIMIT)
     try:
         request = urllib.request.Request(
-            DRY_RUN_KLINES_URL.format(symbol=symbol), headers={"Accept": "application/json"}
+            DRY_RUN_KLINES_URL.format(symbol=symbol, interval=interval, limit=limit),
+            headers={"Accept": "application/json"},
         )
         with urllib.request.urlopen(request, timeout=12) as response:
             raw = response.read(500_000)
-        return normalize_btc_candles(json.loads(raw.decode(errors="replace") or "null"))
+        return normalize_btc_candles(json.loads(raw.decode(errors="replace") or "null"), keep=limit)
     except Exception as exc:
-        logger.warning("%s candles unavailable: %s", symbol, type(exc).__name__)
+        logger.warning("%s %s candles unavailable: %s", symbol, interval, type(exc).__name__)
         return []
 
 
-def load_dry_run_candles(pair: str = DRY_RUN_PAIR) -> dict:
-    """Cached daily candles for one pair, fetched at most once per ten minutes; last good kept on failure."""
+# A 1H or 4H chart keeps its last good candles through failed fetches for two of its own candles'
+# length, then goes unavailable: hours-old hourly candles would pass for the present. Daily
+# candles keep the older rule and stay until a fetch succeeds.
+DRY_RUN_INTRADAY_STALE = {"1h": 2 * 3600.0, "4h": 2 * 4 * 3600.0}
+
+
+def dry_run_cached_candles(cached: dict, interval: str, now: float) -> list[dict] | None:
+    """The candles a cache entry may still show, or None when it has none or they are too old."""
+    candles = cached.get("candles")
+    limit = DRY_RUN_INTRADAY_STALE.get(interval)
+    if candles and limit is not None and now - cached.get("fetched_at", float("-inf")) > limit:
+        return None
+    return candles or None
+
+
+def load_dry_run_candles(pair: str = DRY_RUN_PAIR, interval: str = "1d") -> dict:
+    """Cached candles of one interval for one pair, fetched at most once per ten minutes; the
+    last good ones kept on failure (a 1H or 4H set only for DRY_RUN_INTRADAY_STALE)."""
     symbol = dry_run_symbol(pair)
     if symbol is None:
         return {"state": "unavailable"}
     now = time.monotonic()
     with DRY_RUN_CANDLES_LOCK:
-        cached = DRY_RUN_CANDLES_CACHE.setdefault(symbol, {})
-        candles = cached.get("candles")
+        cached = DRY_RUN_CANDLES_CACHE.setdefault((symbol, interval), {})
         attempted = cached.get("attempt_at")
         if attempted is not None and now - attempted < BTC_CANDLES_TTL:
+            candles = dry_run_cached_candles(cached, interval, now)
             return {"state": "ok", "candles": candles} if candles else {"state": "unavailable"}
         cached["attempt_at"] = now
-    fresh = fetch_dry_run_candles(symbol)
+    fresh = fetch_dry_run_candles(symbol, interval)
     with DRY_RUN_CANDLES_LOCK:
-        cached = DRY_RUN_CANDLES_CACHE.setdefault(symbol, {})
+        cached = DRY_RUN_CANDLES_CACHE.setdefault((symbol, interval), {})
         if fresh:
             cached["candles"] = fresh
+            cached["fetched_at"] = time.monotonic()
             return {"state": "ok", "candles": fresh}
-        last = cached.get("candles")
+        last = dry_run_cached_candles(cached, interval, time.monotonic())
         return {"state": "ok", "candles": last} if last else {"state": "unavailable"}
+
+
+def load_dry_run_market(pair: str = DRY_RUN_PAIR) -> dict:
+    """A strategy pair's daily candles with its 1H and 4H candles under "frames", all from the same
+    ten-minute caches, so the Open Trades chart draws every timeframe without a fetch of its own."""
+    market = load_dry_run_candles(pair)
+    market["frames"] = {interval: load_dry_run_candles(pair, interval) for interval in DRY_RUN_INTRADAY_LIMITS}
+    return market
 
 
 def reset_dry_run_candles_cache() -> None:
@@ -4325,14 +4359,15 @@ def build_dry_runs() -> dict:
         if entry["version"]:
             pair = dry_run_card_pair(paper_run(slug, run["name"], entry["version"]), entry["paper"])
         if pair and pair != DRY_RUN_PAIR and pair not in markets:
-            markets[pair] = load_dry_run_candles(pair)
+            markets[pair] = load_dry_run_market(pair)
     try:
         scanner = read_scanner_files()
     except Exception as exc:
         logger.warning("scanner file read failed: %s", type(exc).__name__)
         scanner = {"read_ms": int(time.time() * 1000), "folders": "failed", "versions": []}
     # The scanner's open trades open accordion charts on the Scanner tab and each strategy tab,
-    # so their pairs' candles join the same cached fetches the runs' own pairs already use.
+    # so their pairs' daily candles join the same cached fetches the runs' own pairs already use.
+    # The Scanner tab's charts stay daily, so a pair only it shows gets no 1H or 4H fetch.
     for version in scanner.get("versions") or ():
         state = version.get("state") if isinstance(version.get("state"), dict) else {}
         if state.get("file") != "ok":
@@ -4372,7 +4407,7 @@ def build_dry_runs() -> dict:
     return {
         "runs": runs,
         "later": later,
-        "market": load_dry_run_candles(),
+        "market": load_dry_run_market(),
         "markets": markets,
         "scanner": scanner,
     }
@@ -9800,6 +9835,33 @@ def axis_label(value: float, step: float) -> str:
     return f"{value:,.{places}f}"
 
 
+# The Open Trades chart's timeframes in the order of their pills: key, pill label, candle length.
+DRY_RUN_FRAMES = (("1h", "1H", 3_600_000), ("4h", "4H", 14_400_000), ("1d", "Daily", 86_400_000))
+DRY_RUN_FRAME_BY_KEY = {key: (label, length) for key, label, length in DRY_RUN_FRAMES}
+DRY_RUN_FRAME_DEFAULT = "1h"
+# Its ranges: key, pill label and the days of candles shown, ending at the newest candle. A range
+# is a span of time, so the 1D pill holds 24 hourly, 6 four-hour or 1 daily candle.
+DRY_RUN_RANGES = (("1d", "1D", 1), ("3d", "3D", 3), ("7d", "7D", 7), ("30d", "30D", 30))
+DRY_RUN_RANGE_DEFAULT = "30d"
+# A framed chart with few candles (Daily on 1D holds one) keeps each body this wide at most, so it
+# stays a candle instead of a slab as wide as the plot.
+DRY_RUN_BODY_MAX = 28.0
+
+
+def chart_hour_label(moment_ms: int) -> str:
+    """An intraday candle's open in Manila time for the chart's axis: Dec 24 5 PM."""
+    moment = datetime.fromtimestamp(moment_ms / 1000, tz=MANILA)
+    return f"{MONTHS[moment.month - 1]} {moment.day} {moment.hour % 12 or 12} {'AM' if moment.hour < 12 else 'PM'}"
+
+
+def dry_run_range_candles(candles: list[dict], days: int) -> list[dict]:
+    """The candles opened within `days` days before the newest candle's open, the newest included."""
+    if not candles:
+        return []
+    cutoff = candles[-1]["ts"] - days * 86_400_000
+    return [candle for candle in candles if candle["ts"] > cutoff]
+
+
 def dry_run_chart_svg(
     candles: list[dict],
     entry: dict | None,
@@ -9807,10 +9869,18 @@ def dry_run_chart_svg(
     compact: bool,
     range_label: str,
     pair: str = DRY_RUN_PAIR,
+    frame: str | None = None,
 ) -> str:
-    """Daily candles of the run's pair with the paper entry, if any; the same drawing as the BTC card's."""
+    """Candles of the run's pair with the paper entry, if any; the same drawing as the BTC card's.
+
+    With no frame the candles are daily, as the Scanner tab draws them. A frame (1h, 4h or 1d)
+    names the timeframe in the drawing's label, puts a 1H or 4H candle's Manila time on the axis
+    and the candle tooltips, and sets the candle length the entry marker snaps to.
+    """
     if not candles:
         return ""
+    frame_name, interval_ms = DRY_RUN_FRAME_BY_KEY.get(frame, ("daily", None))
+    intraday = interval_ms is not None and interval_ms < 86_400_000
     if compact:
         width, height = 360.0, 232.0
         pad_left, pad_right, pad_top, pad_bottom = 6.0, 52.0, 10.0, 24.0
@@ -9856,7 +9926,8 @@ def dry_run_chart_svg(
     chart_class = "btc-chart-narrow" if compact else "btc-chart-wide"
     out = [
         f'<svg class="btc-chart {chart_class}" viewBox="0 0 {width:.0f} {height:.0f}" '
-        f'width="100%" role="img" aria-label="{html.escape(pair)} daily candles, {range_label}">'
+        f'width="100%" role="img" aria-label="{html.escape(pair)} {frame_name} candles, {range_label}'
+        f'{", Manila time" if intraday else ""}">'
     ]
     step = chart_step(high - low, 6)
     grid_value = math.floor(low / step + 1) * step
@@ -9882,13 +9953,14 @@ def dry_run_chart_svg(
         moment = candles[index]["ts"]
         tx = x_for_time(moment)
         day = datetime.fromtimestamp(moment / 1000, tz=timezone.utc)
+        tick_text = chart_hour_label(moment) if intraday else f"{MONTHS[day.month - 1]} {day.day}"
         label_x, anchor = tx, "middle"
         if count > 1 and index == tick_indices[0]:
             label_x, anchor = pad_left, "start"
         out.append(
             f'<line x1="{tx:.1f}" x2="{tx:.1f}" y1="{pad_top:.1f}" y2="{pad_top + plot_h:.1f}" class="grid-v"/>'
             f'<text x="{label_x:.1f}" y="{height - 7:.1f}" class="ax" text-anchor="{anchor}">'
-            f"{MONTHS[day.month - 1]} {day.day}</text>"
+            f"{tick_text}</text>"
         )
 
     if entry_price is not None:
@@ -9903,6 +9975,8 @@ def dry_run_chart_svg(
         )
 
     body_width = max(1.2, slot * 0.62)
+    if interval_ms:
+        body_width = min(body_width, DRY_RUN_BODY_MAX)
     for candle in candles:
         cx = x_for_time(candle["ts"])
         open_p, high_p, low_p, close_p = candle["open"], candle["high"], candle["low"], candle["close"]
@@ -9910,8 +9984,9 @@ def dry_run_chart_svg(
         top = y_for(max(open_p, close_p))
         bottom = y_for(min(open_p, close_p))
         day = datetime.fromtimestamp(candle["ts"] / 1000, tz=timezone.utc)
+        when = f"{manila_time(candle['ts'])} Manila" if intraday else f"{MONTHS[day.month - 1]} {day.day}"
         tooltip = (
-            f"{MONTHS[day.month - 1]} {day.day} · O {chart_price(open_p)} H {chart_price(high_p)} "
+            f"{when} · O {chart_price(open_p)} H {chart_price(high_p)} "
             f"L {chart_price(low_p)} C {chart_price(close_p)}"
         )
         out.append(
@@ -9921,9 +9996,13 @@ def dry_run_chart_svg(
             f'height="{max(1.2, bottom - top):.1f}" class="body {tone}"/></g>'
         )
 
-    if entry_price is not None and entry.get("ms") is not None and t0 <= entry["ms"] <= t1 + 86_400_000:
+    window_ms = interval_ms or 86_400_000
+    if entry_price is not None and entry.get("ms") is not None and t0 <= entry["ms"] <= t1 + window_ms:
         buy = entry["side"] != "SELL"
-        mx = min(pad_left + plot_w, max(pad_left, x_for_time(entry["ms"])))
+        # Candles sit at their open time, so a framed chart puts the marker on the candle that
+        # holds the entry instead of between it and the next one.
+        entry_at = entry["ms"] - entry["ms"] % interval_ms if interval_ms else entry["ms"]
+        mx = min(pad_left + plot_w, max(pad_left, x_for_time(entry_at)))
         my = y_for(entry_price)
         label = f"Paper {'buy' if buy else 'sell'} at {run_price(entry_price)}, {manila_time(entry['ms'])}"
         if buy:
@@ -10158,7 +10237,7 @@ def dry_run_open_section(
     table = scanner_open_table(
         trades, version, False, markets, read_ms=read_ms,
         unrealised_note=PAPER_OPEN_NOTE, feed_html=dry_run_feed_note(feed),
-        dom_prefix=f"otc-paper-{slug}",
+        dom_prefix=f"otc-paper-{slug}", framed=True,
     )
     return f'{opening}<p class="sc-note">{note}</p></div>{table}</section>'
 
@@ -10453,9 +10532,61 @@ def dry_run_card(
     return "".join(parts)
 
 
-DRY_RUN_RANGE_SCRIPT = BTC_RANGE_SCRIPT.replace('"btcChartRange"', '"dryRunChartRange"').replace(
-    '".btc-card"', '".dry-card"'
-)
+# The strategy tabs' Open Trades charts: choosing a timeframe or a range only shows the panel the
+# server already drew for it. Nothing is read from the browser's storage, so an open chart is
+# always on the timeframe and range the page names as its default; a chart goes back to them
+# whenever its row is opened or closed. Earlier versions saved 30d, 90d or 1y under
+# dryRunChartRange and nothing reads it now, so the script clears it.
+OT_CHART_SCRIPT = """<script>
+(function () {
+  try { localStorage.removeItem("dryRunChartRange"); } catch (e) {}
+  function show(chart, frame, range) {
+    var name = "";
+    chart.setAttribute("data-frame", frame);
+    chart.setAttribute("data-range", range);
+    chart.querySelectorAll(".ot-frames button").forEach(function (button) {
+      var on = button.getAttribute("data-frame") === frame;
+      button.setAttribute("aria-pressed", String(on));
+      if (on) { name = button.textContent; }
+    });
+    chart.querySelectorAll(".ot-ranges button").forEach(function (button) {
+      button.setAttribute("aria-pressed", String(button.getAttribute("data-range") === range));
+    });
+    chart.querySelectorAll(".ot-title").forEach(function (title) {
+      title.hidden = title.getAttribute("data-frame") !== frame;
+    });
+    chart.querySelectorAll(".btc-range-panel").forEach(function (panel) {
+      var own = panel.getAttribute("data-range");
+      panel.hidden = panel.getAttribute("data-frame") !== frame || (own !== null && own !== range);
+    });
+    chart.setAttribute("aria-label", chart.getAttribute("data-pair") + " " + name + " chart");
+    var row = chart.closest(".ot-chart-row");
+    var toggle = row ? document.querySelector('.ot-toggle[data-target="' + row.id + '"]') : null;
+    if (toggle) { toggle.setAttribute("title", name + " chart"); }
+  }
+  function reset(chart) {
+    show(chart, chart.getAttribute("data-default-frame"), chart.getAttribute("data-default-range"));
+  }
+  document.addEventListener("click", function (event) {
+    var target = event.target && event.target.closest
+      ? event.target.closest(".ot-toggle, .ot-frames button, .ot-ranges button") : null;
+    if (!target) return;
+    if (target.classList.contains("ot-toggle")) {
+      var row = document.getElementById(target.getAttribute("data-target") || "");
+      var shut = row ? row.querySelector(".ot-chart") : null;
+      if (shut) { reset(shut); }
+      return;
+    }
+    var chart = target.closest(".ot-chart");
+    if (!chart) return;
+    var frame = chart.getAttribute("data-frame");
+    var range = chart.getAttribute("data-range");
+    if (target.hasAttribute("data-frame")) { frame = target.getAttribute("data-frame"); }
+    else { range = target.getAttribute("data-range"); }
+    show(chart, frame, range);
+  });
+})();
+</script>"""
 
 # The Scanner cards' own chart scripts: the range switcher for every accordion chart, and the
 # toggle that opens one row's chart and closes it again. Both work on server-rendered markup.
@@ -10550,7 +10681,7 @@ def dry_run_body(
         placeholder_run = {**run, "version": None, "pair": None, "script": None, "folder": "", "container": ""}
         cards.append(dry_run_card(placeholder_run, dry_run_placeholder_entry(run), {}, now_ms))
     body.append(f'<div class="grid btc-grid">{"".join(cards)}</div>')
-    body.append(DRY_RUN_RANGE_SCRIPT)
+    body.append(OT_CHART_SCRIPT)
     return "".join(body)
 
 
@@ -10711,6 +10842,10 @@ SCANNER_CSS = """
   border: 1px solid color-mix(in srgb, var(--mm) 45%, var(--line)); border-radius: 10px; min-width: 0;
 }
 .ot-chart .chart-top h3 { margin: 0; }
+.ot-framed .chart-top { flex-wrap: wrap; }
+.ot-controls { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px 8px; }
+.ot-framed .range button[aria-pressed="true"] { font-weight: 700; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mm) 60%, var(--line)); }
+.ot-framed .range button:focus-visible { outline: 2px solid var(--mm); outline-offset: 1px; }
 .ot-chart .btc-charts { margin-top: 8px; }
 .sc-stats.sc-money { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 10px; }
 .sc-stats dd span.pos { color: var(--ok); }
@@ -11175,6 +11310,80 @@ def scanner_trade_chart(trade: dict, market: dict | None, dom_id: str, columns: 
     )
 
 
+def dry_run_trade_chart(trade: dict, market: dict | None, dom_id: str, columns: int) -> str:
+    """The accordion row under one open trade on a strategy tab: that coin's chart in 1H, 4H or
+    Daily candles over a 1D, 3D, 7D or 30D range, hidden until the row opens.
+
+    Every timeframe and range is drawn here from the snapshot's cached candles, so choosing one
+    in the browser only shows a panel and fetches nothing. It always opens on the default
+    timeframe and range; the page script puts it back there each time the row is opened or closed.
+    """
+    pair = f"{trade['coin']}-USDT" if trade.get("coin") else None
+    safe_pair = html.escape(pair or "Coin")
+    market = market if isinstance(market, dict) else {}
+    frames = market.get("frames") if isinstance(market.get("frames"), dict) else {}
+    sources = {"1d": market, **frames}
+    candles_by_frame = {}
+    for key, _label, _length in DRY_RUN_FRAMES:
+        source = sources.get(key)
+        found = source.get("candles") if isinstance(source, dict) and source.get("state") == "ok" else []
+        candles_by_frame[key] = [c for c in found if isinstance(c, dict)] if isinstance(found, list) else []
+    marker = None
+    if trade.get("entry") is not None:
+        marker = {"price": trade["entry"], "side": trade["side"] or "BUY", "ms": trade.get("opened_ms")}
+    names = {key: label for key, label, _length in DRY_RUN_FRAMES}
+    shown = names[DRY_RUN_FRAME_DEFAULT]
+    opening = (
+        f'<tr class="ot-chart-row" id="{dom_id}" hidden><td colspan="{columns}">'
+        f'<div class="ot-chart ot-framed" role="group" data-pair="{safe_pair}" data-frame="{DRY_RUN_FRAME_DEFAULT}" '
+        f'data-range="{DRY_RUN_RANGE_DEFAULT}" data-default-frame="{DRY_RUN_FRAME_DEFAULT}" '
+        f'data-default-range="{DRY_RUN_RANGE_DEFAULT}" aria-label="{safe_pair} {shown} chart">'
+    )
+    if not any(candles_by_frame.values()):
+        return (
+            f'{opening}<div class="chart-top"><h3 class="ot-title" data-frame="{DRY_RUN_FRAME_DEFAULT}">'
+            f'{safe_pair} &middot; {shown}</h3></div>'
+            '<div class="btc-chart-empty">Chart unavailable right now</div></div></td></tr>'
+        )
+    titles, frame_buttons, range_buttons, panels = [], [], [], []
+    for key, label, _length in DRY_RUN_FRAMES:
+        on_frame = key == DRY_RUN_FRAME_DEFAULT
+        titles.append(
+            f'<h3 class="ot-title" data-frame="{key}"{"" if on_frame else " hidden"}>'
+            f"{safe_pair} &middot; {label}</h3>"
+        )
+        frame_buttons.append(
+            f'<button type="button" data-frame="{key}" aria-pressed="{"true" if on_frame else "false"}">{label}</button>'
+        )
+        candles = candles_by_frame[key]
+        if not candles:
+            panels.append(
+                f'<div class="btc-range-panel" data-frame="{key}"{"" if on_frame else " hidden"}>'
+                '<div class="btc-chart-empty">Chart unavailable right now</div></div>'
+            )
+            continue
+        for range_key, range_label, days in DRY_RUN_RANGES:
+            active = on_frame and range_key == DRY_RUN_RANGE_DEFAULT
+            subset = dry_run_range_candles(candles, days)
+            panels.append(
+                f'<div class="btc-range-panel" data-frame="{key}" data-range="{range_key}"{"" if active else " hidden"}>'
+                f"{dry_run_chart_svg(subset, marker, trade.get('price'), False, range_label, pair, key)}"
+                f"{dry_run_chart_svg(subset, marker, trade.get('price'), True, range_label, pair, key)}</div>"
+            )
+    for range_key, range_label, _days in DRY_RUN_RANGES:
+        active = range_key == DRY_RUN_RANGE_DEFAULT
+        range_buttons.append(
+            f'<button type="button" data-range="{range_key}" aria-pressed="{"true" if active else "false"}">'
+            f"{range_label}</button>"
+        )
+    return (
+        f'{opening}<div class="chart-top">{"".join(titles)}<div class="ot-controls">'
+        f'<div class="range ot-frames" role="group" aria-label="Chart timeframe">{"".join(frame_buttons)}</div>'
+        f'<div class="range ot-ranges" role="group" aria-label="Chart range">{"".join(range_buttons)}</div></div></div>'
+        f'<div class="btc-charts">{"".join(panels)}</div></div></td></tr>'
+    )
+
+
 def scanner_feed_note(version: dict | None) -> str:
     """One short note under a trade table naming the feed source and snapshot read time."""
     read_ms = version.get("read_ms") if isinstance(version, dict) else None
@@ -11230,16 +11439,23 @@ def scanner_alignment_cell(trade: dict, label: str = "Trend alignment") -> str:
     return scanner_text_cell(alignment, label)
 
 
+FRAMED_CHART_NOTE = (
+    "Click a coin to open its chart, first in 1H candles, then 4H or Daily. "
+    "1H and 4H times are Manila time; Daily candles are UTC days."
+)
+
+
 def scanner_open_table(
     trades: list[dict], version: str | None, with_strategy: bool, markets: dict | None = None,
     read_ms: int | None = None, pair_filter: str = "",
     *, unrealised_note: str = SCANNER_UNREALISED_NOTE, feed_html: str | None = None,
-    dom_prefix: str = "otc",
+    dom_prefix: str = "otc", framed: bool = False,
 ) -> str:
     """Open paper trades, newest first: coin, side, market direction, trend alignment, size in
     USDT, entry, price now, unrealised result, stop-loss, opening time and running holding
     minutes, with each one's strategy on the Scanner tab. Each row's coin opens an accordion with
-    that coin's daily chart from the snapshot's candles."""
+    that coin's chart from the snapshot's candles: daily on the Scanner tab, and with 1H, 4H and
+    Daily timeframes on a strategy tab, which passes framed."""
     dash = "&mdash;"
     heads = (["Strategy"] if with_strategy else []) + [
         "Coin", "Side", "Market direction", "Trend alignment", "Size", "Entry price", "Price now",
@@ -11261,7 +11477,8 @@ def scanner_open_table(
         cells.append(
             f'<td class="sg-coin" data-label="Coin">'
             f'<button type="button" class="ot-toggle" data-target="{dom_id}" aria-expanded="false" '
-            f'aria-controls="{dom_id}" title="Daily chart">{html.escape(trade["coin"])}</button></td>'
+            f'aria-controls="{dom_id}" title="{DRY_RUN_FRAME_BY_KEY[DRY_RUN_FRAME_DEFAULT][0] if framed else "Daily"} chart">'
+            f'{html.escape(trade["coin"])}</button></td>'
         )
         cells.append(scanner_side_cell(trade["side"], "Side"))
         cells.append(scanner_text_cell(trade.get("direction"), "Market direction"))
@@ -11297,7 +11514,8 @@ def scanner_open_table(
         row_class = ' class="ot-row"' if with_strategy and trade["strategy"] in DRY_RUN_BY_SLUG else ""
         rows.append(f"<tr{row_class}>{''.join(cells)}</tr>")
         pair = f"{trade['coin']}-USDT" if trade.get("coin") else None
-        rows.append(scanner_trade_chart(trade, (markets or {}).get(pair), dom_id, len(heads)))
+        chart = dry_run_trade_chart if framed else scanner_trade_chart
+        rows.append(chart(trade, (markets or {}).get(pair), dom_id, len(heads)))
     quoted = [trade["quote_ms"] for trade in trades if trade.get("quote_ms") is not None]
     when = f" Prices are from its check at {html.escape(manila_time(max(quoted)))}." if quoted else ""
     feed_note = feed_html if feed_html is not None else scanner_feed_note({"read_ms": read_ms})
@@ -11305,7 +11523,7 @@ def scanner_open_table(
         f'<div class="sc-table-wrap"><table class="sc-table sc-open"><thead><tr>{head}</tr></thead>'
         f'<tbody>{"".join(rows)}</tbody></table></div>'
         f'<p class="sc-note">{unrealised_note}{when} Prices are in USDT. '
-        f'Click a coin to open its daily chart.</p>{feed_note}'
+        f'{FRAMED_CHART_NOTE if framed else "Click a coin to open its daily chart."}</p>{feed_note}'
     )
 
 
