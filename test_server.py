@@ -194,6 +194,13 @@ Intents:
   latest bot fill only as a fallback when no market quote exists; P&L and balances use the same
   BTC market price so Start Balance stays fixed while P&L moves; and each account card shows its
   real exchange or chain read age and the price source used.
+- Open Trades chart captain's ask (Dec 30): on each strategy tab the chart under an open trade's
+  coin gains 1H and 4H timeframes beside Daily and always opens on 1H, with ranges 1D, 3D, 7D and
+  30D in place of 30D, 90D and 1Y. Its header, axis labels, tooltips and aria-labels name the
+  timeframe, every timeframe and range combination draws, the candles come from the snapshot's
+  cached Binance public klines (a failed 1H or 4H fetch says Chart unavailable right now, never
+  padded candles), a stale 90D or 1Y browser value cannot blank it, and the Scanner tab's chart
+  stays daily.
 """
 
 import copy
@@ -8548,6 +8555,285 @@ PEPE_KLINES = json.dumps([
     [1798156800000, "0.0039118", "0.0040740", "0.0038658", "0.0039848", "20203319786", 1798243199999,
      "80161230.1134246", 570979, "9766325691", "38702170.7564129", "0"],
 ]).encode()
+# The same two coins' public perps klines at 1h and 4h, as Binance answered them on Dec 30, each
+# row's twelve fields as sent: SOLUSDT from Dec 22 00:00 UTC (72 hourly and 18 four-hour candles,
+# its first two days the daily rows above), and 1000PEPEUSDT from Dec 24 12:00 UTC (25 hourly
+# candles) and from Dec 23 00:00 UTC (18 four-hour candles). Session Breakout's open buy entered
+# at 09:47 UTC on Dec 24, inside the 09:00 hourly and 08:00 four-hour candles.
+SOL_KLINES_1H = json.dumps([
+    [1797897600000, "58.0100", "58.2800", "57.7800", "57.8200", "475319.17", 1797901199999,
+     "27586998.608700", 49055, "231874.83", "13457917.929400", "0"],
+    [1797901200000, "57.8300", "57.8300", "57.3600", "57.6100", "746399.12", 1797904799999,
+     "42980554.483900", 61202, "345069.04", "19870069.371700", "0"],
+    [1797904800000, "57.6000", "58.1900", "57.4500", "57.9100", "658488.01", 1797908399999,
+     "38104081.299800", 64760, "342548.69", "19822508.930000", "0"],
+    [1797908400000, "57.9100", "58.3100", "57.8600", "58.1300", "598633.07", 1797911999999,
+     "34750106.316400", 55823, "325808.72", "18913743.388300", "0"],
+    [1797912000000, "58.1300", "58.2200", "57.7800", "57.8200", "427649.12", 1797915599999,
+     "24804009.554500", 44527, "211514.60", "12271504.591100", "0"],
+    [1797915600000, "57.8200", "57.8400", "56.5500", "56.7600", "1352355.41", 1797919199999,
+     "77183037.214600", 100260, "617942.75", "35271238.800700", "0"],
+    [1797919200000, "56.7600", "57.0200", "56.5700", "56.7100", "732701.84", 1797922799999,
+     "41593475.031200", 65304, "366456.95", "20803833.801100", "0"],
+    [1797922800000, "56.7100", "57.0400", "56.4500", "56.9700", "734931.09", 1797926399999,
+     "41732859.720200", 53904, "386218.66", "21933631.288600", "0"],
+    [1797926400000, "56.9700", "57.6300", "56.6900", "57.5100", "787909.48", 1797929999999,
+     "45042725.069700", 62473, "437375.41", "25010843.873000", "0"],
+    [1797930000000, "57.5000", "57.7500", "57.2500", "57.3000", "582395.97", 1797933599999,
+     "33491881.995700", 57270, "257362.91", "14803515.053700", "0"],
+    [1797933600000, "57.3000", "57.9600", "57.2300", "57.8000", "588499.23", 1797937199999,
+     "33924772.998000", 61120, "330574.95", "19056454.498900", "0"],
+    [1797937200000, "57.8000", "57.9100", "57.3000", "57.3500", "431041.58", 1797940799999,
+     "24855613.769000", 45271, "181049.52", "10443448.264300", "0"],
+    [1797940800000, "57.3400", "57.5400", "57.0900", "57.2800", "526770.93", 1797944399999,
+     "30196468.915500", 51304, "266561.18", "15282971.385400", "0"],
+    [1797944400000, "57.2900", "57.3200", "57.0000", "57.1600", "592457.86", 1797947999999,
+     "33860588.118500", 51926, "296406.88", "16944193.141100", "0"],
+    [1797948000000, "57.1600", "57.6500", "57.1400", "57.6400", "806201.32", 1797951599999,
+     "46314426.856200", 73497, "423013.72", "24298848.618300", "0"],
+    [1797951600000, "57.6400", "57.7500", "57.0400", "57.6100", "1025611.15", 1797955199999,
+     "58911327.743400", 79405, "498377.62", "28631063.934100", "0"],
+    [1797955200000, "57.6200", "57.7800", "57.1500", "57.4100", "559341.78", 1797958799999,
+     "32120342.730500", 52444, "289457.90", "16619662.085400", "0"],
+    [1797958800000, "57.4200", "57.4400", "56.7800", "56.9900", "843466.78", 1797962399999,
+     "48116908.270600", 67024, "408469.70", "23302907.532500", "0"],
+    [1797962400000, "57.0000", "57.4900", "56.8700", "57.4400", "460132.54", 1797965999999,
+     "26332816.520600", 47674, "246993.15", "14133510.529100", "0"],
+    [1797966000000, "57.4400", "58.0900", "57.2400", "57.9300", "877949.45", 1797969599999,
+     "50581953.688100", 61091, "473835.17", "27305310.911300", "0"],
+    [1797969600000, "57.9300", "59.9100", "57.8500", "59.9000", "2492274.63", 1797973199999,
+     "146967289.067100", 193116, "1326228.41", "78221505.948100", "0"],
+    [1797973200000, "59.9000", "61.4000", "59.5600", "61.1700", "2752860.68", 1797976799999,
+     "166594971.850200", 199544, "1424616.95", "86212823.943300", "0"],
+    [1797976800000, "61.1700", "62.5100", "60.8800", "61.7900", "3414040.21", 1797980399999,
+     "210326365.509400", 232523, "1676182.76", "103269034.907100", "0"],
+    [1797980400000, "61.7800", "61.8300", "60.3300", "60.3900", "1466663.79", 1797983999999,
+     "89453381.908400", 129556, "614903.52", "37495973.964400", "0"],
+    [1797984000000, "60.4000", "60.5100", "59.2700", "59.4100", "1189451.52", 1797987599999,
+     "71249314.954300", 108705, "502792.85", "30122638.552900", "0"],
+    [1797987600000, "59.4100", "59.4300", "58.6600", "58.9200", "1183020.65", 1797991199999,
+     "69825523.226000", 98652, "480296.84", "28369811.836200", "0"],
+    [1797991200000, "58.9200", "58.9900", "57.9300", "58.9300", "1512064.51", 1797994799999,
+     "88375903.739000", 129546, "838782.29", "49047033.150900", "0"],
+    [1797994800000, "58.9300", "59.0200", "58.2700", "58.3500", "728448.57", 1797998399999,
+     "42671948.021400", 81025, "365925.05", "21440958.152300", "0"],
+    [1797998400000, "58.3400", "58.8300", "58.2500", "58.6000", "638573.17", 1798001999999,
+     "37390778.979000", 62422, "345282.10", "20219103.757100", "0"],
+    [1798002000000, "58.6100", "58.6500", "58.1500", "58.3600", "585657.04", 1798005599999,
+     "34201012.285400", 64964, "264632.87", "15454118.824400", "0"],
+    [1798005600000, "58.3700", "58.6400", "58.3300", "58.5400", "365560.00", 1798009199999,
+     "21375469.553300", 48877, "206037.89", "12047148.296600", "0"],
+    [1798009200000, "58.5400", "59.2300", "58.5200", "59.1900", "779952.71", 1798012799999,
+     "45932911.091500", 67663, "419103.27", "24683990.993900", "0"],
+    [1798012800000, "59.1900", "59.3400", "58.9500", "59.0300", "704509.09", 1798016399999,
+     "41644346.199800", 60575, "331112.95", "19572890.724300", "0"],
+    [1798016400000, "59.0300", "59.2000", "58.8100", "58.9800", "396715.67", 1798019999999,
+     "23395773.533000", 45220, "199272.29", "11753131.863700", "0"],
+    [1798020000000, "58.9800", "59.2600", "58.7800", "58.8900", "491782.30", 1798023599999,
+     "29032941.724700", 48299, "227627.50", "13440908.547600", "0"],
+    [1798023600000, "58.9000", "59.2000", "58.7300", "59.0300", "486476.34", 1798027199999,
+     "28692804.757700", 44795, "258884.77", "15271791.619300", "0"],
+    [1798027200000, "59.0400", "59.4000", "59.0100", "59.0600", "423430.35", 1798030799999,
+     "25076612.802200", 51049, "200322.57", "11863984.905000", "0"],
+    [1798030800000, "59.0600", "59.2000", "58.3500", "58.5400", "1165604.45", 1798034399999,
+     "68443230.064000", 95449, "577536.52", "33927581.644300", "0"],
+    [1798034400000, "58.5400", "58.8300", "58.0400", "58.4900", "1042596.65", 1798037999999,
+     "60935666.571600", 103889, "502079.97", "29348592.721100", "0"],
+    [1798038000000, "58.5000", "58.8700", "57.9000", "58.4700", "1102551.62", 1798041599999,
+     "64298328.289300", 102434, "563647.21", "32880411.159200", "0"],
+    [1798041600000, "58.4700", "58.8400", "58.4500", "58.5800", "543892.38", 1798045199999,
+     "31889848.082500", 56603, "268196.19", "15726882.145700", "0"],
+    [1798045200000, "58.5800", "59.1600", "58.5500", "59.0500", "636240.17", 1798048799999,
+     "37466347.677100", 57885, "336943.33", "19842201.552300", "0"],
+    [1798048800000, "59.0500", "59.8700", "58.9800", "59.5300", "986562.83", 1798052399999,
+     "58700907.446800", 78702, "552329.45", "32865236.512700", "0"],
+    [1798052400000, "59.5200", "59.7100", "59.2300", "59.3900", "589343.26", 1798055999999,
+     "35016328.509500", 50454, "302859.39", "17997449.580000", "0"],
+    [1798056000000, "59.3900", "59.6400", "59.1800", "59.2600", "806584.04", 1798059599999,
+     "47891470.417300", 55806, "368775.52", "21897909.628600", "0"],
+    [1798059600000, "59.2500", "59.3500", "58.6100", "58.8600", "970939.55", 1798063199999,
+     "57155350.718000", 68821, "416410.55", "24511525.515600", "0"],
+    [1798063200000, "58.8600", "59.3700", "58.6900", "58.9200", "762818.33", 1798066799999,
+     "45048766.606700", 74170, "367627.09", "21702625.730100", "0"],
+    [1798066800000, "58.9100", "59.2800", "58.7200", "59.1900", "460023.47", 1798070399999,
+     "27161711.721800", 43062, "213611.59", "12619027.349000", "0"],
+    [1798070400000, "59.1900", "59.3400", "58.8500", "58.9200", "580841.85", 1798073999999,
+     "34313617.806600", 44901, "267900.48", "15828240.236400", "0"],
+    [1798074000000, "58.9200", "59.1700", "58.7800", "59.0700", "369322.44", 1798077599999,
+     "21793145.443200", 40151, "209067.88", "12336040.551800", "0"],
+    [1798077600000, "59.0700", "59.2800", "59.0500", "59.1100", "303603.68", 1798081199999,
+     "17960745.060600", 36563, "160678.19", "9506042.120300", "0"],
+    [1798081200000, "59.1100", "59.1500", "58.8600", "59.0800", "350375.69", 1798084799999,
+     "20668105.196100", 36770, "167018.69", "9854299.068700", "0"],
+    [1798084800000, "59.0800", "59.2100", "59.0100", "59.1200", "227921.51", 1798088399999,
+     "13471336.518700", 26747, "115561.86", "6830683.031800", "0"],
+    [1798088400000, "59.1100", "59.7700", "59.0600", "59.6000", "801645.73", 1798091999999,
+     "47636659.413200", 58862, "388545.55", "23095583.308300", "0"],
+    [1798092000000, "59.6000", "59.8200", "59.3500", "59.5400", "515978.62", 1798095599999,
+     "30744863.527900", 52478, "247808.00", "14766153.530400", "0"],
+    [1798095600000, "59.5300", "59.8300", "59.4900", "59.7700", "531798.50", 1798099199999,
+     "31745609.801900", 45869, "249537.08", "14896860.950100", "0"],
+    [1798099200000, "59.7700", "60.4500", "59.7200", "60.1800", "956576.78", 1798102799999,
+     "57527366.328600", 78631, "487383.92", "29310501.457300", "0"],
+    [1798102800000, "60.1900", "60.6200", "60.0500", "60.4100", "948307.95", 1798106399999,
+     "57248622.933900", 66598, "472102.16", "28502539.366500", "0"],
+    [1798106400000, "60.4200", "60.5900", "60.2900", "60.3300", "438270.57", 1798109999999,
+     "26476143.181600", 45683, "172685.54", "10433053.527600", "0"],
+    [1798110000000, "60.3300", "60.5300", "60.1900", "60.4700", "626596.96", 1798113599999,
+     "37834600.438400", 49061, "308413.88", "18624231.914400", "0"],
+    [1798113600000, "60.4700", "60.6600", "60.3900", "60.6300", "466130.45", 1798117199999,
+     "28219988.720200", 47078, "251931.19", "15253340.313800", "0"],
+    [1798117200000, "60.6300", "60.8800", "60.3800", "60.4400", "974582.03", 1798120799999,
+     "59073876.121100", 72347, "485925.17", "29462660.276900", "0"],
+    [1798120800000, "60.4400", "61.2900", "60.1700", "61.0500", "1558315.60", 1798124399999,
+     "94561001.504400", 113940, "841067.44", "51057848.612900", "0"],
+    [1798124400000, "61.0400", "62.2600", "60.9300", "61.3600", "3029103.04", 1798127999999,
+     "186564055.492700", 191646, "1495737.84", "92120696.668900", "0"],
+    [1798128000000, "61.3700", "61.9100", "61.3000", "61.4800", "1211226.12", 1798131599999,
+     "74627555.593300", 97916, "591271.21", "36430201.757500", "0"],
+    [1798131600000, "61.4900", "61.5700", "60.8000", "61.1300", "1110971.68", 1798135199999,
+     "68029940.899700", 90527, "480553.13", "29440586.958700", "0"],
+    [1798135200000, "61.1300", "61.1500", "59.8500", "60.1700", "1721175.98", 1798138799999,
+     "104136181.163100", 123748, "772611.85", "46747290.753800", "0"],
+    [1798138800000, "60.1800", "60.2600", "59.6700", "59.7500", "878285.09", 1798142399999,
+     "52604955.126100", 74304, "422090.08", "25284811.168800", "0"],
+    [1798142400000, "59.7500", "60.3200", "59.5400", "60.2700", "836976.31", 1798145999999,
+     "50161280.146600", 65694, "467851.85", "28042848.140900", "0"],
+    [1798146000000, "60.2600", "60.4200", "60.0600", "60.3300", "537279.65", 1798149599999,
+     "32358614.235300", 42713, "270197.02", "16276195.224900", "0"],
+    [1798149600000, "60.3300", "61.3800", "60.2300", "60.8900", "1178767.48", 1798153199999,
+     "71780666.466100", 96054, "621555.70", "37848822.502800", "0"],
+    [1798153200000, "60.9000", "61.3800", "60.8600", "61.1900", "475609.57", 1798156799999,
+     "29076988.179900", 48820, "252385.96", "15430267.226800", "0"],
+]).encode()
+SOL_KLINES_4H = json.dumps([
+    [1797897600000, "58.0100", "58.3100", "57.3600", "58.1300", "2478839.37", 1797911999999,
+     "143421740.708800", 230840, "1245301.28", "72064239.619400", "0"],
+    [1797912000000, "58.1300", "58.2200", "56.4500", "56.9700", "3247637.46", 1797926399999,
+     "185313381.520500", 263995, "1582132.96", "90280208.481500", "0"],
+    [1797926400000, "56.9700", "57.9600", "56.6900", "57.3500", "2389846.26", 1797940799999,
+     "137314993.832400", 226134, "1206362.79", "69314261.689900", "0"],
+    [1797940800000, "57.3400", "57.7500", "57.0000", "57.6100", "2951041.26", 1797955199999,
+     "169282811.633600", 256132, "1484359.40", "85157077.078900", "0"],
+    [1797955200000, "57.6200", "58.0900", "56.7800", "57.9300", "2740890.55", 1797969599999,
+     "157152021.209800", 228233, "1418755.92", "81361391.058300", "0"],
+    [1797969600000, "57.9300", "62.5100", "57.8500", "60.3900", "10125839.31", 1797983999999,
+     "613342008.335100", 754739, "5041931.64", "305199338.762900", "0"],
+    [1797984000000, "60.4000", "60.5100", "57.9300", "58.3500", "4612985.25", 1797998399999,
+     "272122689.940700", 417928, "2187797.03", "128980441.692300", "0"],
+    [1797998400000, "58.3400", "59.2300", "58.1500", "59.1900", "2369742.92", 1798012799999,
+     "138900171.909200", 243926, "1235056.13", "72404361.872000", "0"],
+    [1798012800000, "59.1900", "59.3400", "58.7300", "59.0300", "2079483.40", 1798027199999,
+     "122765866.215200", 198889, "1016897.51", "60038722.754900", "0"],
+    [1798027200000, "59.0400", "59.4000", "57.9000", "58.4700", "3734183.07", 1798041599999,
+     "218753837.727100", 352821, "1843586.27", "108020570.429600", "0"],
+    [1798041600000, "58.4700", "59.8700", "58.4500", "59.3900", "2756038.64", 1798055999999,
+     "163073431.715900", 243644, "1460328.36", "86431769.790700", "0"],
+    [1798056000000, "59.3900", "59.6400", "58.6100", "59.1900", "3000365.39", 1798070399999,
+     "177257299.463800", 241859, "1366424.75", "80731088.223300", "0"],
+    [1798070400000, "59.1900", "59.3400", "58.7800", "59.0800", "1604143.66", 1798084799999,
+     "94735613.506500", 158385, "804665.24", "47524621.977200", "0"],
+    [1798084800000, "59.0800", "59.8300", "59.0100", "59.7700", "2077344.36", 1798099199999,
+     "123598469.261700", 183956, "1001452.49", "59589280.820600", "0"],
+    [1798099200000, "59.7700", "60.6200", "59.7200", "60.4700", "2969752.26", 1798113599999,
+     "179086732.882500", 239973, "1440585.50", "86870326.265800", "0"],
+    [1798113600000, "60.4700", "62.2600", "60.1700", "61.3600", "6028131.12", 1798127999999,
+     "368418921.838400", 425011, "3074661.64", "187894545.872500", "0"],
+    [1798128000000, "61.3700", "61.9100", "59.6700", "59.7500", "4921658.87", 1798142399999,
+     "299398632.782200", 386495, "2266526.27", "137902890.638800", "0"],
+    [1798142400000, "59.7500", "61.3800", "59.5400", "61.1900", "3028633.01", 1798156799999,
+     "183377549.027900", 253281, "1611990.53", "97598133.095400", "0"],
+]).encode()
+PEPE_KLINES_1H = json.dumps([
+    [1798113600000, "0.0039326", "0.0039334", "0.0039105", "0.0039171", "1045274068", 1798117199999,
+     "4098458.0196521", 32018, "474611121", "1861033.2787657", "0"],
+    [1798117200000, "0.0039171", "0.0039332", "0.0038973", "0.0038993", "1445072554", 1798120799999,
+     "5652953.8115424", 41758, "716698069", "2804924.3516335", "0"],
+    [1798120800000, "0.0038994", "0.0039241", "0.0038555", "0.0039185", "2920524108", 1798124399999,
+     "11366834.0832517", 80920, "1471502111", "5729190.0614433", "0"],
+    [1798124400000, "0.0039185", "0.0039735", "0.0039085", "0.0039388", "4317655823", 1798127999999,
+     "17006678.6325124", 125391, "2158705755", "8504330.4823698", "0"],
+    [1798128000000, "0.0039390", "0.0039812", "0.0039254", "0.0039470", "2241237030", 1798131599999,
+     "8864777.5445590", 77045, "1104633821", "4369748.5917614", "0"],
+    [1798131600000, "0.0039470", "0.0039548", "0.0039151", "0.0039289", "1698146882", 1798135199999,
+     "6685366.1050246", 58035, "684797504", "2697257.2686578", "0"],
+    [1798135200000, "0.0039288", "0.0039298", "0.0038618", "0.0039005", "2728432671", 1798138799999,
+     "10622451.5699992", 91506, "1093057356", "4257459.7605863", "0"],
+    [1798138800000, "0.0039005", "0.0039036", "0.0038672", "0.0038698", "1307792991", 1798142399999,
+     "5077777.2953322", 49927, "510401587", "1981904.3765713", "0"],
+    [1798142400000, "0.0038698", "0.0038777", "0.0038410", "0.0038702", "1839686471", 1798145999999,
+     "7094439.6883332", 58687, "804260705", "3102734.6338485", "0"],
+    [1798146000000, "0.0038702", "0.0038775", "0.0038578", "0.0038643", "757427676", 1798149599999,
+     "2929125.6999238", 29162, "472524200", "1827372.5235100", "0"],
+    [1798149600000, "0.0038643", "0.0039249", "0.0038582", "0.0038993", "1765749881", 1798153199999,
+     "6881329.1782637", 58224, "934711624", "3641850.4863835", "0"],
+    [1798153200000, "0.0038992", "0.0039270", "0.0038968", "0.0039117", "1684731772", 1798156799999,
+     "6590995.1486942", 41295, "1006856380", "3939875.6629370", "0"],
+    [1798156800000, "0.0039118", "0.0039148", "0.0038844", "0.0038879", "930285859", 1798160399999,
+     "3625596.3507487", 32985, "439577853", "1712990.8708497", "0"],
+    [1798160400000, "0.0038879", "0.0039017", "0.0038687", "0.0038828", "756635629", 1798163999999,
+     "2938672.4389884", 29046, "402219802", "1562424.0007627", "0"],
+    [1798164000000, "0.0038827", "0.0038924", "0.0038701", "0.0038768", "676914566", 1798167599999,
+     "2626084.1104414", 28119, "363774902", "1411374.6991393", "0"],
+    [1798167600000, "0.0038769", "0.0038951", "0.0038658", "0.0038903", "722706313", 1798171199999,
+     "2801544.7748507", 27622, "379707419", "1472241.9731364", "0"],
+    [1798171200000, "0.0038903", "0.0038965", "0.0038752", "0.0038839", "554446661", 1798174799999,
+     "2155025.7932124", 23894, "260063785", "1010936.6631379", "0"],
+    [1798174800000, "0.0038838", "0.0039270", "0.0038812", "0.0039107", "1152335909", 1798178399999,
+     "4503035.9176931", 35564, "669055861", "2615091.8413575", "0"],
+    [1798178400000, "0.0039108", "0.0039224", "0.0039067", "0.0039125", "744252017", 1798181999999,
+     "2913820.6233383", 26412, "420681947", "1646916.9648396", "0"],
+    [1798182000000, "0.0039124", "0.0039573", "0.0038927", "0.0039445", "1901322789", 1798185599999,
+     "7464628.1452836", 49328, "922945188", "3626690.4166900", "0"],
+    [1798185600000, "0.0039445", "0.0039507", "0.0039156", "0.0039421", "1384141404", 1798189199999,
+     "5444681.2958542", 45268, "731079847", "2875336.9524287", "0"],
+    [1798189200000, "0.0039421", "0.0039678", "0.0039269", "0.0039550", "1400492608", 1798192799999,
+     "5528719.1265137", 45392, "753181205", "2973809.0780280", "0"],
+    [1798192800000, "0.0039551", "0.0040670", "0.0039551", "0.0040542", "5031267398", 1798196399999,
+     "20282811.3674040", 102314, "2149895071", "8657892.6208891", "0"],
+    [1798196400000, "0.0040542", "0.0040740", "0.0040008", "0.0040138", "2851801974", 1798199999999,
+     "11496756.2309257", 70411, "1377288709", "5551226.0690791", "0"],
+    [1798200000000, "0.0040138", "0.0040289", "0.0039683", "0.0039810", "2127985420", 1798203599999,
+     "8504326.7655029", 56043, "913936909", "3653233.3082899", "0"],
+]).encode()
+PEPE_KLINES_4H = json.dumps([
+    [1797984000000, "0.0040133", "0.0040147", "0.0038501", "0.0038597", "8761614095", 1797998399999,
+     "34361914.1193350", 234497, "3833975005", "15039198.7071756", "0"],
+    [1797998400000, "0.0038593", "0.0038910", "0.0038064", "0.0038684", "5499519981", 1798012799999,
+     "21168221.7364517", 172207, "2830356201", "10897642.9179206", "0"],
+    [1798012800000, "0.0038685", "0.0038837", "0.0038335", "0.0038694", "4011055595", 1798027199999,
+     "15482884.0682740", 128839, "1966097008", "7590214.9343803", "0"],
+    [1798027200000, "0.0038695", "0.0039008", "0.0038086", "0.0038696", "7081418647", 1798041599999,
+     "27316398.1486328", 226198, "3402719016", "13131894.1936076", "0"],
+    [1798041600000, "0.0038696", "0.0039317", "0.0038437", "0.0039208", "4529367641", 1798055999999,
+     "17583688.2522910", 139570, "2348080153", "9115989.6253015", "0"],
+    [1798056000000, "0.0039208", "0.0039386", "0.0038689", "0.0038858", "4754811352", 1798070399999,
+     "18562927.0802501", 149051, "2284998703", "8924608.2576679", "0"],
+    [1798070400000, "0.0038857", "0.0039149", "0.0038776", "0.0039006", "2648677518", 1798084799999,
+     "10325029.1471363", 98032, "1290744017", "5030641.7840812", "0"],
+    [1798084800000, "0.0039006", "0.0039379", "0.0038861", "0.0039056", "3726734268", 1798099199999,
+     "14565920.2819276", 122561, "1864140707", "7287733.3182143", "0"],
+    [1798099200000, "0.0039055", "0.0039543", "0.0039034", "0.0039326", "5719393244", 1798113599999,
+     "22458780.3861954", 163644, "2953601609", "11601072.7886677", "0"],
+    [1798113600000, "0.0039326", "0.0039735", "0.0038555", "0.0039388", "9728526553", 1798127999999,
+     "38124924.5469586", 280087, "4821517056", "18899478.1742123", "0"],
+    [1798128000000, "0.0039390", "0.0039812", "0.0038618", "0.0038698", "7975609574", 1798142399999,
+     "31250372.5149150", 276513, "3392890268", "13306369.9975768", "0"],
+    [1798142400000, "0.0038698", "0.0039270", "0.0038410", "0.0039117", "6047595800", 1798156799999,
+     "23495889.7152149", 187368, "3218352909", "12511833.3066790", "0"],
+    [1798156800000, "0.0039118", "0.0039148", "0.0038658", "0.0038903", "3086542367", 1798171199999,
+     "11991897.6750292", 117772, "1585279976", "6159031.5438881", "0"],
+    [1798171200000, "0.0038903", "0.0039573", "0.0038752", "0.0039445", "4352357376", 1798185599999,
+     "17036510.4795274", 135198, "2272746781", "8899635.8860250", "0"],
+    [1798185600000, "0.0039445", "0.0040740", "0.0039156", "0.0040138", "10667703384", 1798199999999,
+     "42752968.0206976", 263385, "5011444832", "20058264.7204249", "0"],
+    [1798200000000, "0.0040138", "0.0040289", "0.0038824", "0.0039250", "11157309205", 1798214399999,
+     "43993801.1192667", 283104, "5267019171", "20765264.7945495", "0"],
+    [1798214400000, "0.0039248", "0.0039514", "0.0038858", "0.0038972", "4171367314", 1798228799999,
+     "16321862.4184453", 142783, "2150471303", "8415837.1022038", "0"],
+    [1798228800000, "0.0038971", "0.0039681", "0.0038638", "0.0039243", "5439005634", 1798243199999,
+     "21320593.9888702", 181140, "2419627422", "9483286.5875127", "0"],
+]).encode()
 
 
 def scanner_edit(raw, change):
@@ -8659,22 +8945,40 @@ def keep_every_v1(test):
 
 
 class FakeKlines:
-    """Stands in for urlopen against Binance's public klines: SOLUSDT's, and 1000PEPEUSDT's."""
+    """Stands in for urlopen against Binance's public klines: SOLUSDT's and 1000PEPEUSDT's daily,
+    1h and 4h candles. An interval named in `down` answers like an unreachable server."""
 
-    BODIES = {"SOLUSDT": SOL_KLINES, "1000PEPEUSDT": PEPE_KLINES}
+    BODIES = {
+        ("SOLUSDT", "1d"): SOL_KLINES, ("SOLUSDT", "1h"): SOL_KLINES_1H, ("SOLUSDT", "4h"): SOL_KLINES_4H,
+        ("1000PEPEUSDT", "1d"): PEPE_KLINES, ("1000PEPEUSDT", "1h"): PEPE_KLINES_1H,
+        ("1000PEPEUSDT", "4h"): PEPE_KLINES_4H,
+    }
 
-    def __init__(self, fail=False):
+    def __init__(self, fail=False, down=()):
         self.fail = fail
+        self.down = set(down)
         self.requests = []
 
+    def asked(self, request):
+        """The (symbol, interval) one request named."""
+        return (
+            re.search(r"symbol=([A-Z0-9]+)&", request.full_url).group(1),
+            re.search(r"interval=(\w+)&", request.full_url).group(1),
+        )
+
     def symbols(self):
-        return [re.search(r"symbol=([A-Z0-9]+)&", request.full_url).group(1) for request in self.requests]
+        """Each symbol asked for, once, in the order first asked."""
+        return list(dict.fromkeys(symbol for symbol, _interval in self.asks()))
+
+    def asks(self):
+        return [self.asked(request) for request in self.requests]
 
     def __call__(self, request, timeout=None):
         self.requests.append(request)
-        if self.fail:
+        symbol, interval = self.asked(request)
+        if self.fail or interval in self.down:
             raise urllib.error.URLError("unreachable")
-        body = self.BODIES[re.search(r"symbol=([A-Z0-9]+)&", request.full_url).group(1)]
+        body = self.BODIES[(symbol, interval)]
 
         class Response:
             def __enter__(self):
@@ -8910,7 +9214,7 @@ class DryRunsTest(unittest.TestCase):
     def test_candles_failing_says_chart_unavailable_and_keeps_the_card(self):
         page = server.dry_run_page("session-breakout", self.snapshot(klines=FakeKlines(fail=True)))
         text = visible_text(page)
-        self.assertIn("SOL-USDT · Daily Chart unavailable right now", text)
+        self.assertIn("SOL-USDT · 1H Chart unavailable right now", text)
         self.assertIn("SOL price now — Price unavailable right now", text)
         self.assertEqual(
             section_text(page, "Start capital"), "Start capital $100.00 Paper money the run started with"
@@ -9135,12 +9439,19 @@ class DryRunsTest(unittest.TestCase):
                     docker = argv[argv.index("--") + 1:]
                     self.assertEqual(docker[0], "docker")
                     self.assertIn(docker[1], {"inspect", "top"})
-        # Both builds inside ten minutes made one public, keyless candle request.
-        self.assertEqual(len(klines.requests), 1)
-        request = klines.requests[0]
-        self.assertEqual(request.get_method(), "GET")
-        self.assertTrue(request.full_url.startswith("https://fapi.binance.com/fapi/v1/klines?symbol=SOLUSDT"))
-        self.assertEqual({name.lower() for name in request.headers}, {"accept"})
+        # Both builds inside ten minutes made one public, keyless request per timeframe: the daily
+        # candles as before, and the Open Trades chart's 1h and 4h candles beside them, 31 days of each.
+        self.assertEqual(
+            sorted(request.full_url for request in klines.requests),
+            [
+                "https://fapi.binance.com/fapi/v1/klines?symbol=SOLUSDT&interval=1d&limit=370",
+                "https://fapi.binance.com/fapi/v1/klines?symbol=SOLUSDT&interval=1h&limit=744",
+                "https://fapi.binance.com/fapi/v1/klines?symbol=SOLUSDT&interval=4h&limit=186",
+            ],
+        )
+        for request in klines.requests:
+            self.assertEqual(request.get_method(), "GET")
+            self.assertEqual({name.lower() for name in request.headers}, {"accept"})
 
     def test_a_closed_paper_trade_shows_its_pnl(self):
         closed = json.loads(DRY_RUN_STATE)
@@ -9163,21 +9474,6 @@ class DryRunsTest(unittest.TestCase):
             "Position · paper No open position Last paper trade closed at 59.80",
         )
         self.assertNotIn('class="entry-l', page.decode())
-
-    def test_chart_opens_on_30d_with_90d_and_1y_kept_in_the_browser(self):
-        markup = server.dry_run_page("session-breakout", self.snapshot()).decode()
-        self.assertEqual(
-            re.findall(r'<button type="button" data-range="(\w+)" aria-pressed="(\w+)">(\w+)</button>', markup),
-            [("30d", "true", "30D"), ("90d", "false", "90D"), ("1y", "false", "1Y")],
-        )
-        self.assertEqual(
-            re.findall(r'<div class="btc-range-panel" data-range="(\w+)"( hidden)?>', markup),
-            [("30d", ""), ("90d", " hidden"), ("1y", " hidden")],
-        )
-        # The range script is wired to these cards and its own browser key, apart from the BTC card's.
-        self.assertIn('localStorage.setItem(key, range)', markup)
-        self.assertIn('"dryRunChartRange"', markup)
-        self.assertIn('document.querySelectorAll(".dry-card")', markup)
 
     def test_pages_serve_the_last_snapshot_and_refresh_in_the_background(self):
         seen = []
@@ -9281,7 +9577,7 @@ class DryRunsTest(unittest.TestCase):
         )
         self.assertIn('aria-controls="otc-paper-session-breakout-v1-0"', markup)
         self.assertRegex(markup, r'<tr class="ot-chart-row" id="otc-paper-session-breakout-v1-0" hidden>')
-        self.assertIn('aria-label="SOL-USDT daily chart"', markup)
+        self.assertIn('aria-label="SOL-USDT 1H chart"', markup)
         self.assertIn('<div class="sc-table-wrap"><table class="sc-table sc-open">', markup)
         self.assertIn(".ot-toggle", markup)
         self.assertIn('document.getElementById(button.getAttribute("data-target")', markup)
@@ -12588,6 +12884,521 @@ class ScannerMetricsAnalyticsTest(unittest.TestCase):
             ["Closed trades 3 \u00b7 Winners 2 \u00b7 Losers 1 \u00b7 Break-even 0 "
              "\u00b7 Outcome not recorded 0"],
         )
+
+class TreeNode:
+    """One parsed element: its tag, attributes, parent and children (elements, and text as strings)."""
+
+    def __init__(self, tag, attrs, parent):
+        self.tag, self.attrs, self.parent, self.children = tag, attrs, parent, []
+
+    def has_class(self, name):
+        return name in (self.attrs.get("class") or "").split()
+
+    def walk(self):
+        for child in self.children:
+            if isinstance(child, TreeNode):
+                yield child
+                yield from child.walk()
+
+    def find(self, tag=None, cls=None, **attrs):
+        return [
+            node for node in self.walk()
+            if (tag is None or node.tag == tag) and (cls is None or node.has_class(cls))
+            and all(node.attrs.get(key.replace("_", "-")) == value for key, value in attrs.items())
+        ]
+
+    def text(self):
+        return "".join(child if isinstance(child, str) else child.text() for child in self.children)
+
+    def as_json(self):
+        return {
+            "tag": self.tag, "attrs": self.attrs,
+            "children": [child if isinstance(child, str) else child.as_json() for child in self.children],
+        }
+
+
+class TreeParser(HTMLParser):
+    """Parses a fragment into TreeNodes under a synthetic root; a valueless attribute reads as ''."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root = TreeNode("div", {}, None)
+        self.at = self.root
+
+    def handle_starttag(self, tag, attrs):
+        node = TreeNode(tag, {key: "" if value is None else value for key, value in attrs}, self.at)
+        self.at.children.append(node)
+        self.at = node
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        self.at = self.at.parent
+
+    def handle_endtag(self, tag):
+        node = self.at
+        while node is not self.root and node.tag != tag:
+            node = node.parent
+        if node is not self.root:
+            self.at = node.parent
+
+    def handle_data(self, data):
+        self.at.children.append(data)
+
+
+def parse_tree(markup):
+    parser = TreeParser()
+    parser.feed(markup)
+    return parser.root
+
+
+# The page script's behaviour is checked in Node against a small stand-in for the browser's DOM
+# built from the served markup: elements, attributes, the selectors the scripts use, document-level
+# click listeners and localStorage. It prints the chart's state after each click.
+OT_CHART_HARNESS = r"""
+const fs = require("fs");
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+class Text { constructor(text, parent) { this.textContent = text; this.parent = parent; } }
+function compound(el, part) {
+  const m = /^([a-z0-9]+)?((?:\.[\w-]+)*)((?:\[[^\]]+\])*)$/i.exec(part);
+  if (!m) throw new Error("selector not supported: " + part);
+  if (m[1] && el.tagName !== m[1].toLowerCase()) return false;
+  for (const name of (m[2] || "").split(".").filter(Boolean)) if (!el.classList.contains(name)) return false;
+  for (const attr of (m[3] || "").match(/\[[^\]]+\]/g) || []) {
+    const parsed = /^\[([\w-]+)(?:="([^"]*)")?\]$/.exec(attr);
+    if (!parsed) throw new Error("selector not supported: " + attr);
+    if (!el.hasAttribute(parsed[1])) return false;
+    if (parsed[2] !== undefined && el.getAttribute(parsed[1]) !== parsed[2]) return false;
+  }
+  return true;
+}
+function matches(el, selector) {
+  return selector.split(",").some(function (alternative) {
+    const parts = alternative.trim().split(/\s+/);
+    if (!compound(el, parts[parts.length - 1])) return false;
+    let node = el.parent;
+    for (let index = parts.length - 2; index >= 0; index--) {
+      while (node instanceof El && !compound(node, parts[index])) node = node.parent;
+      if (!(node instanceof El)) return false;
+      node = node.parent;
+    }
+    return true;
+  });
+}
+class El {
+  constructor(spec, parent) {
+    this.tagName = spec.tag;
+    this.attrs = Object.assign({}, spec.attrs);
+    this.parent = parent;
+    this.children = spec.children.map((child) => typeof child === "string" ? new Text(child, this) : new El(child, this));
+    const self = this;
+    this.classList = { contains: (name) => (self.attrs["class"] || "").split(/\s+/).includes(name) };
+  }
+  get id() { return this.attrs.id || ""; }
+  get hidden() { return "hidden" in this.attrs; }
+  set hidden(on) { if (on) this.attrs.hidden = ""; else delete this.attrs.hidden; }
+  get textContent() { return this.children.map((child) => child.textContent).join(""); }
+  getAttribute(name) { return name in this.attrs ? this.attrs[name] : null; }
+  setAttribute(name, value) { this.attrs[name] = String(value); }
+  hasAttribute(name) { return name in this.attrs; }
+  removeAttribute(name) { delete this.attrs[name]; }
+  descendants() {
+    const out = [];
+    for (const child of this.children) if (child instanceof El) out.push(child, ...child.descendants());
+    return out;
+  }
+  querySelectorAll(selector) { return this.descendants().filter((el) => matches(el, selector)); }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  closest(selector) {
+    for (let el = this; el instanceof El; el = el.parent) if (matches(el, selector)) return el;
+    return null;
+  }
+}
+const root = new El(input.tree, null);
+const listeners = [];
+const document = {
+  addEventListener: (type, fn) => { if (type === "click") listeners.push(fn); },
+  getElementById: (id) => root.descendants().find((el) => el.id === id) || null,
+  querySelector: (selector) => root.querySelector(selector),
+  querySelectorAll: (selector) => root.querySelectorAll(selector),
+};
+const storage = Object.assign({}, input.storage);
+const localStorage = {
+  getItem: (key) => key in storage ? storage[key] : null,
+  setItem: (key, value) => { storage[key] = String(value); },
+  removeItem: (key) => { delete storage[key]; },
+};
+for (const code of input.scripts) new Function("document", "localStorage", code)(document, localStorage);
+function state() {
+  const chart = root.querySelector(".ot-chart");
+  const pairs = (selector, name) => chart.querySelectorAll(selector).map((el) => [el.getAttribute(name), el.getAttribute("aria-pressed")]);
+  return {
+    frame: chart.getAttribute("data-frame"),
+    range: chart.getAttribute("data-range"),
+    label: chart.getAttribute("aria-label"),
+    titles: chart.querySelectorAll(".ot-title").filter((el) => !el.hidden).map((el) => el.textContent),
+    frames: pairs(".ot-frames button", "data-frame"),
+    ranges: pairs(".ot-ranges button", "data-range"),
+    shown: chart.querySelectorAll(".btc-range-panel").filter((el) => !el.hidden)
+      .map((el) => [el.getAttribute("data-frame"), el.getAttribute("data-range")]),
+    toggle: root.querySelector(".ot-toggle").getAttribute("title"),
+    open: !root.querySelector(".ot-chart-row").hidden,
+  };
+}
+const states = [state()];
+for (const selector of input.clicks) {
+  const target = root.querySelector(selector);
+  if (!target) throw new Error("nothing to click: " + selector);
+  for (const fn of listeners) fn({ target });
+  states.push(state());
+}
+process.stdout.write(JSON.stringify({ states, storage }));
+"""
+
+
+class OpenTradeChartTest(unittest.TestCase):
+    """Open Trades chart captain's ask (Dec 30): the chart under an open trade's coin on a strategy
+    tab offers 1H, 4H and Daily candles and the ranges 1D, 3D, 7D and 30D, and always opens on 1H.
+    The fixtures are Binance's real SOLUSDT candles for Dec 22 to 24: 72 hourly, 18 four-hour and
+    3 daily, so a range longer than the data holds every candle there is."""
+
+    ROW = "otc-paper-session-breakout-v1-0"
+    FRAMES = (("1h", "1H"), ("4h", "4H"), ("1d", "Daily"))
+    RANGES = ("1d", "3d", "7d", "30d")
+    # Candles each timeframe and range holds: the last 24 hours, 3 days, 7 days or 30 days of the
+    # data above, which ends at 11 PM UTC on Dec 24 (hourly), 8 PM (four-hour) and Dec 24 (daily).
+    COUNTS = {
+        ("1h", "1d"): 24, ("1h", "3d"): 72, ("1h", "7d"): 72, ("1h", "30d"): 72,
+        ("4h", "1d"): 6, ("4h", "3d"): 18, ("4h", "7d"): 18, ("4h", "30d"): 18,
+        ("1d", "1d"): 1, ("1d", "3d"): 3, ("1d", "7d"): 3, ("1d", "30d"): 3,
+    }
+
+    def setUp(self):
+        server.reset_page_cache()
+        server.reset_dry_run_candles_cache()
+        self.addCleanup(server.reset_page_cache)
+        self.addCleanup(server.reset_dry_run_candles_cache)
+        keep_every_v1(self)
+
+    def snapshot(self, klines=None):
+        self.klines = klines or FakeKlines()
+        with mock.patch.object(server.subprocess, "run", side_effect=FakePracticeBox()), \
+                mock.patch.object(server.urllib.request, "urlopen", side_effect=self.klines):
+            return server.build_dry_runs()
+
+    def page(self, klines=None):
+        return server.dry_run_page("session-breakout", self.snapshot(klines)).decode()
+
+    def chart(self, page):
+        start = page.index(f'<tr class="ot-chart-row" id="{self.ROW}"')
+        return parse_tree(page[start:page.index("</tr>", start)]).find("div", cls="ot-chart")[0]
+
+    def panels(self, chart):
+        return {
+            (panel.attrs["data-frame"], panel.attrs.get("data-range")): panel
+            for panel in chart.find("div", cls="btc-range-panel")
+        }
+
+    def expected_state(self, frame, picked, open_row=False):
+        """What the script leaves on the chart once `frame` and range `picked` are chosen."""
+        label = dict(self.FRAMES)[frame]
+        return {
+            "frame": frame, "range": picked, "label": f"SOL-USDT {label} chart",
+            "titles": [f"SOL-USDT · {label}"],
+            "frames": [[key, "true" if key == frame else "false"] for key, _label in self.FRAMES],
+            "ranges": [[key, "true" if key == picked else "false"] for key in self.RANGES],
+            "shown": [[frame, picked]], "toggle": f"{label} chart", "open": open_row,
+        }
+
+    def test_a_chart_opens_on_1h_with_4h_and_daily_beside_it_and_the_four_new_ranges(self):
+        page = self.page()
+        chart = self.chart(page)
+        groups = {group.attrs["aria-label"]: group for group in chart.find("div", cls="range")}
+        self.assertEqual(list(groups), ["Chart timeframe", "Chart range"])
+        self.assertEqual({group.attrs["role"] for group in groups.values()}, {"group"})
+
+        def pills(group, attribute):
+            return [(b.attrs[attribute], b.attrs["aria-pressed"], b.text()) for b in group.find("button")]
+
+        self.assertEqual(
+            pills(groups["Chart timeframe"], "data-frame"),
+            [("1h", "true", "1H"), ("4h", "false", "4H"), ("1d", "false", "Daily")],
+        )
+        self.assertEqual(
+            pills(groups["Chart range"], "data-range"),
+            [("1d", "false", "1D"), ("3d", "false", "3D"), ("7d", "false", "7D"), ("30d", "true", "30D")],
+        )
+        # Only the 1H panel at the default range shows; 90D and 1Y are gone from the markup.
+        panels = self.panels(chart)
+        self.assertEqual([key for key, panel in panels.items() if "hidden" not in panel.attrs], [("1h", "30d")])
+        self.assertEqual({key[1] for key in panels}, {"1d", "3d", "7d", "30d"})
+        self.assertEqual(
+            {title.attrs["data-frame"]: ("hidden" in title.attrs, title.text()) for title in chart.find("h3")},
+            {"1h": (False, "SOL-USDT · 1H"), "4h": (True, "SOL-USDT · 4H"), "1d": (True, "SOL-USDT · Daily")},
+        )
+        self.assertEqual((chart.attrs["role"], chart.attrs["aria-label"]), ("group", "SOL-USDT 1H chart"))
+        self.assertEqual((chart.attrs["data-default-frame"], chart.attrs["data-default-range"]), ("1h", "30d"))
+        # The coin button names the timeframe the chart opens on, and the note says what is inside.
+        self.assertIn(
+            f'<button type="button" class="ot-toggle" data-target="{self.ROW}" aria-expanded="false" '
+            f'aria-controls="{self.ROW}" title="1H chart">SOL</button>',
+            page,
+        )
+        self.assertIn("Click a coin to open its chart, first in 1H candles, then 4H or Daily.", visible_text(page))
+
+    def test_every_timeframe_and_range_draws_the_candles_it_names_from_the_snapshot(self):
+        snapshot = self.snapshot()
+        # One keyless request per timeframe, all made while the snapshot was built.
+        self.assertEqual(self.klines.asks(), [("SOLUSDT", "1d"), ("SOLUSDT", "1h"), ("SOLUSDT", "4h")])
+        with mock.patch.object(server.urllib.request, "urlopen", side_effect=AssertionError("fetched")):
+            page = server.dry_run_page("session-breakout", snapshot).decode()
+        panels = self.panels(self.chart(page))
+        self.assertEqual(sorted(panels), sorted(self.COUNTS))
+        for key, count in self.COUNTS.items():
+            with self.subTest(frame=key[0], range=key[1]):
+                svgs = panels[key].find("svg")
+                self.assertEqual([svg.attrs["class"] for svg in svgs], ["btc-chart btc-chart-wide", "btc-chart btc-chart-narrow"])
+                for svg in svgs:
+                    candles = svg.find("g", cls="candle")
+                    self.assertEqual(len(candles), count)
+                    # Daily on 1D holds a single candle: it stays a candle, not a plot-wide slab.
+                    widths = [float(candle.find("rect")[0].attrs["width"]) for candle in candles]
+                    self.assertTrue(all(1.2 <= width <= 28.0 for width in widths), widths)
+
+    def test_axis_times_tooltips_and_labels_name_the_timeframe(self):
+        panels = self.panels(self.chart(self.page()))
+
+        def axis(panel, which):
+            svg = panel.find("svg")[which]
+            return [text.text() for text in svg.find("text", cls="ax") if text.attrs["y"] in {"311.0", "225.0"}]
+
+        def first_tooltip(panel):
+            return panel.find("g", cls="candle")[0].find("title")[0].text()
+
+        # Hourly and four-hour candles are labelled in Manila time, 8 hours ahead of UTC.
+        self.assertEqual(
+            axis(panels[("1h", "1d")], 0), ["Dec 24 8 AM", "Dec 24 4 PM", "Dec 24 11 PM", "Dec 25 7 AM"]
+        )
+        self.assertEqual(axis(panels[("1h", "1d")], 1), ["Dec 24 8 AM", "Dec 24 8 PM", "Dec 25 7 AM"])
+        self.assertEqual(
+            axis(panels[("4h", "1d")], 0), ["Dec 24 8 AM", "Dec 24 4 PM", "Dec 24 8 PM", "Dec 25 4 AM"]
+        )
+        # Daily candles keep their UTC day.
+        self.assertEqual(axis(panels[("1d", "3d")], 0), ["Dec 22", "Dec 23", "Dec 24"])
+        self.assertEqual(
+            first_tooltip(panels[("1h", "1d")]), "Dec 24, 8:00 AM Manila · O 59.19 H 59.34 L 58.85 C 58.92"
+        )
+        self.assertEqual(
+            first_tooltip(panels[("4h", "1d")]), "Dec 24, 8:00 AM Manila · O 59.19 H 59.34 L 58.78 C 59.08"
+        )
+        self.assertEqual(
+            panels[("1d", "3d")].find("g", cls="candle")[-1].find("title")[0].text(),
+            "Dec 24 · O 59.19 H 60.88 L 58.78 C 60.62",
+        )
+        labels = {
+            key: [svg.attrs["aria-label"] for svg in panel.find("svg")][0] for key, panel in panels.items()
+        }
+        self.assertEqual(labels[("1h", "7d")], "SOL-USDT 1H candles, 7D, Manila time")
+        self.assertEqual(labels[("4h", "3d")], "SOL-USDT 4H candles, 3D, Manila time")
+        self.assertEqual(labels[("1d", "30d")], "SOL-USDT Daily candles, 30D")
+
+    def test_the_entry_and_price_now_are_drawn_on_the_candle_that_holds_them_in_every_view(self):
+        panels = self.panels(self.chart(self.page()))
+        # The paper buy opened at 5:47 PM Manila on Dec 24 (09:47 UTC): inside the 5 PM hourly
+        # candle, the 4 PM four-hour candle and the Dec 24 daily candle.
+        holding = {"1h": "Dec 24, 5:00 PM Manila ·", "4h": "Dec 24, 4:00 PM Manila ·", "1d": "Dec 24 ·"}
+        for (frame, picked), panel in panels.items():
+            for svg in panel.find("svg"):
+                with self.subTest(frame=frame, range=picked, svg=svg.attrs["class"]):
+                    self.assertEqual(len(svg.find("line", cls="entry-l")), 1)
+                    self.assertEqual(svg.find("line", cls="entry-l")[0].attrs["class"], "entry-l up")
+                    self.assertEqual([text.text() for text in svg.find("text", cls="lvl")], ["Paper buy 60.36"])
+                    marks = svg.find("polygon", cls="mark-buy")
+                    self.assertEqual(len(marks), 1)
+                    self.assertEqual(marks[0].find("title")[0].text(), "Paper buy at 60.36, Dec 24, 5:47 PM")
+                    marker_x = float(marks[0].attrs["points"].split()[0].split(",")[0])
+                    holder = [
+                        g for g in svg.find("g", cls="candle") if g.find("title")[0].text().startswith(holding[frame])
+                    ]
+                    self.assertEqual(len(holder), 1)
+                    self.assertAlmostEqual(marker_x, float(holder[0].find("line")[0].attrs["x1"]), delta=0.06)
+                    # Price now is the latest daily close, 60.62, as the tag on the right.
+                    self.assertEqual([text.text() for text in svg.find("text", cls="now-t")], ["60.62"])
+
+    def test_an_entry_before_the_shown_candles_keeps_its_price_line_and_draws_no_marker(self):
+        candles = server.normalize_btc_candles(json.loads(SOL_KLINES_1H), keep=744)[-24:]
+        # Dec 22, 12:00 UTC, two days before the 24 hourly candles of Dec 24.
+        before = {"price": Decimal("60.36"), "side": "BUY", "ms": 1797940800000}
+        svg = server.dry_run_chart_svg(candles, before, Decimal("60.62"), False, "1D", "SOL-USDT", "1h")
+        self.assertIn('class="entry-l up"', svg)
+        self.assertIn("Paper buy 60.36", svg)
+        self.assertNotIn("<polygon", svg)
+        # A short entered at 09:47 UTC on Dec 24 is marked with the downward triangle.
+        short = {"price": Decimal("60.36"), "side": "SELL", "ms": 1798105632833}
+        svg = server.dry_run_chart_svg(candles, short, Decimal("60.62"), False, "1D", "SOL-USDT", "1h")
+        self.assertIn('class="entry-l dn"', svg)
+        self.assertEqual(len(re.findall(r'<polygon [^>]*class="mark mark-sell"', svg)), 1)
+
+    @unittest.skipUnless(shutil.which("node"), "the chart script runs in Node.js")
+    def test_choosing_a_timeframe_and_range_in_any_order_shows_that_view_and_a_reopen_starts_on_1h(self):
+        page = self.page()
+        table = page[page.index('<table class="sc-table sc-open">'):]
+        tree = parse_tree(table[:table.index("</table>") + len("</table>")])
+        scripts = [
+            re.search(r"<script>(.*)</script>", whole, re.S).group(1)
+            for whole in (server.OT_CHART_SCRIPT, server.OT_TOGGLE_SCRIPT)
+        ]
+        for whole in (server.OT_CHART_SCRIPT, server.OT_TOGGLE_SCRIPT):
+            self.assertIn(whole, page)
+
+        def run(clicks, storage=None):
+            payload = {"tree": tree.as_json(), "scripts": scripts, "clicks": clicks, "storage": storage or {}}
+            result = subprocess.run(
+                ["node", "-e", OT_CHART_HARNESS], input=json.dumps(payload), capture_output=True,
+                text=True, encoding="utf-8", timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        def frame_pill(key):
+            return f'.ot-frames button[data-frame="{key}"]'
+
+        def range_pill(key):
+            return f'.ot-ranges button[data-range="{key}"]'
+
+        # Every timeframe with every range, and each timeframe change keeping the range chosen.
+        clicks, expected, picked = [], [self.expected_state("1h", "30d")], "30d"
+        for frame, _label in (("4h", "4H"), ("1d", "Daily"), ("1h", "1H")):
+            clicks.append(frame_pill(frame))
+            expected.append(self.expected_state(frame, picked))
+            for key in self.RANGES:
+                clicks.append(range_pill(key))
+                expected.append(self.expected_state(frame, key))
+                picked = key
+        self.assertEqual(run(clicks)["states"], expected)
+
+        # Opening or closing the row puts the chart back on 1H and the default range.
+        clicks = [
+            frame_pill("4h"), range_pill("3d"), ".ot-toggle",
+            frame_pill("1d"), range_pill("1d"), ".ot-toggle", ".ot-toggle",
+        ]
+        states = run(clicks)["states"]
+        self.assertEqual(
+            states,
+            [
+                self.expected_state("1h", "30d"),
+                self.expected_state("4h", "30d"), self.expected_state("4h", "3d"),
+                self.expected_state("1h", "30d", open_row=True),
+                self.expected_state("1d", "30d", open_row=True), self.expected_state("1d", "1d", open_row=True),
+                self.expected_state("1h", "30d", open_row=False),
+                self.expected_state("1h", "30d", open_row=True),
+            ],
+        )
+
+        # A range an earlier version saved in the browser, 90D or 1Y, changes nothing and is cleared.
+        for stale in ("90d", "1y", "30d"):
+            with self.subTest(stale=stale):
+                answer = run([], {"dryRunChartRange": stale, "otherKey": "kept"})
+                self.assertEqual(answer["states"], [self.expected_state("1h", "30d")])
+                self.assertEqual(answer["storage"], {"otherKey": "kept"})
+
+    def test_a_timeframe_without_candles_says_so_and_never_pads_candles(self):
+        cases = {
+            "1h and 4h down": ({"1h", "4h"}, {"1h": False, "4h": False, "1d": True}),
+            "4h down": ({"4h"}, {"1h": True, "4h": False, "1d": True}),
+            "daily down": ({"1d"}, {"1h": True, "4h": True, "1d": False}),
+        }
+        for case, (down, available) in cases.items():
+            with self.subTest(case=case):
+                server.reset_dry_run_candles_cache()
+                chart = self.chart(self.page(FakeKlines(down=down)))
+                panels = self.panels(chart)
+                # The three timeframe pills stay, and the chart still opens on 1H.
+                self.assertEqual(
+                    [button.text() for button in chart.find("div", cls="ot-frames")[0].find("button")],
+                    ["1H", "4H", "Daily"],
+                )
+                opens_on = ("1h", "30d") if available["1h"] else ("1h", None)
+                self.assertEqual([key for key, panel in panels.items() if "hidden" not in panel.attrs], [opens_on])
+                for frame, readable in available.items():
+                    mine = {key: panel for key, panel in panels.items() if key[0] == frame}
+                    if readable:
+                        self.assertEqual(sorted(key[1] for key in mine), sorted(self.RANGES))
+                        for panel in mine.values():
+                            self.assertEqual(len(panel.find("svg")), 2)
+                    else:
+                        self.assertEqual(list(mine), [(frame, None)])
+                        self.assertEqual(mine[(frame, None)].text(), "Chart unavailable right now")
+                        self.assertEqual(mine[(frame, None)].find("svg"), [])
+
+    def test_with_no_candles_at_all_the_chart_says_unavailable_and_offers_no_controls(self):
+        chart = self.chart(self.page(FakeKlines(fail=True)))
+        self.assertEqual(chart.text(), "SOL-USDT · 1HChart unavailable right now")
+        self.assertEqual(chart.find("button"), [])
+        self.assertEqual(chart.find("svg"), [])
+
+    def test_intraday_candles_survive_a_failed_refresh_for_two_candles_while_daily_ones_stay(self):
+        clock = [1000.0]
+        with mock.patch.object(server.time, "monotonic", side_effect=lambda: clock[0]):
+            with mock.patch.object(server.urllib.request, "urlopen", side_effect=FakeKlines()):
+                fresh = {key: server.load_dry_run_candles("SOL-USDT", key)["state"] for key in ("1d", "1h", "4h")}
+            self.assertEqual(fresh, {"1d": "ok", "1h": "ok", "4h": "ok"})
+            with mock.patch.object(server.urllib.request, "urlopen", side_effect=FakeKlines(fail=True)):
+                # Past the ten-minute window but inside two hours: every set is the last good one.
+                clock[0] = 1000.0 + 700
+                kept = {key: server.load_dry_run_candles("SOL-USDT", key) for key in ("1d", "1h", "4h")}
+                self.assertEqual({key: market["state"] for key, market in kept.items()}, fresh)
+                self.assertEqual(len(kept["1h"]["candles"]), 72)
+                # Two hours and a little on: hourly candles are too old to pass for the present.
+                clock[0] = 1000.0 + 2 * 3600 + 300
+                later = {key: server.load_dry_run_candles("SOL-USDT", key)["state"] for key in ("1d", "1h", "4h")}
+                self.assertEqual(later, {"1d": "ok", "1h": "unavailable", "4h": "ok"})
+                # Eight hours and a little on: four-hour candles go the same way; daily ones stay.
+                clock[0] = 1000.0 + 8 * 3600 + 300
+                later = {key: server.load_dry_run_candles("SOL-USDT", key)["state"] for key in ("1d", "1h", "4h")}
+                self.assertEqual(later, {"1d": "ok", "1h": "unavailable", "4h": "unavailable"})
+
+    def test_a_fetch_asks_for_and_keeps_the_newest_candles_of_its_timeframe(self):
+        klines = FakeKlines()
+        # Binance sends as many rows as `limit` names; the stand-in sends all it holds, so only a
+        # fetch that keeps the newest `limit` rows returns the 24 and 6 asked for here.
+        with mock.patch.object(server, "DRY_RUN_INTRADAY_LIMITS", {"1h": 24, "4h": 6}),                 mock.patch.object(server.urllib.request, "urlopen", side_effect=klines):
+            hourly = server.fetch_dry_run_candles("SOLUSDT", "1h")
+            four_hourly = server.fetch_dry_run_candles("SOLUSDT", "4h")
+        self.assertEqual(
+            [request.full_url.split("interval=")[1] for request in klines.requests], ["1h&limit=24", "4h&limit=6"]
+        )
+        self.assertEqual((len(hourly), hourly[0]["ts"], hourly[-1]["ts"]), (24, 1798070400000, 1798153200000))
+        self.assertEqual((len(four_hourly), four_hourly[-1]["ts"]), (6, 1798142400000))
+
+    def test_the_scanner_tab_chart_stays_daily_and_scanner_only_coins_get_no_1h_or_4h_fetch(self):
+        files = dict(FakePracticeBox().files)
+        files["scanner/v2"] = scanner_live_files("v2")
+        klines = FakeKlines()
+        with mock.patch.object(server.subprocess, "run", side_effect=FakePracticeBox(files=files)), \
+                mock.patch.object(server.urllib.request, "urlopen", side_effect=klines), \
+                mock.patch.object(server.time, "time", return_value=SCANNER_LIVE_READ_AT):
+            snapshot = server.build_dry_runs()
+        asked = {}
+        for symbol, interval in klines.asks():
+            asked.setdefault(symbol, []).append(interval)
+        self.assertEqual(asked["SOLUSDT"], ["1d", "1h", "4h"])
+        del asked["SOLUSDT"]
+        self.assertEqual(
+            asked,
+            {symbol: ["1d"] for symbol in ("1000PEPEUSDT", "BNBUSDT", "ETHUSDT", "PUMPUSDT", "ZILUSDT", "SKYAIUSDT")},
+        )
+        page = server.scanner_page(snapshot).decode()
+        rows = [row for row in re.findall(r'<tr class="ot-chart-row".*?</tr>', page, re.S) if "1000PEPE-USDT" in row]
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertIn('aria-label="1000PEPE-USDT daily chart"', row)
+            self.assertNotIn("Chart timeframe", row)
+            self.assertEqual(
+                re.findall(r'<button type="button" data-range="(\w+)" aria-pressed="(\w+)">(\w+)</button>', row),
+                [("30d", "true", "30D"), ("90d", "false", "90D"), ("1y", "false", "1Y")],
+            )
+        self.assertIn("Click a coin to open its daily chart.", visible_text(page))
+
 
 class ServedPagesTest(unittest.TestCase):
     """HUD-124 bug fixes, found live after the 26 Dec revision: a backslash Python dropped made an
