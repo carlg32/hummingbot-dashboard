@@ -198,6 +198,70 @@ def retired_versions(slug: str) -> frozenset[str]:
     """The version folders retired for one Dry Runs slug, read from the strategy table."""
     return STRATEGY_BY_SLUG[slug]["retired_versions"]
 
+
+# Strategy Lab paper pilots: standalone single-pair v1 runners, not the scanner's followers.
+# Each is one row of this table, in the order the Strategy Lab tab and the Dashboard list them,
+# and the table is the only place that names them: the strategies repo that decides which
+# pilots exist is private, so the page holds no copy of it and no credential for it. Slug, name
+# and pair mirror each strategy's merged 05-paper stage (its install script's folder name, its
+# run config and its controller's trading pair); adding a pilot is one line here, and it shows
+# Not started until its state.json exists. A slug is a folder name in the practice box and a
+# --strategy value on its runner's command line, so it stays lowercase letters, digits and dashes.
+STRATEGY_LAB_SLUG = "strategy-lab"
+STRATEGY_LAB_NAME = "Strategy Lab"
+STRATEGY_LAB_PATH = f"/dry-runs/{STRATEGY_LAB_SLUG}"
+STRATEGY_LAB_PILOTS = (
+    {"slug": "force-led-cross", "name": "Force-Led Cross", "pair": "SOL-USDT"},
+    {"slug": "sanshinsei-three-judges", "name": "Sanshinsei Three Judges", "pair": "XRP-USDT"},
+    {"slug": "vob-volumetric-order-block", "name": "VOB Volumetric Order Blocks", "pair": "SOL-USDT"},
+    {"slug": "multitimescale-zloop", "name": "Multi-Timescale Z-Loop", "pair": "SOL-USDT"},
+    {"slug": "flow-led-flip", "name": "Flow-Led Flip", "pair": "ETH-USDT"},
+    {"slug": "precision-sniper", "name": "Precision Sniper", "pair": "BNB-USDT"},
+    {"slug": "widening-break", "name": "Widening Break", "pair": "BTC-USDT"},
+    {"slug": "signed-crowd", "name": "Signed Crowd", "pair": "SOL-USDT"},
+    {"slug": "apex-941-failed-breakdown", "name": "Apex 941 Failed Breakdown", "pair": "SOL-USDT"},
+    {"slug": "nnfx-indicator-stack", "name": "NNFX Indicator Stack", "pair": "XRP-USDT"},
+    {"slug": "value-area-80rule", "name": "Value-Area 80% Rule", "pair": "SOL-USDT"},
+    {"slug": "obv-led-macd-cross", "name": "OBV-Led MACD Cross (variant)", "pair": "SOL-USDT"},
+)
+# A pilot's runner (run_dry.py) writes state.json, events.jsonl and trades.jsonl under its
+# STATE_ROOT, /home/hummingbot/data/dry_run, in <slug>/v1. Its staged code sits under
+# DRY_RUN_ROOT, where the old strategies keep their records, so both folders are tried in this
+# order and the first with a state.json is the run. Neither has been seen live yet; the first
+# started pilot settles which one holds the records.
+DRY_RUN_PILOT_STATE = "/home/hummingbot/data/dry_run/{slug}/v1"
+DRY_RUN_PILOT_PROCESS = "run_dry.py"
+
+
+def pilot_run(row: dict) -> dict:
+    """One Strategy Lab pilot laid out as a run the Paper run card and the Dashboard row read.
+
+    It has no container: its runner is a plain process in the practice box, so the card shows
+    no container, script, settings or records folder, only what the run itself says.
+    """
+    slug = row["slug"]
+    return {
+        "slug": slug,
+        "name": row["name"],
+        "version": "v1",
+        "pair": row["pair"],
+        "standalone": True,
+        "folders": (
+            DRY_RUN_PILOT_STATE.format(slug=slug),
+            f"{DRY_RUN_ROOT.format(slug=slug)}/v1",
+        ),
+        "container": None,
+        "folder": "",
+        "script": None,
+        "settings": None,
+        "process": DRY_RUN_PILOT_PROCESS,
+    }
+
+
+STRATEGY_LAB_RUNS = tuple(pilot_run(row) for row in STRATEGY_LAB_PILOTS)
+STRATEGY_LAB_BY_SLUG = {run["slug"]: run for run in STRATEGY_LAB_RUNS}
+STRATEGY_LAB_PATHS = {f"/dry-runs/{run['slug']}": run["slug"] for run in STRATEGY_LAB_RUNS}
+
 # The Scanner tab: one paper-only program that watches Binance perps coins and checks every
 # strategy's rules. Its folder, file names and every field and value the page reads are kept
 # here alone, so an agreed format changes in one place; README's Scanner section lists them.
@@ -309,7 +373,8 @@ SCANNER_FIELDS = {
     "metrics_last_sample": "last_sample_ts_utc",
     "metrics_updated": "updated_at",
 }
-# Why a closed trade closed, from the v1 controllers and paper classes the scanner runs.
+# Why a closed trade closed, from the v1 controllers and paper classes the scanner runs and from the
+# Strategy Lab pilots that have a reason worth spelling (Force-Led Cross); others show the code, spaced.
 SCANNER_CLOSE_REASONS = {
     "stop": "Stop-loss",
     "breakeven": "Stop at entry",
@@ -317,6 +382,8 @@ SCANNER_CLOSE_REASONS = {
     "reversal": "Opposite signal",
     "backstop": "Safety stop",
     "7day_autostop": "7-day end",
+    "sar_flip": "SAR flip",
+    "time_72h": "72-hour limit",
 }
 SCANNER_RUN_STATES = {"running": "Running", "stopped": "Stopped"}
 SCANNER_CELL_STATES = {
@@ -3732,6 +3799,105 @@ def read_dry_run_files(folder: str) -> dict:
     }
 
 
+def read_pilot_files(run: dict) -> dict:
+    """One Strategy Lab pilot's files, read only, from the first of its folders that holds a
+    state.json; a pilot with no state.json in any of them has not started."""
+    for folder in run["folders"]:
+        reading = read_dry_run_files(folder)
+        if reading.get("started") is not False:
+            return reading
+    return {"read": False, "started": False}
+
+
+def parse_pilot_processes(text: str) -> set[str]:
+    """The --strategy values of the run_dry.py command lines in a process listing."""
+    found = set()
+    for line in text.splitlines():
+        words = line.split()
+        if not any(word.rsplit("/", 1)[-1] == DRY_RUN_PILOT_PROCESS for word in words):
+            continue
+        for index, word in enumerate(words):
+            if word == "--strategy" and index + 1 < len(words):
+                found.add(words[index + 1])
+            elif word.startswith("--strategy="):
+                found.add(word.split("=", 1)[1])
+    return found
+
+
+def dry_run_pilot_processes() -> set[str] | None:
+    """The strategies whose run_dry.py is running in the practice box, or None when the box's
+    process list could not be read. One listing serves every pilot."""
+    try:
+        listing = subprocess.run(
+            incus_argv("exec", DRY_RUN_INSTANCE, "--mode", "non-interactive", "--", "ps", "-eo", "args"),
+            text=True,
+            capture_output=True,
+            timeout=DRY_RUN_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("practice box processes not listed: %s", type(exc).__name__)
+        return None
+    if listing.returncode != 0:
+        return None
+    return parse_pilot_processes(listing.stdout)
+
+
+def dry_run_pilot_bot(running: set[str] | None, slug: str, paper: dict, read_ms: int) -> str:
+    """running, stopped or unknown for one pilot's runner.
+
+    A runner seen in the process list is running. One missing from it is stopped only when its
+    newest tick is also too old (or unreadable): a pilot started some way the listing does not
+    see, such as in its own namespace, keeps writing state.json every tick, and that tick is
+    the better evidence. An unreadable listing says nothing.
+    """
+    if running is None:
+        return "unknown"
+    if slug in running:
+        return "running"
+    state = paper.get("state") if paper.get("read") is True else None
+    tick_ms = state.get("tick_ms") if isinstance(state, dict) else None
+    if tick_ms is not None and read_ms - tick_ms <= DRY_RUN_STALE_AFTER_S * 1000:
+        return "unknown"
+    return "stopped"
+
+
+def dry_run_pilot_entry(run: dict, paper: dict, read_ms: int, running: set[str] | None) -> dict:
+    """One pilot's snapshot entry from its files, read at read_ms, and the box's process list."""
+    started = paper.get("started") is not False
+    return {
+        "slug": run["slug"],
+        "version": run["version"],
+        "read_ms": read_ms,
+        "paper": paper,
+        "bot": dry_run_pilot_bot(running, run["slug"], paper, read_ms) if started else "unknown",
+        # A pilot has no metrics feed, so its tables say nothing about one.
+        "feed": {"file": "standalone", "rows": [], "unread": 0, "read_ms": read_ms, "run": None},
+    }
+
+
+def build_strategy_lab() -> dict:
+    """Every Strategy Lab pilot's entry by slug, for the Dry Runs snapshot.
+
+    A pilot with no state.json is passed over after its folders are looked at, and the box's
+    process list is asked for only once some pilot has started.
+    """
+    readings = {}
+    for run in STRATEGY_LAB_RUNS:
+        try:
+            paper = read_pilot_files(run)
+        except Exception as exc:
+            logger.warning("dry-run pilot file read failed: %s", type(exc).__name__)
+            paper = {"read": False}
+        readings[run["slug"]] = (paper, int(time.time() * 1000))
+    running = None
+    if any(paper.get("started") is not False for paper, _read_ms in readings.values()):
+        running = dry_run_pilot_processes()
+    return {
+        run["slug"]: dry_run_pilot_entry(run, *readings[run["slug"]], running)
+        for run in STRATEGY_LAB_RUNS
+    }
+
+
 DRY_RUN_NO_COIN = "No coin yet"
 
 
@@ -4500,7 +4666,8 @@ def dry_run_newest_entry(run: dict) -> dict | None:
 
 def build_dry_runs() -> dict:
     """One snapshot for every Dry Runs page: each strategy's newest started run, its files and
-    Docker state, the candles of every coin they show, and the Scanner's files.
+    Docker state, the candles of every coin they show, the Scanner's files, and the Strategy
+    Lab pilots' files and runner state.
 
     The newest version selector skips every retired version folder before any of its files is
     read, so a retired run's folder or container is never read.
@@ -4571,9 +4738,18 @@ def build_dry_runs() -> dict:
                 "read_ms": feed_read_ms,
                 "run": run_key,
             }
+    pilots = build_strategy_lab()
+    # A started pilot's chart and unrealised result use its own pair's candles; a pilot that has
+    # not started fetches none.
+    for run in STRATEGY_LAB_RUNS:
+        paper = pilots[run["slug"]]["paper"]
+        pair = dry_run_card_pair(run, paper)
+        if paper.get("started") is not False and pair and pair != DRY_RUN_PAIR and pair not in markets:
+            markets[pair] = load_dry_run_market(pair)
     return {
         "runs": runs,
         "later": later,
+        "pilots": pilots,
         "market": load_dry_run_market(),
         "markets": markets,
         "scanner": scanner,
@@ -6725,7 +6901,8 @@ def type_tabs(current_slug: str) -> str:
 
 
 def dry_run_tabs(current_slug: str) -> str:
-    """Named tabs shown above every Dry Runs page: Scanner first, then each paper run."""
+    """Named tabs shown above every Dry Runs page: Scanner first, then each paper run, then
+    Strategy Lab, which stays current on each of its pilots' own pages."""
     links = []
     for slug, name in ((SCANNER_SLUG, SCANNER_NAME), *((run["slug"], run["name"]) for run in DRY_RUNS)):
         current_attr = ' aria-current="page"' if slug == current_slug else ""
@@ -6733,6 +6910,11 @@ def dry_run_tabs(current_slug: str) -> str:
         links.append(
             f'<a href="/dry-runs/{slug}" aria-label="{safe}"{current_attr}>{safe}</a>'
         )
+    on_lab = current_slug == STRATEGY_LAB_SLUG or current_slug in STRATEGY_LAB_BY_SLUG
+    lab_attr = ' aria-current="page"' if on_lab else ""
+    links.append(
+        f'<a href="{STRATEGY_LAB_PATH}" aria-label="{STRATEGY_LAB_NAME}"{lab_attr}>{STRATEGY_LAB_NAME}</a>'
+    )
     return f'<nav class="type-tabs" aria-label="Dry runs">{"".join(links)}</nav>'
 
 
@@ -6914,7 +7096,11 @@ def dry_run_tile(run: dict, entry: dict, now_ms: int, price: Decimal | None = No
         tile.update(value="No closed trade yet", tone="quiet")
     closed = result["closed"]
     tile["closed"] = closed
-    tile["trades"] = f"{closed} of {DRY_RUN_TRADES_TARGET}" if closed is not None else "Trades not read"
+    if closed is None:
+        tile["trades"] = "Trades not read"
+    else:
+        # The 30-trade target is the scanner's progress goal; a pilot has none.
+        tile["trades"] = str(closed) if run.get("standalone") else f"{closed} of {DRY_RUN_TRADES_TARGET}"
     position = dry_run_open_position(state)
     if position:
         tile["open"] = True
@@ -7027,6 +7213,135 @@ def dry_run_placeholder_entry(run: dict) -> dict:
     }
 
 
+def dry_run_table_head(
+    first: str = "Paper run &middot; strategy &middot; state", open_label: str = "Open position",
+    pilots: bool = False,
+) -> str:
+    """The opening of a Dry Runs table: its column heads, shared by every table of paper runs.
+
+    pilots marks the Strategy Lab pilots' table, which keeps the strategy table's look and adds
+    its own class, so a reader can tell the two tables apart."""
+    extra_table = " lab-table" if pilots else ""
+    return (
+        f'<div class="bots-card dry-card-table"><table class="bots-table dry-table{extra_table}"><thead><tr>'
+        f'<th scope="col" class="bt-kind">{first}</th>'
+        '<th scope="col" class="num">Paper P&amp;L</th>'
+        '<th scope="col" class="num">Start capital</th>'
+        '<th scope="col" class="num">Paper balance</th>'
+        '<th scope="col" class="num">Closed trades</th>'
+        f'<th scope="col" class="num">{open_label}</th>'
+        '<th scope="col" class="num">Time left</th>'
+        "</tr></thead><tbody>"
+    )
+
+
+def dry_run_loading_row_html(slug: str, name: str, open_label: str = "Open position") -> str:
+    """A table row for a paper run before the Dry Runs snapshot exists."""
+    slug, name = html.escape(slug), html.escape(name)
+    return (
+        f'<tr><td class="bt-kind" data-label="Paper run"><a class="bt-name" href="/dry-runs/{slug}">{name}</a>'
+        '<span class="bt-meta">Loading the paper run…</span></td>'
+        '<td class="num" data-label="Paper P&amp;L">&mdash;</td><td class="num" data-label="Start capital">&mdash;</td>'
+        '<td class="num" data-label="Paper balance">&mdash;</td><td class="num" data-label="Closed trades">&mdash;</td>'
+        f'<td class="num" data-label="{open_label}">&mdash;</td><td class="num" data-label="Time left">&mdash;</td></tr>'
+    )
+
+
+def dry_run_row_html(
+    slug: str, name: str, tile: dict, version_line: str, open_label: str = "Open position",
+) -> str:
+    """One table row for one paper run, from dry_run_tile's figures: its name linking to its page,
+    its state, and Paper P&L, Start capital, Paper balance, Closed trades, Open position and Time
+    left. A figure that was not read is a dash, never a zero."""
+    safe_slug, safe_name = html.escape(slug), html.escape(name)
+    tone = f" {tile['tone']}" if tile["tone"] else ""
+    pnl_cell = f'<span class="pnl-value{tone}">{html.escape(tile["value"])}</span>'
+    pct_line = dry_run_pct_line(tile["pct"])
+    if pct_line:
+        pnl_cell += f'<span class="bt-meta">{pct_line}</span>'
+    start_cell = btc_usd(tile["start"]) if tile["start"] is not None else "&mdash;"
+    balance_cell = btc_usd(tile["balance"]) if tile["balance"] is not None else "&mdash;"
+    if not tile["started"]:
+        trades_cell = "&mdash;"
+    elif not tile["read"]:
+        trades_cell = '<span>&mdash;</span><span class="bt-meta">Dry-run file not read</span>'
+    elif tile["closed"] is None:
+        trades_cell = '<span>&mdash;</span><span class="bt-meta">Trades not read</span>'
+    else:
+        trades_cell = html.escape(tile["trades"])
+    if not tile["started"]:
+        position_cell = "&mdash;"
+    elif tile["position"] == "Position not read":
+        position_cell = '<span>&mdash;</span><span class="bt-meta">Not read</span>'
+    elif not tile["read"]:
+        position_cell = '<span>&mdash;</span><span class="bt-meta">Dry-run file not read</span>'
+    elif tile["open"]:
+        position_value, position_sub = dry_run_position_figure(tile)
+        position_cell = f'{position_value}<span class="bt-meta">{html.escape(position_sub)}</span>'
+    else:
+        position_cell = '<span class="bt-meta">None</span>'
+    time_cell = html.escape(tile["time_left"]) if tile["time_left"] else "&mdash;"
+    return (
+        f'<tr><td class="bt-kind" data-label="Paper run">'
+        f'<a class="bt-name" href="/dry-runs/{safe_slug}">{safe_name}</a>'
+        f'<span class="pill {tile["state_class"]} dry-state">{html.escape(tile["state"])}</span>'
+        + (f'<span class="bt-meta">{version_line}</span>' if version_line else "")
+        + '</td>'
+        f'<td class="num" data-label="Paper P&amp;L">{pnl_cell}</td>'
+        f'<td class="num" data-label="Start capital">{start_cell}</td>'
+        f'<td class="num" data-label="Paper balance">{balance_cell}</td>'
+        f'<td class="num" data-label="Closed trades">{trades_cell}</td>'
+        f'<td class="num" data-label="{open_label}">{position_cell}</td>'
+        f'<td class="num" data-label="Time left">{time_cell}</td></tr>'
+    )
+
+
+def dry_run_totals(tiles: list[dict], with_target: bool = True) -> tuple[list[str], list[tuple[str, str]]]:
+    """The totals words over the paper runs that were read, and the rounding differences between
+    the exact record sums and the rounded rows.
+
+    with_target counts closed trades against the scanner's 30 each; a Strategy Lab pilot has no
+    such target and its count stands alone.
+    """
+    totals = []
+    rounding = []
+    balances = [tile["balance"] for tile in tiles if tile["read"] and tile["balance"] is not None]
+    realized = [tile["realized"] for tile in tiles if tile["read"] and tile["realized"] is not None]
+    closed_tiles = [tile for tile in tiles if tile["read"] and tile["closed"] is not None]
+    if balances:
+        raw_balance = sum(balances, Decimal(0))
+        totals.append(f"Paper balance {money(raw_balance)}")
+        row_balance = sum((dry_run_two_places(value) for value in balances), Decimal(0))
+        if money(raw_balance) != money(row_balance):
+            rounding.append(("balance", money(row_balance)))
+    if realized or any(tile["realized"] is not None for tile in tiles):
+        raw_pnl = sum(realized, Decimal(0))
+        totals.append(f"Paper P&amp;L {cents(raw_pnl, signed=True)}")
+        row_pnl = sum((dry_run_two_places(value) for value in realized), Decimal(0))
+        if cents(raw_pnl, signed=True) != cents(row_pnl, signed=True):
+            rounding.append(("pnl", cents(row_pnl, signed=True)))
+    if closed_tiles:
+        closed_sum = sum(tile["closed"] for tile in closed_tiles)
+        if with_target:
+            totals.append(f"{closed_sum} of {len(closed_tiles) * DRY_RUN_TRADES_TARGET} closed trades")
+        else:
+            totals.append(f"{closed_sum} closed {'trade' if closed_sum == 1 else 'trades'}")
+    open_count = sum(1 for tile in tiles if tile["open"])
+    if open_count:
+        totals.append(f"{open_count} open {'position' if open_count == 1 else 'positions'}")
+    return totals, rounding
+
+
+def dry_run_rounding_words(rounding: list[tuple[str, str]]) -> str:
+    row_pnl_text = next((value for kind, value in rounding if kind == "pnl"), None)
+    row_balance_text = next((value for kind, value in rounding if kind == "balance"), None)
+    if row_balance_text is not None and row_pnl_text is not None:
+        return f"Rounded rows add to {row_balance_text} and {row_pnl_text}; totals are the exact record sums."
+    if row_balance_text is not None:
+        return f"Rounded rows add to {row_balance_text}; totals are the exact record sums."
+    return f"Rounded rows add to {row_pnl_text}; totals are the exact record sums."
+
+
 def dry_runs_row(snapshot: dict | None, problem: str = "", built_at: float | None = None, now_ms: int | None = None) -> str:
     """The Dashboard's enlarged Dry Runs card: one row per strategy, in the Dry Runs tab order.
 
@@ -7051,28 +7366,12 @@ def dry_runs_row(snapshot: dict | None, problem: str = "", built_at: float | Non
     ]
     if problem:
         parts.append(f"<p class='problem'>{html.escape(problem)}</p>")
-    parts.append(
-        '<div class="bots-card dry-card-table"><table class="bots-table dry-table"><thead><tr>'
-        '<th scope="col" class="bt-kind">Paper run &middot; strategy &middot; state</th>'
-        '<th scope="col" class="num">Paper P&amp;L</th>'
-        '<th scope="col" class="num">Start capital</th>'
-        '<th scope="col" class="num">Paper balance</th>'
-        '<th scope="col" class="num">Closed trades</th>'
-        '<th scope="col" class="num">Open position</th>'
-        '<th scope="col" class="num">Time left</th>'
-        "</tr></thead><tbody>"
-    )
+    parts.append(dry_run_table_head())
     tiles = []
     for run in DRY_RUNS:
         slug, name = html.escape(run["slug"]), html.escape(run["name"])
         if snapshot is None and not problem:
-            parts.append(
-                f'<tr><td class="bt-kind" data-label="Paper run"><a class="bt-name" href="/dry-runs/{slug}">{name}</a>'
-                '<span class="bt-meta">Loading the paper run…</span></td>'
-                '<td class="num" data-label="Paper P&amp;L">&mdash;</td><td class="num" data-label="Start capital">&mdash;</td>'
-                '<td class="num" data-label="Paper balance">&mdash;</td><td class="num" data-label="Closed trades">&mdash;</td>'
-                '<td class="num" data-label="Open position">&mdash;</td><td class="num" data-label="Time left">&mdash;</td></tr>'
-            )
+            parts.append(dry_run_loading_row_html(slug, name))
             continue
         modern = [item for item in later.get(run["slug"]) or () if isinstance(item, dict)]
         entry = modern[0] if modern else (runs.get(run["slug"]) if isinstance(runs.get(run["slug"]), dict) else {})
@@ -7094,87 +7393,91 @@ def dry_runs_row(snapshot: dict | None, problem: str = "", built_at: float | Non
             version_line = ""
         tile = dry_run_tile(shown, entry, now_ms, dry_runs_market_price(snapshot or {}, pair))
         tiles.append(tile)
-        tone = f" {tile['tone']}" if tile["tone"] else ""
-        pnl_cell = f'<span class="pnl-value{tone}">{html.escape(tile["value"])}</span>'
-        pct_line = dry_run_pct_line(tile["pct"])
-        if pct_line:
-            pnl_cell += f'<span class="bt-meta">{pct_line}</span>'
-        start_cell = btc_usd(tile["start"]) if tile["start"] is not None else "&mdash;"
-        balance_cell = btc_usd(tile["balance"]) if tile["balance"] is not None else "&mdash;"
-        if not tile["started"]:
-            trades_cell = "&mdash;"
-        elif not tile["read"]:
-            trades_cell = '<span>&mdash;</span><span class="bt-meta">Dry-run file not read</span>'
-        elif tile["closed"] is None:
-            trades_cell = '<span>&mdash;</span><span class="bt-meta">Trades not read</span>'
-        else:
-            trades_cell = html.escape(tile["trades"])
-        if not tile["started"]:
-            position_cell = "&mdash;"
-        elif tile["position"] == "Position not read":
-            position_cell = '<span>&mdash;</span><span class="bt-meta">Not read</span>'
-        elif not tile["read"]:
-            position_cell = '<span>&mdash;</span><span class="bt-meta">Dry-run file not read</span>'
-        elif tile["open"]:
-            position_value, position_sub = dry_run_position_figure(tile)
-            position_cell = f'{position_value}<span class="bt-meta">{html.escape(position_sub)}</span>'
-        else:
-            position_cell = '<span class="bt-meta">None</span>'
-        time_cell = html.escape(tile["time_left"]) if tile["time_left"] else "&mdash;"
-        parts.append(
-            f'<tr><td class="bt-kind" data-label="Paper run">'
-            f'<a class="bt-name" href="/dry-runs/{slug}">{name}</a>'
-            f'<span class="pill {tile["state_class"]} dry-state">{html.escape(tile["state"])}</span>'
-            + (f'<span class="bt-meta">{version_line}</span>' if version_line else "")
-            + '</td>'
-            f'<td class="num" data-label="Paper P&amp;L">{pnl_cell}</td>'
-            f'<td class="num" data-label="Start capital">{start_cell}</td>'
-            f'<td class="num" data-label="Paper balance">{balance_cell}</td>'
-            f'<td class="num" data-label="Closed trades">{trades_cell}</td>'
-            f'<td class="num" data-label="Open position">{position_cell}</td>'
-            f'<td class="num" data-label="Time left">{time_cell}</td></tr>'
-        )
+        parts.append(dry_run_row_html(slug, name, tile, version_line))
     parts.append("</tbody></table></div>")
-    totals = []
-    rounding = []
-    balances = [tile["balance"] for tile in tiles if tile["read"] and tile["balance"] is not None]
-    realized = [tile["realized"] for tile in tiles if tile["read"] and tile["realized"] is not None]
-    closed_tiles = [tile for tile in tiles if tile["read"] and tile["closed"] is not None]
+    totals, rounding = dry_run_totals(tiles)
     read_count = sum(1 for tile in tiles if tile["read"])
-    if balances:
-        raw_balance = sum(balances, Decimal(0))
-        totals.append(f"Paper balance {money(raw_balance)}")
-        row_balance = sum((dry_run_two_places(value) for value in balances), Decimal(0))
-        if money(raw_balance) != money(row_balance):
-            rounding.append(("balance", money(row_balance)))
-    if realized or any(tile["realized"] is not None for tile in tiles):
-        raw_pnl = sum(realized, Decimal(0))
-        totals.append(f"Paper P&amp;L {cents(raw_pnl, signed=True)}")
-        row_pnl = sum((dry_run_two_places(value) for value in realized), Decimal(0))
-        if cents(raw_pnl, signed=True) != cents(row_pnl, signed=True):
-            rounding.append(("pnl", cents(row_pnl, signed=True)))
-    if closed_tiles:
-        closed_sum = sum(tile["closed"] for tile in closed_tiles)
-        totals.append(f"{closed_sum} of {len(closed_tiles) * DRY_RUN_TRADES_TARGET} closed trades")
-    open_count = sum(1 for tile in tiles if tile["open"])
-    if open_count:
-        totals.append(f"{open_count} open {'position' if open_count == 1 else 'positions'}")
     if read_count < len(DRY_RUNS):
         totals.append(f"{read_count} of {len(DRY_RUNS)} paper runs read")
     if rounding:
-        row_pnl_text = next((value for kind, value in rounding if kind == "pnl"), None)
-        row_balance_text = next((value for kind, value in rounding if kind == "balance"), None)
-        if row_balance_text is not None and row_pnl_text is not None:
-            totals.append(f"Rounded rows add to {row_balance_text} and {row_pnl_text}; totals are the exact record sums.")
-        elif row_balance_text is not None:
-            totals.append(f"Rounded rows add to {row_balance_text}; totals are the exact record sums.")
-        else:
-            totals.append(f"Rounded rows add to {row_pnl_text}; totals are the exact record sums.")
+        totals.append(dry_run_rounding_words(rounding))
     if totals:
         parts.append(
             f'<p class="row-note dry-totals"><strong>Paper runs total</strong> &middot; {" &middot; ".join(totals)}</p>'
         )
+    parts.append(strategy_lab_section(snapshot, problem, now_ms, heading_level=3))
     parts.append("</section>")
+    return "".join(parts)
+
+
+STRATEGY_LAB_NOTE = (
+    "Standalone single-pair paper runs from the Strategy Lab. Each row is that pilot&#x27;s own run, "
+    "read from its own records and its own pair, and is never added to the strategy rows, the "
+    "Scanner paper book or any other Dashboard figure. A pilot reads Not started until its "
+    "state.json exists."
+)
+
+
+def dry_run_unread_pilot_entry(run: dict) -> dict:
+    """A pilot the snapshot holds no reading of: its files were not read, which is not the same as
+    not started, so the row says so rather than naming a state."""
+    return {"slug": run["slug"], "version": run["version"], "paper": {"read": False}, "bot": "unknown", "read_ms": None}
+
+
+def strategy_lab_section(
+    snapshot: dict | None, problem: str, now_ms: int, heading_level: int = 2,
+) -> str:
+    """The Strategy Lab pilots' table, a note and a totals line, shared by the Dashboard's Dry
+    runs card and the Strategy Lab tab so one figure reads the same in both.
+
+    Each row is one pilot's own run: its balance, closed and open trades and state, never added
+    to another run's. A pilot with no state.json is Not started with dashes, and the totals line
+    adds only the pilots that were read.
+    """
+    pilots = snapshot.get("pilots") if isinstance(snapshot, dict) and isinstance(snapshot.get("pilots"), dict) else {}
+    loading = snapshot is None and not problem
+    tag = f"h{heading_level}"
+    parts = [
+        f'<div class="lab-section"><{tag} class="lab-heading"><a href="{STRATEGY_LAB_PATH}">Strategy Lab paper pilots</a></{tag}>'
+        f'<p class="row-note">{STRATEGY_LAB_NOTE}</p>',
+        dry_run_table_head("Paper pilot &middot; pair &middot; state", "Open trades", pilots=True),
+    ]
+    tiles = []
+    for run in STRATEGY_LAB_RUNS:
+        if loading:
+            parts.append(dry_run_loading_row_html(run["slug"], run["name"], "Open trades"))
+            continue
+        entry = pilots.get(run["slug"]) if isinstance(pilots.get(run["slug"]), dict) else None
+        if entry is None:
+            entry = dry_run_unread_pilot_entry(run)
+        paper = entry.get("paper") if isinstance(entry.get("paper"), dict) else {"read": False}
+        pair = dry_run_card_pair(run, paper)
+        price = dry_runs_market_price(snapshot or {}, pair) if paper.get("started") is not False else None
+        tile = dry_run_tile(run, entry, now_ms, price)
+        tiles.append(tile)
+        parts.append(
+            dry_run_row_html(
+                run["slug"], run["name"], tile,
+                f"Strategy Lab pilot &middot; {html.escape(pair or DRY_RUN_NO_COIN)}",
+                "Open trades",
+            )
+        )
+    parts.append("</tbody></table></div>")
+    if tiles:
+        started = sum(1 for tile in tiles if tile["started"])
+        totals = [f"{started} of {len(tiles)} pilots started"]
+        figures, rounding = dry_run_totals(tiles, with_target=False)
+        totals += figures
+        unread = sum(1 for tile in tiles if tile["started"] and not tile["read"])
+        if unread:
+            totals.append(f"{unread} started but not read")
+        if rounding:
+            totals.append(dry_run_rounding_words(rounding))
+        parts.append(
+            f'<p class="row-note dry-totals"><strong>Strategy Lab pilots total</strong> &middot; '
+            f'{" &middot; ".join(totals)}</p>'
+        )
+    parts.append("</div>")
     return "".join(parts)
 
 
@@ -7365,6 +7668,12 @@ DASHBOARD_ROWS_CSS = """
 .dry-table td.num b.neg { color: var(--bad); }
 .dry-table td.num b.zero { color: var(--ink); }
 .dry-totals { margin-top: 10px; }
+.lab-section { margin-top: 22px; }
+.lab-heading { margin: 0 0 4px; font: 650 15px/1.3 system-ui, sans-serif; color: var(--ink); }
+.lab-heading a { color: inherit; text-decoration: none; }
+.lab-heading a:hover { text-decoration: underline; }
+.lab-heading a::after { content: " \\203A"; color: var(--muted); }
+.lab-section .row-note { margin-bottom: 10px; }
 .srv-group { margin: 14px 0 8px; font: 600 13px/1.2 system-ui, sans-serif; color: var(--soft); }
 .srv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(176px, 100%), 1fr)); gap: 12px; }
 .srv-tile {
@@ -10477,6 +10786,8 @@ def dry_run_feed_note(feed: dict | None) -> str:
     """The note under a strategy tab's trade tables naming this run's feed rows or why they are absent."""
     feed = feed if isinstance(feed, dict) else {"file": "missing", "rows": [], "unread": 0}
     state = feed.get("file") or "missing"
+    if state == "standalone":
+        return ""
     when = html.escape(manila_time(feed["read_ms"])) if feed.get("read_ms") is not None else "&mdash;"
     if state == "ok":
         if feed.get("rows"):
@@ -10715,7 +11026,13 @@ def dry_run_card(
 
     pill_class, pill_text = DRY_RUN_BOT_PILLS.get(entry.get("bot"), ("other", BOT_STATE_UNKNOWN))
     container_state_now = entry.get("container_state") or {"status": "unknown"}
-    if version is None and not started:
+    if run.get("standalone"):
+        # The pilot's own state word, the one its Dashboard row shows; it has no container.
+        tags = (
+            f'<span class="pill {tile["state_class"]} dry-state">{html.escape(tile["state"])}</span>'
+            '<span class="chip chip-paper">Paper</span>'
+        )
+    elif version is None and not started:
         tags = '<span class="pill other dry-state">Not started</span><span class="chip chip-paper">Paper</span>'
     else:
         if isinstance(container_state_now, dict) and container_state_now.get("status") == "missing":
@@ -10894,7 +11211,7 @@ def dry_run_card(
             "</section>"
         )
 
-    if version:
+    if version and not run.get("standalone"):
         parts.append('<footer class="foot btc-foot">')
         if run.get("script"):
             parts.append(
@@ -11017,9 +11334,42 @@ DRY_RUN_CSS = """
 """
 
 
+def strategy_lab_pilot_body(
+    slug: str, snapshot: dict, problem: str = "", built_at: float | None = None,
+) -> str:
+    """One Strategy Lab pilot's page: its own Paper run card alone, read from its own run."""
+    run = STRATEGY_LAB_BY_SLUG[slug]
+    pilots = snapshot.get("pilots") if isinstance(snapshot.get("pilots"), dict) else {}
+    entry = pilots.get(slug) if isinstance(pilots.get(slug), dict) else dry_run_unread_pilot_entry(run)
+    paper = entry.get("paper") if isinstance(entry.get("paper"), dict) else {"read": False}
+    pair = dry_run_card_pair(run, paper)
+    market = snapshot.get("market") if isinstance(snapshot.get("market"), dict) else {}
+    markets = snapshot.get("markets") if isinstance(snapshot.get("markets"), dict) else {}
+    pair_market = market if pair == DRY_RUN_PAIR else markets.get(pair)
+    body = [f'<header class="head"><div><h1>{html.escape(run["name"])}</h1>']
+    body.append("<p>Read only. This page cannot trade, start, or stop a bot. It refreshes every 10 minutes.</p>")
+    body.append(
+        '<p class="acct">A Strategy Lab paper pilot: one standalone '
+        f"run on {html.escape(pair or DRY_RUN_NO_COIN)}, not part of the scanner.</p>"
+    )
+    age = data_age_caption(built_at)
+    if age:
+        body.append(f'<p class="acct">{html.escape(age)}</p>')
+    body.append("</div></header>")
+    if problem:
+        body.append(f"<p class='problem'>{html.escape(problem)}</p>")
+    now_ms = int(time.time() * 1000)
+    card = dry_run_card(run, entry, pair_market if isinstance(pair_market, dict) else {}, now_ms)
+    body.append(f'<div class="grid btc-grid">{card}</div>')
+    body.append(OT_CHART_SCRIPT)
+    return "".join(body)
+
+
 def dry_run_body(
     slug: str, snapshot: dict, problem: str = "", built_at: float | None = None,
 ) -> str:
+    if slug in STRATEGY_LAB_BY_SLUG:
+        return strategy_lab_pilot_body(slug, snapshot, problem=problem, built_at=built_at)
     run = DRY_RUN_BY_SLUG[slug]
     strategy = STRATEGY_BY_SLUG[slug]
     runs = snapshot.get("runs") if isinstance(snapshot.get("runs"), dict) else {}
@@ -11067,12 +11417,38 @@ def dry_run_page(
 ) -> bytes:
     """One paper run's page under the Dry Runs rail icon, with its own named tabs."""
     return document(
-        f"{DRY_RUN_BY_SLUG[slug]['name']} · Hummingbot",
+        f"{dry_run_page_name(slug)} · Hummingbot",
         "dryruns",
         dry_run_body(slug, snapshot, problem=problem, built_at=built_at),
         tabs=dry_run_tabs(slug),
         extra_css=DRY_RUN_CSS + SCANNER_CSS,
         extra_body=OT_TOGGLE_SCRIPT,
+    )
+
+
+def dry_run_page_name(slug: str) -> str:
+    """The name on a Dry Runs strategy or Strategy Lab pilot page."""
+    run = DRY_RUN_BY_SLUG.get(slug) or STRATEGY_LAB_BY_SLUG[slug]
+    return run["name"]
+
+
+def strategy_lab_page(snapshot: dict, problem: str = "", built_at: float | None = None) -> bytes:
+    """The Strategy Lab tab: every paper pilot in one table, each row opening that pilot's page."""
+    body = [f'<header class="head"><div><h1>{html.escape(STRATEGY_LAB_NAME)}</h1>']
+    body.append("<p>Read only. This page cannot trade, start, or stop a bot. It refreshes every 10 minutes.</p>")
+    age = data_age_caption(built_at)
+    if age:
+        body.append(f'<p class="acct">{html.escape(age)}</p>')
+    body.append("</div></header>")
+    if problem:
+        body.append(f"<p class='problem'>{html.escape(problem)}</p>")
+    body.append(strategy_lab_section(snapshot, problem, int(time.time() * 1000)))
+    return document(
+        f"{STRATEGY_LAB_NAME} · Hummingbot",
+        "dryruns",
+        "".join(body),
+        tabs=dry_run_tabs(STRATEGY_LAB_SLUG),
+        extra_css=DASHBOARD_ROWS_CSS,
     )
 
 
@@ -15122,7 +15498,7 @@ def serve_dry_run(slug: str) -> bytes:
         runs = PAGE_STATE["dryruns"]["runs"]
         problem = PAGE_STATE["dryruns"]["problem"]
         built_at = PAGE_STATE["dryruns"]["built_at"]
-    name = DRY_RUN_BY_SLUG[slug]["name"]
+    name = STRATEGY_LAB_NAME if slug == STRATEGY_LAB_SLUG else dry_run_page_name(slug)
     if runs is None and not problem:
         return loading_page(
             "dryruns",
@@ -15131,6 +15507,8 @@ def serve_dry_run(slug: str) -> bytes:
             "Loading the dry run…",
             tabs=dry_run_tabs(slug),
         )
+    if slug == STRATEGY_LAB_SLUG:
+        return strategy_lab_page(runs or {}, problem=problem, built_at=built_at)
     return dry_run_page(slug, runs or {}, problem=problem, built_at=built_at)
 
 
@@ -15305,6 +15683,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in DRY_RUN_PATHS:
             self._send_html(serve_dry_run(DRY_RUN_PATHS[path]))
+            return
+        if path == STRATEGY_LAB_PATH:
+            self._send_html(serve_dry_run(STRATEGY_LAB_SLUG))
+            return
+        if path in STRATEGY_LAB_PATHS:
+            self._send_html(serve_dry_run(STRATEGY_LAB_PATHS[path]))
             return
         if self._serve_api_get(path):
             return
