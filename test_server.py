@@ -700,6 +700,77 @@ market_buffer: 0.002
 HB6_BTC_STATE = """{"btc": 0.02979235, "usdt": 0.0, "lots": [], "cooldown": {"1": 0.0, "2": 0.0}, "round_off": {}, "dump": {"active": false, "steps": 0, "last_px": 0.0, "target": 0.0, "retry_ts": 0.0}, "loss_btc": 0.0, "halted": false, "halt_reason": "", "next_id": 4, "trades": [], "starting_btc": 0.02979235, "last_ts": {"3600": 1798041600, "14400": 1798041600, "86400": 1797984000}}
 """
 
+# Real hb6 readings of Dec 31, 2026 (11:21 AM Manila), after the BTC manager was stopped and
+# its sells were bought back by hand: the state file is the stopped controller's last write,
+# the two one-off settings files are the manual market buy (10:44 AM) and the resting limit buy
+# (10:48 AM), and each run keeps its orders in a trade file of its own.
+HB6_BTC_STATE_AT_STOP = """{"btc": 0.005982349999999997, "usdt": 1167.898932, "lots": [{"slice": 1, "mode": "round", "btc": 0.01191, "usdt": 580.626792, "carry": 0.0, "back": 0.0, "px": 48799.99999999999, "atr": 927.9685460311086, "buy_px": 46500.0, "ts": 1798123805.4211113, "oid": 4, "retry_ts": 0.0, "level": 50000, "stop_px": 51500.0, "exit": ""}, {"slice": 2, "mode": "round", "btc": 0.00595, "usdt": 292.44726, "carry": 0.0, "back": 0.0, "px": 49200.0, "atr": 927.9685460311086, "buy_px": 46500.0, "ts": 1798124611.104887, "oid": 5, "retry_ts": 0.0, "level": 50000, "stop_px": 51500.0, "exit": ""}, {"slice": 3, "mode": "round", "btc": 0.00595, "usdt": 294.82488, "carry": 0.0, "back": 0.0, "px": 49600.0, "atr": 927.9685460311086, "buy_px": 46500.0, "ts": 1798125017.4847023, "oid": 6, "retry_ts": 0.0, "level": 50000, "stop_px": 51500.0, "exit": ""}], "cooldown": {"1": 0.0, "2": 0.0}, "round_off": {}, "dump": {"active": false, "steps": 0, "last_px": 0.0, "target": 0.0, "retry_ts": 0.0}, "loss_btc": 0.0, "halted": false, "halt_reason": "", "next_id": 7, "trades": [], "starting_btc": 0.02979235, "last_ts": {"3600": 1798682400, "14400": 1798675200, "86400": 1798675200}}
+"""
+HB6_BUYBACK_ONCE = """\
+# BTC manager manual exit, approved 2026-12-31 02:32 UTC
+# Market buy with 60% of 1167.898932 USDT released by stopping btc_manager.
+script_file_name: spot_market_once.py
+controllers_config: []
+connector_name: binance.test03
+trading_pair: BTC-USDT
+side: buy
+amount: '700.74|USDT'
+amount_token: ''
+confirm: false
+max_slippage_pct: '1.0'
+timeout_seconds: 60
+ready_timeout_seconds: 40
+"""
+HB6_RETEST_ONCE = """\
+# BTC manager manual exit, approved 2026-12-31 02:32 UTC
+# Resting limit buy at 50,300 with the remainder (~467.16 USDT).
+script_file_name: spot_limit_once.py
+controllers_config: []
+connector_name: binance.test03
+trading_pair: BTC-USDT
+side: buy
+amount: '0.00928|BTC'
+amount_token: ''
+limit_price: '50300'
+confirm: false
+timeout_seconds: 0
+ready_timeout_seconds: 40
+"""
+# TradeFill rows: (market, base, quote, time, side, price x 10^6, amount x 10^6, fee x 10^6, order id)
+HB6_CONTROLLER_FILLS = [
+    ("binance", "BTC", "USDT", 1798123803000, "SELL", 48800000000, 11910, 581208, "x-MG43PCSNSBCUT6634e584a21c17b25"),
+    ("binance", "BTC", "USDT", 1798124610000, "SELL", 49200000000, 5950, 292740, "x-MG43PCSNSBCUT6634e584a25ea7b25"),
+    ("binance", "BTC", "USDT", 1798125016000, "SELL", 49600000000, 5950, 295120, "x-MG43PCSNSBCUT6634e584a28d87b25"),
+]
+# Order rows: (id, symbol, created, amount x 10^6, price x 10^6, last status). The three buys at
+# 46,500 were cancelled when the controller was stopped.
+HB6_CONTROLLER_BOOK = [
+    ("x-MG43PCSNSBCUT6634e584a21c17b25", "BTC-USDT", 1798038000000, 11910, 48800000000, "SellOrderCompleted"),
+    ("x-MG43PCSNSBCUT6634e584a25ea7b25", "BTC-USDT", 1798038000000, 5950, 49200000000, "SellOrderCompleted"),
+    ("x-MG43PCSNSBCUT6634e584a28d87b25", "BTC-USDT", 1798038000000, 5950, 49600000000, "SellOrderCompleted"),
+    ("x-MG43PCSNBBCUT6636252b07c907b25", "BTC-USDT", 1798123805000, 12480, 46500000000, "OrderCancelled"),
+    ("x-MG43PCSNBBCUT6636282b50cbe7b25", "BTC-USDT", 1798124611000, 6280, 46500000000, "OrderCancelled"),
+    ("x-MG43PCSNBBCUT663629aee48e87b25", "BTC-USDT", 1798125017000, 6340, 46500000000, "OrderCancelled"),
+]
+HB6_BUYBACK_FILLS = [
+    ("binance", "BTC", "USDT", 1798685055000, "BUY", 50916040000, 13760, 700604, "x-MG43PCSNBBCUT663e4ffc43a953df8"),
+]
+HB6_BUYBACK_BOOK = [
+    ("x-MG43PCSNBBCUT663e4ffc43a953df8", "BTC-USDT", 1798685055000, 13760, 50916040000, "BuyOrderCompleted"),
+]
+HB6_RETEST_BOOK = [
+    ("x-MG43PCSNBBCUT663e510931d6523f5", "BTC-USDT", 1798685337000, 9280, 50300000000, "BuyOrderCreated"),
+]
+HB6_AFTER_BUYBACK_BALANCES = {"BTC": "0.01972859", "USDT": "467.2942216"}
+# `docker top hb6 -eo pid,cmd` at the same time: only the resting-order run is running.
+HB6_DOCKER_TOP_AFTER_STOP = (
+    "PID                 CMD\n"
+    "343270              sleep infinity\n"
+    "1303818             /home/hummingbot/.venv/bin/python -m hummingbot.cli.engine"
+    " --name conf_btc_retest_buy_once --script-config conf_btc_retest_buy_once.yml\n"
+)
+
+
 # Real Binance daily klines (BTCUSDT, 1d, last 35 days ending Dec 23, 2026), captured once
 # so tests read realistic OHLCV without calling the network.
 BTC_KLINES = json.loads("""[[1795046400000,"63068.21000000","64080.80000000","61428.26000000","61986.73000000"],[1795132800000,"61986.73000000","62639.52000000","57778.35000000","58951.51000000"],[1795219200000,"58951.51000000","60996.00000000","55130.00000000","60215.77000000"],[1795305600000,"60215.78000000","61669.99000000","58768.51000000","61271.08000000"],[1795392000000,"61271.09000000","64603.12000000","60386.00000000","61270.93000000"],[1795478400000,"61270.92000000","61682.01000000","59260.00000000","59832.00000000"],[1795564800000,"59832.00000000","60568.01000000","57300.38000000","60458.01000000"],[1795651200000,"60458.00000000","61622.38000000","59915.00000000","60577.18000000"],[1795737600000,"60577.18000000","62248.91000000","58792.37000000","59923.10000000"],[1795824000000,"59923.10000000","60266.01000000","58934.56000000","59373.34000000"],[1795910400000,"59373.34000000","61000.00000000","58237.00000000","60013.02000000"],[1795996800000,"60013.02000000","60652.01000000","57873.00000000","59612.76000000"],[1796083200000,"59612.77000000","61500.00000000","59266.66000000","59696.32000000"],[1796169600000,"59696.32000000","60751.05000000","58800.00000000","58934.83000000"],[1796256000000,"58934.83000000","59639.82000000","50855.00000000","52853.16000000"],[1796342400000,"52853.16000000","53637.54000000","42000.00000000","45500.00000000"],[1796428800000,"45500.00000000","45937.50000000","40832.87000000","43078.71000000"],[1796515200000,"43077.93000000","47314.31000000","42938.99000000","46428.74000000"],[1796601600000,"46428.48000000","48766.96000000","45867.57000000","47428.06000000"],[1796688000000,"47427.88000000","48168.00000000","46191.05000000","47328.08000000"],[1796774400000,"47328.09000000","51100.24000000","46830.64000000","50433.05000000"],[1796860800000,"50431.94000000","50434.99000000","46693.00000000","46920.25000000"],[1796947200000,"46921.02000000","47441.16000000","45649.23000000","46962.88000000"],[1797033600000,"46962.88000000","48287.99000000","46941.81000000","47625.38000000"],[1797120000000,"47625.37000000","48745.12000000","47440.44000000","47601.21000000"],[1797206400000,"47601.21000000","48031.87000000","45055.00000000","45740.22000000"],[1797292800000,"45740.22000000","46185.45000000","43675.00000000","44306.35000000"],[1797379200000,"44306.36000000","45239.99000000","42507.00000000","44038.03000000"],[1797465600000,"44038.32000000","46493.32000000","43869.14000000","44843.37000000"],[1797552000000,"44843.36000000","46222.00000000","43817.80000000","45741.63000000"],[1797638400000,"45741.62000000","47478.00000000","45712.16000000","47076.66000000"],[1797724800000,"47076.65000000","47442.16000000","45738.00000000","46442.97000000"],[1797811200000,"46442.96000000","46472.66000000","44468.00000000","45047.52000000"],[1797897600000,"45047.52000000","49588.00000000","44640.09000000","48033.77000000"],[1797984000000,"48033.77000000","48146.68000000","46132.61000000","46950.40000000"]]
@@ -933,7 +1004,10 @@ TRADE_SCHEMA = (
     " quote_asset TEXT, timestamp BIGINT, order_id TEXT, trade_type TEXT, order_type TEXT, price BIGINT,"
     " amount BIGINT, leverage INTEGER, trade_fee TEXT, trade_fee_in_quote BIGINT, exchange_trade_id TEXT, position TEXT)",
     "CREATE TABLE FundingPayment (timestamp BIGINT, config_file_path TEXT, market TEXT, rate FLOAT, symbol TEXT, amount FLOAT)",
-    'CREATE TABLE "Order" (id TEXT, creation_timestamp BIGINT)',
+    'CREATE TABLE "Order" (id TEXT, config_file_path TEXT, strategy TEXT, market TEXT, symbol TEXT,'
+    " base_asset TEXT, quote_asset TEXT, creation_timestamp BIGINT, order_type TEXT, amount BIGINT,"
+    " leverage INTEGER, price BIGINT, last_status TEXT, last_update_timestamp BIGINT,"
+    " exchange_order_id TEXT, position TEXT)",
 )
 
 # hb1's rows as recorded from the server read the plan is built on. The Lighter buy
@@ -953,17 +1027,23 @@ HB1_CLOSE_FILLS = {
 }
 
 
-def make_trading_db(path, fills=(), orders=(), funding=()):
+def make_trading_db(path, fills=(), orders=(), funding=(), book=()):
+    """A fills tuple is (market, base, quote, time, side, price, amount, fee) and may end with
+    the order id; a book row is (id, symbol, created, amount, price, last_status)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path)
     for statement in TRADE_SCHEMA:
         connection.execute(statement)
     connection.executemany(
         "INSERT INTO TradeFill (market, base_asset, quote_asset, timestamp, trade_type, price, amount,"
-        " trade_fee_in_quote) VALUES (?,?,?,?,?,?,?,?)",
-        fills,
+        " trade_fee_in_quote, order_id) VALUES (?,?,?,?,?,?,?,?,?)",
+        [tuple(fill) + (None,) * (9 - len(fill)) for fill in fills],
     )
     connection.executemany('INSERT INTO "Order" (id, creation_timestamp) VALUES (?,?)', orders)
+    connection.executemany(
+        'INSERT INTO "Order" (id, symbol, creation_timestamp, amount, price, last_status) VALUES (?,?,?,?,?,?)',
+        book,
+    )
     connection.executemany("INSERT INTO FundingPayment (timestamp, amount) VALUES (?,?)", funding)
     connection.commit()
     connection.close()
@@ -2341,6 +2421,7 @@ class BtcCardTest(unittest.TestCase):
         reset_candles=True,
         started=BTC_STARTED,
         start_price=BTC_START_PRICE,
+        running=True,
     ):
         server.reset_btc_start_prices()
         if reset_candles:
@@ -2375,6 +2456,8 @@ class BtcCardTest(unittest.TestCase):
             server, "api_get", fake_api
         ), mock.patch.object(server, "instance_root", lambda name: root), mock.patch.object(
             server, "strategy_note", lambda name: ""
+        ), mock.patch.object(
+            server, "controller_running", lambda name, stem: running
         ), mock.patch.object(server.subprocess, "run", bridge), mock.patch.object(
             server, "LABELS_PATH", labels
         ), mock.patch.object(
@@ -2714,6 +2797,188 @@ class BtcCardTest(unittest.TestCase):
         note = btc_text(parser, "p", cls="tx-note")[0]
         self.assertIn(f"{count} sells", note)
         self.assertIn(f"latest {server.BTC_TRANSACTIONS_SHOWN} shown", note)
+
+    def hb6_after_manual_orders(self):
+        """hb6 as read on Dec 31, 2026: three sells bought back by hand, one buy still resting."""
+        root = self.hb6_root(state=HB6_BTC_STATE_AT_STOP)
+        scripts = root / "conf" / "scripts"
+        (scripts / "conf_btc_buyback_now_once.yml").write_text(HB6_BUYBACK_ONCE, encoding="utf-8")
+        (scripts / "conf_btc_retest_buy_once.yml").write_text(HB6_RETEST_ONCE, encoding="utf-8")
+        data = root / "data"
+        make_trading_db(data / "btc_manager.sqlite", HB6_CONTROLLER_FILLS, book=HB6_CONTROLLER_BOOK)
+        make_trading_db(data / "conf_btc_buyback_now_once.sqlite", HB6_BUYBACK_FILLS, book=HB6_BUYBACK_BOOK)
+        make_trading_db(data / "conf_btc_retest_buy_once.sqlite", book=HB6_RETEST_BOOK)
+        return root
+
+    def add_one_off(self, root, name, connector, pair, fills=(), book=()):
+        (root / "conf" / "scripts" / f"{name}.yml").write_text(
+            f"script_file_name: spot_limit_once.py\nconnector_name: {connector}\ntrading_pair: {pair}\n",
+            encoding="utf-8",
+        )
+        make_trading_db(root / "data" / f"{name}.sqlite", fills, book=book)
+
+    def chart_labels(self, page):
+        """The price labels drawn on the wide chart, across its three ranges."""
+        parser = parse_btc(page)
+        return {
+            clean(element["text"])
+            for element in btc_find(parser, "text", cls="lvl", anc_cls="btc-chart-wide")
+        }
+
+    def test_transactions_show_the_manual_buy_back_above_the_sells_before_it(self):
+        # Captain's ask on Dec 31: today's buyback (market buy, 10:44 AM Manila) was missing.
+        root = self.hb6_after_manual_orders()
+        _, page = self.build_page(root, answer=HB6_AFTER_BUYBACK_BALANCES, running=False)
+        parser = parse_btc(page)
+        self.assertEqual(
+            self.transaction_rows(parser),
+            [
+                ["Dec 31, 10:44 AM", "BUY", "$50,916.04", "0.01376", "$700.60", "$0.70", "$1,471.80"],
+                ["Dec 24, 11:10 PM", "SELL", "$49,600.00", "0.00595", "$295.12", "$0.30", "$1,464.62"],
+                ["Dec 24, 11:03 PM", "SELL", "$49,200.00", "0.00595", "$292.74", "$0.29", "$1,460.15"],
+                ["Dec 24, 10:50 PM", "SELL", "$48,800.00", "0.01191", "$581.21", "$0.58", "$1,453.29"],
+            ],
+        )
+        self.assertIn("1 buy · 3 sells", btc_text(parser, "p", cls="tx-note")[0])
+        self.assertEqual(self.state_tiles(parser)["Activity"]["value"], "4 fills · Volume $1,869.67")
+
+    def test_one_off_runs_on_another_account_or_pair_or_before_the_start_stay_out(self):
+        # README: seeds and runs that are not the strategy's own never count as its trades.
+        root = self.hb6_after_manual_orders()
+        buy = lambda name, base, moment: [
+            ("binance", base, "USDT", moment, "BUY", 50000000000, 10000, 0, name)
+        ]
+        book = lambda name, pair, moment: [(name, pair, moment, 10000, 50000000000, "BuyOrderCreated")]
+        later = 1798685100000
+        self.add_one_off(
+            root, "conf_seed_once", "binance.test03", "BTC-USDT",
+            buy("seed", "BTC", BTC_STARTED - 60000), book("seed", "BTC-USDT", BTC_STARTED - 60000),
+        )
+        self.add_one_off(
+            root, "conf_other_account_once", "binance.test04", "BTC-USDT",
+            buy("other", "BTC", later), book("other", "BTC-USDT", later),
+        )
+        self.add_one_off(
+            root, "conf_eth_once", "binance.test03", "ETH-USDT",
+            buy("eth", "ETH", later), book("eth", "ETH-USDT", later),
+        )
+        rows, page = self.build_page(root, answer=HB6_AFTER_BUYBACK_BALANCES, running=False)
+        parser = parse_btc(page)
+        self.assertEqual(len(self.transaction_rows(parser)), 4)
+        self.assertIn("1 buy · 3 sells", btc_text(parser, "p", cls="tx-note")[0])
+        self.assertEqual(self.chart_labels(page), {"Open buy 50,300"})
+        self.assertEqual(rows[0]["btc"]["orders"], [
+            {"side": "BUY", "price": Decimal("50300"), "amount": Decimal("0.00928"), "time": 1798685337000}
+        ])
+
+    def test_open_orders_are_the_ones_still_resting_with_the_unfilled_amount(self):
+        # Captain's ask: levels "up to date with the actual current orders". A cancelled or
+        # completed order is not one, and a part-filled order rests with what is left.
+        root = self.hb6_after_manual_orders()
+        part = 1798685400000
+        self.add_one_off(
+            root, "conf_part_once", "binance.test03", "BTC-USDT",
+            [("binance", "BTC", "USDT", part + 1000, "BUY", 50100000000, 2000, 0, "part")],
+            [("part", "BTC-USDT", part, 6340, 50100000000, "BuyOrderCreated")],
+        )
+        found = server.read_btc_open_orders(
+            root, "btc_manager.yml", "BTC-USDT", server.btc_one_off_files(
+                root, server.btc_controller_config(root, "v2_with_controllers.py (btc_manager.yml)")
+            ), BTC_STARTED,
+        )
+        self.assertEqual(found["state"], "ok")
+        self.assertEqual(
+            found["rows"],
+            [
+                {"side": "BUY", "price": Decimal("50100"), "amount": Decimal("0.00434"), "time": part},
+                {"side": "BUY", "price": Decimal("50300"), "amount": Decimal("0.00928"), "time": 1798685337000},
+            ],
+        )
+
+    def test_chart_draws_only_the_resting_order_while_the_controller_is_stopped(self):
+        # Captain's ask: the chart showed old sell and buy-back levels (58,800-59,600, 56,500,
+        # open buy 46,500) of a controller that no longer places them.
+        root = self.hb6_after_manual_orders()
+        _, page = self.build_page(root, answer=HB6_AFTER_BUYBACK_BALANCES, running=False)
+        parser = parse_btc(page)
+        self.assertEqual(self.chart_labels(page), {"Open buy 50,300"})
+        self.assertEqual(btc_find(parser, "rect", cls="sell-band"), [])
+        self.assertEqual(btc_find(parser, "line", cls="whole"), [])
+        resting = btc_find(parser, "line", cls="open-buy", anc_cls="btc-chart-wide")
+        self.assertEqual(
+            {clean(title["text"]) for line in resting for title in btc_find(parser, "title") if line in title["ancestors"]},
+            {"Resting buy order at 50,300.00 · 0.00928000 BTC left"},
+        )
+        self.assertEqual(btc_text(parser, "span", anc_cls="chart-legend"), [
+            "Resting sell orders", "Resting buy orders", "▼▲Bot sells and buys appear here",
+        ])
+        tiles = self.state_tiles(parser)
+        self.assertEqual(tiles["Round mode"]["value"], "Stopped")
+        self.assertEqual(tiles["Sold, waiting to buy back"]["value"], "Not tracked")
+        self.assertEqual(tiles["Loss stop"]["value"], "Off")
+        self.assertIn("no bot-managed loss stop", tiles["Loss stop"]["sub"])
+        self.assertEqual(btc_text(parser, "b", anc_cls="btc-stopped"), ["Controller stopped"])
+
+    def test_a_running_controller_keeps_its_round_levels_beside_the_resting_order(self):
+        # What the chart drew before this change still holds while the controller runs: the
+        # round-mode sells and buy back for the price's next 50,000 level.
+        root = self.hb6_after_manual_orders()
+        _, page = self.build_page(root, answer=HB6_AFTER_BUYBACK_BALANCES, running=True)
+        parser = parse_btc(page)
+        self.assertEqual(
+            self.chart_labels(page),
+            {"Sell orders 48,800 – 49,600", "Buy back 46,500", "Open buy 50,300"},
+        )
+        self.assertTrue(btc_find(parser, "line", cls="whole"))
+        self.assertEqual(btc_find(parser, "div", cls="btc-stopped"), [])
+        self.assertEqual(self.state_tiles(parser)["Round mode"]["value"], "Sells 48,800 · 49,200 · 49,600")
+
+    def test_an_unreadable_controller_state_keeps_the_levels_and_does_not_say_stopped(self):
+        root = self.hb6_after_manual_orders()
+        _, page = self.build_page(root, answer=HB6_AFTER_BUYBACK_BALANCES, running=None)
+        parser = parse_btc(page)
+        self.assertIn("Buy back 46,500", self.chart_labels(page))
+        self.assertEqual(btc_find(parser, "div", cls="btc-stopped"), [])
+        self.assertEqual(self.state_tiles(parser)["Loss stop"]["value"], "0.00% used of 3%")
+
+    def test_resting_sell_orders_make_the_sell_band_even_with_the_round_levels_hidden(self):
+        root = self.hb6_after_manual_orders()
+        moment = 1798685500000
+        self.add_one_off(
+            root, "conf_sell_once", "binance.test03", "BTC-USDT", (),
+            [
+                ("s1", "BTC-USDT", moment, 5000, 52000000000, "SellOrderCreated"),
+                ("s2", "BTC-USDT", moment, 5000, 52400000000, "SellOrderCreated"),
+            ],
+        )
+        _, page = self.build_page(root, answer=HB6_AFTER_BUYBACK_BALANCES, running=False)
+        self.assertEqual(self.chart_labels(page), {"Sell orders 52,000 – 52,400", "Open buy 50,300"})
+        self.assertTrue(btc_find(parse_btc(page), "rect", cls="sell-band"))
+
+    def test_controller_running_reads_the_settings_file_the_bot_program_was_started_with(self):
+        def top(output, code=0):
+            return mock.patch.object(
+                server.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], code, output, ""),
+            )
+
+        with top(HB6_DOCKER_TOP_AFTER_STOP):
+            self.assertIs(server.controller_running("hb6", "btc_manager"), False)
+            self.assertIs(server.controller_running("hb6", "conf_btc_retest_buy_once"), True)
+        controller_top = HB6_DOCKER_TOP_AFTER_STOP.replace(
+            "conf_btc_retest_buy_once --script-config conf_btc_retest_buy_once.yml",
+            "btc_manager --script-config btc_manager.yml",
+        )
+        with top(controller_top):
+            self.assertIs(server.controller_running("hb6", "btc_manager"), True)
+        with top("PID                 CMD\n343270              sleep infinity\n"):
+            self.assertIs(server.controller_running("hb6", "btc_manager"), False)
+        with top("", code=1):
+            self.assertIsNone(server.controller_running("hb6", "btc_manager"))
+        with top(HB6_DOCKER_TOP_AFTER_STOP.split(" --name")[0] + "\n"):
+            self.assertIsNone(server.controller_running("hb6", "btc_manager"))
+        with mock.patch.object(server.subprocess, "run", side_effect=OSError):
+            self.assertIsNone(server.controller_running("hb6", "btc_manager"))
 
     def test_halted_banner_round_off_loss_meter_trades_and_markers(self):
         state = json.loads(HB6_BTC_STATE)

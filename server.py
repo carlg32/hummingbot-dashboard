@@ -1482,8 +1482,13 @@ def summarize_trades(readings: list[dict], start: int | None) -> dict:
     }
 
 
-def trading_summary(root: Path | None, settings: str) -> dict:
-    """The numbers for one card, or a state that keeps the rest of the page loading."""
+def trading_summary(root: Path | None, settings: str, extra_files: list[Path] | None = None) -> dict:
+    """The numbers for one card, or a state that keeps the rest of the page loading.
+
+    extra_files are one-off trade files the card owns (the BTC card's manual orders on its
+    own account and pair); the fills among them before the strategy's first order are
+    left out like any other.
+    """
     empty = {"state": "empty", "excluded": 0}
     if root is None or not settings:
         return empty
@@ -1509,6 +1514,12 @@ def trading_summary(root: Path | None, settings: str) -> dict:
             if one_off_file is None or one_off_file == strategy_file:
                 continue
             reading = cached_trade_file(one_off_file)
+            if reading is not None:
+                readings.append(reading)
+        for extra in extra_files or []:
+            if extra == strategy_file:
+                continue
+            reading = cached_trade_file(extra)
             if reading is not None:
                 readings.append(reading)
         summary = summarize_trades(readings, start)
@@ -3008,8 +3019,46 @@ def read_btc_state(root: Path | None, config: dict | None) -> dict | None:
     }
 
 
-def read_btc_transactions(root: Path | None, settings: str, starting_btc: float | None = None) -> dict:
+def btc_one_off_files(root: Path | None, config: dict | None) -> list[Path]:
+    """Trade files of the one-off runs (such as a manual market buy or a resting limit buy)
+    that traded the controller's own account and pair.
+
+    The controller's file never holds them: Hummingbot keeps each settings file's orders in
+    a file of its own. The account must match the controller's (a dotted connector such as
+    binance.test03), because the file's market column says only "binance".
+    """
+    if root is None or not config:
+        return []
+    connector, pair = config.get("connector_name"), config.get("trading_pair")
+    if not connector or not pair:
+        return []
+    found = []
+    for settings in one_off_settings_files(root):
+        try:
+            scalars, _lists = simple_yaml(settings)
+        except OSError:
+            continue
+        if scalars.get("connector_name") != connector or scalars.get("trading_pair") != pair:
+            continue
+        path = sqlite_path(root, settings.name)
+        if path is not None and path.is_file():
+            found.append(path)
+    return found
+
+
+def read_btc_transactions(
+    root: Path | None,
+    settings: str,
+    starting_btc: float | None = None,
+    extra_files: list[Path] | None = None,
+    since: int | None = None,
+) -> dict:
     """The bot's BTC buys and sells from its own trade file, newest first.
+
+    extra_files are the trade files of its one-off runs on the same account and pair. Their
+    fills count only from `since` (the controller's first start, in milliseconds), so a seed
+    bought before the controller began never enters the held amounts; without a start
+    they are left out.
 
     An exchange can fill one order in many small parts, so the parts of an order make one
     row: amounts, totals and fees added up, the price averaged by amount, the last part's time.
@@ -3021,15 +3070,28 @@ def read_btc_transactions(root: Path | None, settings: str, starting_btc: float 
     try:
         path = sqlite_path(root, settings) if root is not None and settings else None
         reading = cached_trade_file(path) if path is not None else None
+        sources = []
+        if reading is not None:
+            sources.extend(zip(reading["fills"], reading["fill_orders"]))
+        if since is not None:
+            for extra in extra_files or []:
+                extra_reading = cached_trade_file(extra)
+                if extra_reading is not None:
+                    sources.extend(
+                        (fill, order_id)
+                        for fill, order_id in zip(extra_reading["fills"], extra_reading["fill_orders"])
+                        if fill[0] is not None and int(fill[0]) >= since
+                    )
     except Exception as exc:  # a locked or damaged file costs this table, not the page
         logger.warning("BTC transactions unavailable: %s", type(exc).__name__)
         return {"state": "unavailable", "rows": []}
-    if reading is None:
+    if not sources:
         return {"state": "ok", "rows": []}
+    sources.sort(key=lambda source: source[0][0] if source[0][0] is not None else 0)
     orders: dict[tuple, dict] = {}
     held_btc = Decimal(str(starting_btc)) if starting_btc else None
     held_usdt = Decimal(0)
-    for index, (fill, order_id) in enumerate(zip(reading["fills"], reading["fill_orders"])):
+    for index, (fill, order_id) in enumerate(sources):
         timestamp, _market, base, quote, side, price, quantity, fee = fill
         side = (side or "").upper()
         if normalize_asset(base) != "BTC" or (quote or "").upper() not in PAR_QUOTES:
@@ -3065,6 +3127,100 @@ def read_btc_transactions(root: Path | None, settings: str, starting_btc: float 
         rows.append({**row, "price": average, "value": value})
     rows.sort(key=lambda row: row["time"], reverse=True)
     return {"state": "ok", "rows": rows}
+
+
+# An order's last status stays "created" until its completion, cancel or failure is recorded.
+BTC_OPEN_ORDER_SIDES = {"BuyOrderCreated": "BUY", "SellOrderCreated": "SELL"}
+
+
+def read_btc_open_orders(
+    root: Path | None,
+    settings: str,
+    pair: str,
+    extra_files: list[Path] | None = None,
+    since: int | None = None,
+) -> dict:
+    """BTC orders the bot's trade files still show as resting, as {"state", "rows"}.
+
+    This is what the files last recorded, not an exchange read: an order cancelled outside
+    the bot would stay in them. Each row has side, price, the amount still unfilled (both
+    Decimal, a part-filled order counting what is left) and its creation time in
+    milliseconds. extra_files are one-off runs, counted only for orders created from
+    `since`, like their fills.
+    """
+    if root is None or not settings or not pair:
+        return {"state": "unavailable", "rows": []}
+    path = sqlite_path(root, settings)
+    files = [(path, False)] if path is not None and path.is_file() else []
+    if since is not None:
+        files.extend((extra, True) for extra in extra_files or [])
+    rows = []
+    try:
+        for file, one_off_run in files:
+            connection = sqlite3.connect(file.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+            try:
+                connection.execute("PRAGMA query_only = 1")
+                marks = ",".join("?" * len(BTC_OPEN_ORDER_SIDES))
+                resting = connection.execute(
+                    'SELECT id, creation_timestamp, amount, price, last_status FROM "Order"'
+                    f" WHERE symbol = ? AND last_status IN ({marks})",
+                    (pair, *BTC_OPEN_ORDER_SIDES),
+                ).fetchall()
+                filled = dict(
+                    connection.execute("SELECT order_id, SUM(amount) FROM TradeFill GROUP BY order_id")
+                )
+            finally:
+                connection.close()
+            for order_id, created, amount, price, status in resting:
+                if one_off_run and (created is None or int(created) < since):
+                    continue
+                left = Decimal(str(amount or 0)) - Decimal(str(filled.get(order_id) or 0))
+                if left <= 0 or not price:
+                    continue
+                rows.append(
+                    {
+                        "side": BTC_OPEN_ORDER_SIDES[status],
+                        "price": Decimal(str(price)) / SCALE,
+                        "amount": left / SCALE,
+                        "time": int(created) if created is not None else None,
+                    }
+                )
+    except (OSError, sqlite3.Error, ArithmeticError) as exc:  # costs the chart's order lines, not the page
+        logger.warning("BTC open orders unavailable: %s", type(exc).__name__)
+        return {"state": "unavailable", "rows": []}
+    rows.sort(key=lambda row: (row["side"], row["price"]))
+    return {"state": "ok", "rows": rows}
+
+
+def controller_running(name: str, stem: str) -> bool | None:
+    """Whether the container's bot program runs the settings file `stem`; None when unreadable.
+
+    A stopped controller keeps its settings and state files, so those alone cannot say
+    whether it is still placing the orders they describe. The program's command line names
+    the settings file it was started with.
+    """
+    if not stem:
+        return None
+    try:
+        result = subprocess.run(
+            [DOCKER, "top", name, "-eo", "pid,cmd"],
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0 or not isinstance(result.stdout, str):
+        return None
+    lines = result.stdout.lower().splitlines()
+    engines = [line for line in lines if BOT_PROCESS.search(line)]
+    if not engines:
+        return False if any("sleep infinity" in line for line in lines) else None
+    named = re.compile(rf"(?<![\w.-]){re.escape(stem.lower())}(?:\.ya?ml)?(?![\w-])")
+    if any(named.search(line) for line in engines):
+        return True
+    # A program that names no settings file at all could still be this controller.
+    return False if any(re.search(r"\.ya?ml\b|--name\b", line) for line in engines) else None
 
 
 def read_btc_started(root: Path | None, settings: str) -> int | None:
@@ -3131,17 +3287,23 @@ def reset_btc_start_prices() -> None:
 
 
 def read_btc_bot(root: Path | None, shown_script: str) -> dict:
-    """Controller settings, state, first start and transactions for one BTC Spot Directional bot."""
+    """Controller settings, state, first start, transactions and resting orders for one BTC Spot Directional bot."""
     config = btc_controller_config(root, shown_script)
-    started = read_btc_started(root, settings_name(shown_script))
+    settings = settings_name(shown_script)
+    started = read_btc_started(root, settings)
+    one_offs = btc_one_off_files(root, config)
+    open_orders = read_btc_open_orders(
+        root, settings, (config or {}).get("trading_pair") or "", one_offs, started
+    )
     return {
         "config": config,
         "started": started,
         "start_price": btc_start_price(started),
         "state": read_btc_state(root, config),
         "transactions": read_btc_transactions(
-            root, settings_name(shown_script), (config or {}).get("starting_btc")
+            root, settings, (config or {}).get("starting_btc"), one_offs, started
         ),
+        "orders": open_orders["rows"] if open_orders["state"] == "ok" else None,
     }
 
 
@@ -4722,7 +4884,10 @@ def build_rows() -> tuple[list[dict], str]:
         if is_btc:
             legs = traded_venue(legs)
         settings = settings_name(script)
-        trading = run_trading(root, name, settings, summaries) or trading_summary(root, settings)
+        btc = read_btc_bot(root, script) if is_btc else None
+        trading = run_trading(root, name, settings, summaries) or trading_summary(
+            root, settings, btc_one_off_files(root, btc["config"]) if btc else None
+        )
         row = {
             "bot": name,
             "running": short(item.get("status")) or "unknown",
@@ -4743,8 +4908,9 @@ def build_rows() -> tuple[list[dict], str]:
             "note": note,
             "trading": trading,
         }
-        if is_btc:
-            row["btc"] = read_btc_bot(root, script)
+        if btc is not None:
+            btc["controller_running"] = controller_running(name, settings_stem(settings))
+            row["btc"] = btc
         return row
 
     workers = min(8, max(1, len(visible)))
@@ -5243,6 +5409,8 @@ h3 { margin: 0 0 7px; font: 600 11px/1.2 system-ui, sans-serif; letter-spacing: 
 .card[data-style="btc"] { --acc: #f7931a; min-height: 0; gap: 16px; padding: 18px 20px 16px; }
 .btc-halt { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 10px; background: color-mix(in srgb, var(--bad) 16%, var(--card)); border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--line)); color: var(--bad); font-size: 13px; }
 .btc-halt b { font: 700 11.5px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; }
+.btc-stopped { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 8px 12px; border-radius: 10px; background: color-mix(in srgb, var(--wait) 12%, var(--card)); border: 1px solid color-mix(in srgb, var(--wait) 45%, var(--line)); color: var(--soft); font-size: 13px; }
+.btc-stopped b { font: 700 11.5px/1.2 system-ui, sans-serif; letter-spacing: .07em; text-transform: uppercase; color: var(--wait); }
 .btc-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 14px 24px; }
 .btc-id { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .chip-real { color: var(--wait); background: var(--wait-bg); border-color: color-mix(in srgb, var(--wait) 45%, var(--line)); }
@@ -5502,8 +5670,14 @@ def btc_chart_svg(
     price: Decimal | None,
     compact: bool,
     range_label: str,
+    orders: list[dict] | None = None,
+    controller_stopped: bool = False,
 ) -> str:
-    """One daily candle chart; compact draws the phone version with fewer labels."""
+    """One daily candle chart; compact draws the phone version with fewer labels.
+
+    `orders` are the resting orders the bot's files show. A stopped controller places no
+    orders, so its settings' round levels and its saved lots are left off and only `orders` are drawn.
+    """
     if not candles:
         return ""
     if compact:
@@ -5529,14 +5703,27 @@ def btc_chart_svg(
         ratio = (moment - t0) / (t1 - t0)
         return first_center + ratio * (last_center - first_center)
 
-    round_info = btc_round_info(config, price, state)
+    round_info = None if controller_stopped else btc_round_info(config, price, state)
+    resting = [order for order in orders or [] if order.get("side") in {"BUY", "SELL"}]
+    order_sells = sorted({float(order["price"]) for order in resting if order["side"] == "SELL"})
+    order_buys = sorted({float(order["price"]) for order in resting if order["side"] == "BUY"})
+    order_amounts: dict[tuple[str, float], Decimal] = {}
+    for order in resting:
+        key = (order["side"], float(order["price"]))
+        order_amounts[key] = order_amounts.get(key, Decimal(0)) + Decimal(str(order["amount"]))
+
+    def order_title(side: str, level: float) -> str:
+        amount = order_amounts.get((side, level))
+        text = f"Resting {'sell' if side == 'SELL' else 'buy'} order at {level:,.2f}"
+        return text if amount is None else f"{text} · {amount:.8f} BTC left"
     overlay_prices = [c["high"] for c in candles] + [c["low"] for c in candles]
+    overlay_prices.extend(order_sells + order_buys)
     if round_info and round_info["enabled"]:
         overlay_prices.extend(round_info["sells"])
         if round_info["buy_back"] is not None:
             overlay_prices.append(round_info["buy_back"])
         overlay_prices.append(round_info["level"])
-    lots = (state or {}).get("lots") or []
+    lots = [] if controller_stopped else (state or {}).get("lots") or []
     open_buy_prices: list[float] = []
     for lot in lots:
         try:
@@ -5546,6 +5733,9 @@ def btc_chart_svg(
         if math.isfinite(buy_px) and buy_px > 0 and buy_px not in open_buy_prices:
             open_buy_prices.append(buy_px)
             overlay_prices.append(buy_px)
+    for buy_px in order_buys:
+        if buy_px not in open_buy_prices:
+            open_buy_prices.append(buy_px)
     trades = (state or {}).get("trades") or []
     visible_trades: list[tuple[dict, int | None, float | None, int | None, float | None]] = []
     for trade in trades:
@@ -5624,51 +5814,70 @@ def btc_chart_svg(
             f'<text x="{label_x:.1f}" y="{height - 7:.1f}" class="ax" text-anchor="{anchor}">{label}</text>'
         )
 
-    if round_info and round_info["enabled"] and round_info["sells"]:
-        sells = round_info["sells"]
+    # Level labels are drawn after the candles so a candle never covers a price.
+    level_labels: list[str] = []
+
+    def sell_band(sells: list[float], titled: bool) -> None:
         band_top = y_for(max(sells))
         band_bottom = y_for(min(sells))
+        title = (
+            "<title>" + html.escape(" · ".join(order_title("SELL", level) for level in sells)) + "</title>"
+            if titled
+            else ""
+        )
         out.append(
             f'<rect x="{pad_left:.1f}" y="{band_top - 2:.1f}" width="{plot_w:.1f}" '
-            f'height="{max(2.0, band_bottom - band_top + 4):.1f}" class="sell-band"/>'
+            f'height="{max(2.0, band_bottom - band_top + 4):.1f}" class="sell-band">{title}</rect>'
         )
         label = (
             f"Sells {min(sells):,.0f}\u2013{max(sells):,.0f}"
             if compact
             else f"Sell orders {min(sells):,.0f} \u2013 {max(sells):,.0f}"
         )
-        out.append(
+        level_labels.append(
             f'<text x="{pad_left + 6:.1f}" y="{max(pad_top + 11, band_top - 5):.1f}" class="lvl sell-t">'
             f"{html.escape(label)}</text>"
         )
+
+    plan_buy_back = round_info["buy_back"] if round_info and round_info["enabled"] else None
+    if round_info and round_info["enabled"] and round_info["sells"]:
+        if not order_sells:
+            sell_band(round_info["sells"], False)
         out.append(
             f'<line x1="{pad_left:.1f}" x2="{pad_left + plot_w:.1f}" y1="{y_for(round_info["level"]):.1f}" '
             f'y2="{y_for(round_info["level"]):.1f}" class="whole"/>'
         )
-        if round_info["buy_back"] is not None:
-            buy_y = y_for(round_info["buy_back"])
+        if plan_buy_back is not None and not any(
+            abs(round(level, 2) - round(plan_buy_back, 2)) < 0.01 for level in order_buys
+        ):
+            buy_y = y_for(plan_buy_back)
             out.append(
                 f'<line x1="{pad_left:.1f}" x2="{pad_left + plot_w:.1f}" y1="{buy_y:.1f}" '
                 f'y2="{buy_y:.1f}" class="buyback"/>'
-                f'<text x="{pad_left + 6:.1f}" y="{min(pad_top + plot_h - 3, buy_y + 13):.1f}" class="lvl buy-t">'
-                f'Buy back {round_info["buy_back"]:,.0f}</text>'
             )
-    open_labels: list[str] = []
+            level_labels.append(
+                f'<text x="{pad_left + 6:.1f}" y="{min(pad_top + plot_h - 3, buy_y + 13):.1f}" class="lvl buy-t">'
+                f"Buy back {plan_buy_back:,.0f}</text>"
+            )
+    if order_sells:
+        sell_band(order_sells, True)
     for buy_px in open_buy_prices:
         rounded_buy = round(buy_px, 2)
-        if round_info and round_info["enabled"] and round_info["buy_back"] is not None:
-            if abs(rounded_buy - round(round_info["buy_back"], 2)) < 0.01:
+        if plan_buy_back is not None and buy_px not in order_buys:
+            if abs(rounded_buy - round(plan_buy_back, 2)) < 0.01:
                 continue
         line_y = y_for(buy_px)
+        title = (
+            f"<title>{html.escape(order_title('BUY', buy_px))}</title>" if buy_px in order_buys else ""
+        )
         out.append(
             f'<line x1="{pad_left:.1f}" x2="{pad_left + plot_w:.1f}" y1="{line_y:.1f}" '
-            f'y2="{line_y:.1f}" class="buyback open-buy"/>'
+            f'y2="{line_y:.1f}" class="buyback open-buy">{title}</line>'
         )
-        open_labels.append(
+        level_labels.append(
             f'<text x="{pad_left + 6:.1f}" y="{min(pad_top + plot_h - 2, line_y - 4):.1f}" class="lvl buy-t">'
             f"Open buy {buy_px:,.0f}</text>"
         )
-    out.extend(open_labels)
 
     body_width = max(1.2, slot * 0.62)
     for candle in candles:
@@ -5692,6 +5901,8 @@ def btc_chart_svg(
             f'<rect x="{cx - body_width / 2:.1f}" y="{top:.1f}" width="{body_width:.1f}" '
             f'height="{max(1.2, bottom - top):.1f}" class="body {tone}"/></g>'
         )
+
+    out.extend(level_labels)
 
     for trade, sold_ts, sell_px, back_ts, buy_px in visible_trades:
         if sold_ts is not None and sell_px is not None:
@@ -5885,10 +6096,19 @@ def btc_bot_card(row: dict) -> str:
     candles = [c for c in candles if isinstance(c, dict)] if isinstance(candles, list) else []
     latest = candles[-1] if candles else None
     price = btc_market_price(row)
+    orders = btc.get("orders") if isinstance(btc.get("orders"), list) else None
+    # None (unreadable) never reads as stopped: the settings' levels then stay on the chart.
+    stopped = btc.get("controller_running") is False
 
     parts = [
         f'<article class="card btc-card" data-style="btc">',
     ]
+    if stopped:
+        parts.append(
+            '<div class="btc-stopped" role="status"><b>Controller stopped</b>'
+            "<span>It places no orders and runs no loss stop; a bot program shown as running is "
+            "not the controller. The chart shows the orders the bot's files list as still open.</span></div>"
+        )
     if state and state.get("halted"):
         reason = html.escape(str(state.get("halt_reason") or "").strip())
         parts.append(
@@ -5975,8 +6195,8 @@ def btc_bot_card(row: dict) -> str:
             range_buttons.append(
                 f'<button type="button" data-range="{key}" aria-pressed="{pressed}">{label}</button>'
             )
-            wide_svg = btc_chart_svg(subset, config, state, price, False, label)
-            narrow_svg = btc_chart_svg(subset, config, state, price, True, label)
+            wide_svg = btc_chart_svg(subset, config, state, price, False, label, orders, stopped)
+            narrow_svg = btc_chart_svg(subset, config, state, price, True, label, orders, stopped)
             hidden = "" if active else " hidden"
             range_panels.append(
                 f'<div class="btc-range-panel" data-range="{key}"{hidden}>'
@@ -5996,9 +6216,13 @@ def btc_bot_card(row: dict) -> str:
             f'<div class="btc-charts">{"".join(range_panels)}</div>'
             '<p class="chart-legend">'
             '<span><i class="k-sell"></i>Resting sell orders</span>'
-            '<span><i class="k-buy"></i>Buy-back price</span>'
-            '<span><i class="k-whole"></i>Next whole 10,000</span>'
-            '<span><i class="k-mark">\u25bc\u25b2</i>Bot sells and buys appear here</span></p>'
+            + (
+                '<span><i class="k-buy"></i>Resting buy orders</span>'
+                if stopped
+                else '<span><i class="k-buy"></i>Buy-back price</span>'
+                '<span><i class="k-whole"></i>Next whole 10,000</span>'
+            )
+            + '<span><i class="k-mark">\u25bc\u25b2</i>Bot sells and buys appear here</span></p>'
         )
         chart_top = '<div class="chart-top"><h3>BTC-USDT &middot; Daily</h3>'
         chart_panel = (
@@ -6128,7 +6352,10 @@ def btc_bot_card(row: dict) -> str:
 
     round_cell = "&mdash;"
     round_sub = "State unavailable right now"
-    if state is None:
+    if stopped:
+        round_cell = "Stopped"
+        round_sub = "No round-mode orders are placed while the controller is stopped"
+    elif state is None:
         round_sub = "State file not read"
     elif config is None:
         round_cell = "Not read"
@@ -6158,7 +6385,10 @@ def btc_bot_card(row: dict) -> str:
                 else f"Exits above {round_info['out_above']:,.0f}"
             )
 
-    if state is None:
+    if stopped:
+        sold_cell = "Not tracked"
+        sold_sub = "The controller is stopped, so its saved slices are not in force"
+    elif state is None:
         sold_cell = "&mdash;"
         sold_sub = "State file not read"
     else:
@@ -6171,7 +6401,11 @@ def btc_bot_card(row: dict) -> str:
         else:
             sold_sub = "Controller settings unavailable"
 
-    if state is None:
+    if stopped:
+        loss_cell = "Off"
+        loss_sub = "The controller is stopped, so no bot-managed loss stop is running"
+        loss_meter = 0.0
+    elif state is None:
         loss_cell = "&mdash;"
         loss_sub = "State file not read"
         loss_meter = 0.0
