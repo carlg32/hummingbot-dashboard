@@ -225,10 +225,12 @@ STRATEGY_LAB_PILOTS = (
     {"slug": "obv-led-macd-cross", "name": "OBV-Led MACD Cross (variant)", "pair": "SOL-USDT"},
 )
 # A pilot's runner (run_dry.py) writes state.json, events.jsonl and trades.jsonl under its
-# STATE_ROOT, /home/hummingbot/data/dry_run, in <slug>/v1. Its staged code sits under
-# DRY_RUN_ROOT, where the old strategies keep their records, so both folders are tried in this
-# order and the first with a state.json is the run. Neither has been seen live yet; the first
-# started pilot settles which one holds the records.
+# STATE_ROOT, /home/hummingbot/data/dry_run, in <slug>/v1: state.json and events.jsonl were seen
+# there live with Apex 941 Failed Breakdown on Dec 31, 2026. Its staged code sits under
+# DRY_RUN_ROOT, where the old strategies keep their records, but for a pilot that folder holds
+# only code. Both folders are still tried in this order and the first with a state.json is the
+# run, so a pilot staged some other way is found at the cost of one more pull while it has not
+# started.
 DRY_RUN_PILOT_STATE = "/home/hummingbot/data/dry_run/{slug}/v1"
 DRY_RUN_PILOT_PROCESS = "run_dry.py"
 
@@ -10556,12 +10558,15 @@ def dry_run_chart_svg(
     range_label: str,
     pair: str = DRY_RUN_PAIR,
     frame: str | None = None,
+    marks: list[dict] | None = None,
 ) -> str:
     """Candles of the run's pair with the paper entry, if any; the same drawing as the BTC card's.
 
     With no frame the candles are daily, as the Scanner tab draws them. A frame (1h, 4h or 1d)
     names the timeframe in the drawing's label, puts a 1H or 4H candle's Manila time on the axis
-    and the candle tooltips, and sets the candle length the entry marker snaps to.
+    and the candle tooltips, and sets the candle length the entry marker snaps to. `marks` are a
+    run's closed trades' fills, each {"ms", "price", "buy", "label"}: a triangle on the candle that
+    holds it, up for a paper buy and down for a paper sell, as the BTC card marks its own fills.
     """
     if not candles:
         return ""
@@ -10589,6 +10594,7 @@ def dry_run_chart_svg(
     last_center = pad_left + plot_w - (slot / 2 if count > 1 else plot_w / 2)
     t0 = candles[0]["ts"]
     t1 = candles[-1]["ts"]
+    window_ms = interval_ms or 86_400_000
 
     def x_for_time(moment: int) -> float:
         if count <= 1 or t1 <= t0:
@@ -10600,6 +10606,11 @@ def dry_run_chart_svg(
     entry_price = float(entry["price"]) if entry else None
     if entry_price is not None:
         prices.append(entry_price)
+    shown_marks = [
+        mark for mark in marks or ()
+        if mark.get("ms") is not None and t0 <= mark["ms"] <= t1 + window_ms
+    ]
+    prices.extend(float(mark["price"]) for mark in shown_marks)
     low = min(prices)
     high = max(prices)
     span = high - low or max(high * 0.1, 1.0)
@@ -10682,15 +10693,12 @@ def dry_run_chart_svg(
             f'height="{max(1.2, bottom - top):.1f}" class="body {tone}"/></g>'
         )
 
-    window_ms = interval_ms or 86_400_000
-    if entry_price is not None and entry.get("ms") is not None and t0 <= entry["ms"] <= t1 + window_ms:
-        buy = entry["side"] != "SELL"
+    def marker(moment: int, level: float, buy: bool, label: str) -> None:
         # Candles sit at their open time, so a framed chart puts the marker on the candle that
-        # holds the entry instead of between it and the next one.
-        entry_at = entry["ms"] - entry["ms"] % interval_ms if interval_ms else entry["ms"]
-        mx = min(pad_left + plot_w, max(pad_left, x_for_time(entry_at)))
-        my = y_for(entry_price)
-        label = f"Paper {'buy' if buy else 'sell'} at {run_price(entry_price)}, {manila_time(entry['ms'])}"
+        # holds the fill instead of between it and the next one.
+        at = moment - moment % interval_ms if interval_ms else moment
+        mx = min(pad_left + plot_w, max(pad_left, x_for_time(at)))
+        my = y_for(level)
         if buy:
             points = f"{mx:.1f},{my - 5:.1f} {mx - 4.5:.1f},{my + 4:.1f} {mx + 4.5:.1f},{my + 4:.1f}"
         else:
@@ -10698,6 +10706,15 @@ def dry_run_chart_svg(
         out.append(
             f'<polygon points="{points}" class="mark {"mark-buy" if buy else "mark-sell"}">'
             f"<title>{html.escape(label)}</title></polygon>"
+        )
+
+    for mark in shown_marks:
+        marker(mark["ms"], float(mark["price"]), mark["buy"], mark["label"])
+    if entry_price is not None and entry.get("ms") is not None and t0 <= entry["ms"] <= t1 + window_ms:
+        buy = entry["side"] != "SELL"
+        marker(
+            entry["ms"], entry_price, buy,
+            f"Paper {'buy' if buy else 'sell'} at {run_price(entry_price)}, {manila_time(entry['ms'])}",
         )
 
     if price is not None:
@@ -10763,12 +10780,15 @@ def dry_run_event_summary(events: list[dict]) -> tuple[str, str]:
 PAPER_OPEN_NOTE = (
     "Unrealised is before fees and funding: the price move since entry at the latest daily candle close."
 )
-PAPER_CLOSED_NOTE = (
-    '<p class="sc-note">Paper trades, simulated by the dry run; no real order reached an exchange. '
+PAPER_CLOSED_TEXT = (
+    "Paper trades, simulated by the dry run; no real order reached an exchange. "
     "Fee is the trade&#x27;s whole fees, entry and exit together. The run records funding separately "
     "from fees, and Result is the net P&amp;L after fees and funding, as it books the trade when it "
-    "closes. Total value is the paper balance after the close. Prices are in USDT.</p>"
+    "closes. Total value is the paper balance after the close. Prices are in USDT."
 )
+PAPER_CLOSED_NOTE = f'<p class="sc-note">{PAPER_CLOSED_TEXT}</p>'
+
+
 def dry_run_feed_rows(feed: dict | None) -> list[dict]:
     """The readable feed rows scoped to one follower run; none when the feed is absent."""
     if not isinstance(feed, dict) or feed.get("file") != "ok":
@@ -10993,87 +11013,19 @@ def dry_run_result(paper: dict) -> dict:
     }
 
 
-def dry_run_card(
-    run: dict, entry: dict, market: dict, now_ms: int | None = None,
-) -> str:
-    """Full-width card for one paper run, in the BTC Spot Directional card's layout.
+def dry_run_side_tiles(paper: dict, price: Decimal | None, coin: str | None) -> str:
+    """The Start capital, P&L and Position tiles of one paper run, from its own records.
 
-    market is the candles of the pair dry_run_card_pair finds in the run's records. The Paper run
-    figures block comes first and reads dry_run_tile, the same helper as the home row, so both
-    show the same labels, values and rounding.
+    The strategy tabs' Paper run card and a Strategy Lab pilot's page both draw them, so a run's
+    figures read the same wherever it is shown. price is the market price the open position is
+    marked at, None when it is not known.
     """
-    candles = market.get("candles") if market.get("state") == "ok" else []
-    candles = [c for c in candles if isinstance(c, dict)] if isinstance(candles, list) else []
-    latest = candles[-1] if candles else None
-    price = dry_run_decimal(latest.get("close")) if latest else None
-    if price is not None and price <= 0:
-        price = None
-
-    paper = entry.get("paper") if isinstance(entry.get("paper"), dict) else {"read": False}
     started = paper.get("started") is not False
     read = started and paper.get("read") is True
     state = paper.get("state") if read else None
     position = dry_run_open_position(state)
     executor = state.get("executor") if state else None
     trades = paper.get("trades") if read and isinstance(paper.get("trades"), dict) else None
-    pair = dry_run_card_pair(run, paper)
-    coin = pair.split("-")[0] if pair else None
-    version = run.get("version")
-    if pair is None:
-        candles, latest, price = [], None, None
-    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
-    tile = dry_run_tile(run, entry, now_ms, price if pair is not None else None)
-
-    pill_class, pill_text = DRY_RUN_BOT_PILLS.get(entry.get("bot"), ("other", BOT_STATE_UNKNOWN))
-    container_state_now = entry.get("container_state") or {"status": "unknown"}
-    if run.get("standalone"):
-        # The pilot's own state word, the one its Dashboard row shows; it has no container.
-        tags = (
-            f'<span class="pill {tile["state_class"]} dry-state">{html.escape(tile["state"])}</span>'
-            '<span class="chip chip-paper">Paper</span>'
-        )
-    elif version is None and not started:
-        tags = '<span class="pill other dry-state">Not started</span><span class="chip chip-paper">Paper</span>'
-    else:
-        if isinstance(container_state_now, dict) and container_state_now.get("status") == "missing":
-            badge = '<span class="ctr-state wait">No container yet</span>'
-        else:
-            badge = container_badge({"container_state": container_state_now})
-        tags = (
-            f'{badge}<span class="pill {pill_class}">{html.escape(pill_text)}</span>'
-            '<span class="chip chip-paper">Paper</span>'
-        )
-    if version:
-        tags += f'<span class="chip">Run {html.escape(version)}</span>'
-
-    later = f' data-version="{html.escape(version)}"' if version and version != "v1" else ""
-    parts = [
-        f'<article class="card btc-card dry-card" data-style="dry" data-run="{html.escape(run["slug"])}"{later}>'
-    ]
-    if not started:
-        parts.append(f'<div class="dry-note" role="status">{DRY_RUN_NOT_STARTED}</div>')
-    elif not read:
-        parts.append(f'<div class="dry-note" role="status">{DRY_RUN_NOT_READ}</div>')
-    parts.append(
-        '<header class="btc-head"><div class="btc-id">'
-        f'<h2>Paper run &middot; {html.escape(run["name"])}</h2>'
-        f'<div class="tags">{tags}</div>'
-        f'<div class="btc-venue"><b>{html.escape(DRY_RUN_VENUE)}</b>'
-        f'<span class="pair">{html.escape(pair or DRY_RUN_NO_COIN)}</span></div>'
-        "</div>" + dry_run_price_block(latest, price, coin) + "</header>"
-    )
-    figures = dry_run_figures(tile)
-    parts.append(
-        '<section class="sc-part dry-figs" aria-label="Paper run figures">'
-        f'<div class="sc-top"><h3>Paper run figures &middot; {html.escape(run["name"])}</h3></div>'
-        '<dl class="sc-stats sc-own">'
-        + "".join(
-            f'<div><dt>{label_}</dt><dd>{value}</dd><p class="sc-sub">{html.escape(sub)}</p></div>'
-            for label_, value, sub in figures
-        )
-        + "</dl></section>"
-    )
-
     if not started:
         missing = DRY_RUN_NOT_STARTED
     elif not read:
@@ -11158,18 +11110,90 @@ def dry_run_card(
             last_close = trades["last_exit"]
         if last_close is not None:
             pos_html.append(f'<p class="t-sub">Last paper trade closed at {run_price(last_close)}</p>')
-
-    parts.append('<div class="btc-main dry-main"><aside class="btc-side">')
-    parts.append(
+    return (
         '<section class="tile tile-start" aria-label="Start capital">'
         f'<h3>Start capital</h3><p class="t-big">{start_value}</p>'
         f'<p class="t-sub">{html.escape(start_note)}</p></section>'
-    )
-    parts.append(f'<section class="tile tile-pnl" aria-label="P&amp;L"><h3>P&amp;L</h3>{"".join(pnl_html)}</section>')
-    parts.append(
+        f'<section class="tile tile-pnl" aria-label="P&amp;L"><h3>P&amp;L</h3>{"".join(pnl_html)}</section>'
         '<section class="tile tile-pos" aria-label="Position"><h3>Position &middot; paper</h3>'
         f'{"".join(pos_html)}</section>'
     )
+
+
+def dry_run_card(
+    run: dict, entry: dict, market: dict, now_ms: int | None = None,
+) -> str:
+    """Full-width card for one paper run, in the BTC Spot Directional card's layout.
+
+    market is the candles of the pair dry_run_card_pair finds in the run's records. The Paper run
+    figures block comes first and reads dry_run_tile, the same helper as the home row, so both
+    show the same labels, values and rounding.
+    """
+    candles = market.get("candles") if market.get("state") == "ok" else []
+    candles = [c for c in candles if isinstance(c, dict)] if isinstance(candles, list) else []
+    latest = candles[-1] if candles else None
+    price = dry_run_decimal(latest.get("close")) if latest else None
+    if price is not None and price <= 0:
+        price = None
+
+    paper = entry.get("paper") if isinstance(entry.get("paper"), dict) else {"read": False}
+    started = paper.get("started") is not False
+    read = started and paper.get("read") is True
+    state = paper.get("state") if read else None
+    pair = dry_run_card_pair(run, paper)
+    coin = pair.split("-")[0] if pair else None
+    version = run.get("version")
+    if pair is None:
+        candles, latest, price = [], None, None
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    tile = dry_run_tile(run, entry, now_ms, price if pair is not None else None)
+
+    pill_class, pill_text = DRY_RUN_BOT_PILLS.get(entry.get("bot"), ("other", BOT_STATE_UNKNOWN))
+    container_state_now = entry.get("container_state") or {"status": "unknown"}
+    if version is None and not started:
+        tags = '<span class="pill other dry-state">Not started</span><span class="chip chip-paper">Paper</span>'
+    else:
+        if isinstance(container_state_now, dict) and container_state_now.get("status") == "missing":
+            badge = '<span class="ctr-state wait">No container yet</span>'
+        else:
+            badge = container_badge({"container_state": container_state_now})
+        tags = (
+            f'{badge}<span class="pill {pill_class}">{html.escape(pill_text)}</span>'
+            '<span class="chip chip-paper">Paper</span>'
+        )
+    if version:
+        tags += f'<span class="chip">Run {html.escape(version)}</span>'
+
+    later = f' data-version="{html.escape(version)}"' if version and version != "v1" else ""
+    parts = [
+        f'<article class="card btc-card dry-card" data-style="dry" data-run="{html.escape(run["slug"])}"{later}>'
+    ]
+    if not started:
+        parts.append(f'<div class="dry-note" role="status">{DRY_RUN_NOT_STARTED}</div>')
+    elif not read:
+        parts.append(f'<div class="dry-note" role="status">{DRY_RUN_NOT_READ}</div>')
+    parts.append(
+        '<header class="btc-head"><div class="btc-id">'
+        f'<h2>Paper run &middot; {html.escape(run["name"])}</h2>'
+        f'<div class="tags">{tags}</div>'
+        f'<div class="btc-venue"><b>{html.escape(DRY_RUN_VENUE)}</b>'
+        f'<span class="pair">{html.escape(pair or DRY_RUN_NO_COIN)}</span></div>'
+        "</div>" + dry_run_price_block(latest, price, coin) + "</header>"
+    )
+    figures = dry_run_figures(tile)
+    parts.append(
+        '<section class="sc-part dry-figs" aria-label="Paper run figures">'
+        f'<div class="sc-top"><h3>Paper run figures &middot; {html.escape(run["name"])}</h3></div>'
+        '<dl class="sc-stats sc-own">'
+        + "".join(
+            f'<div><dt>{label_}</dt><dd>{value}</dd><p class="sc-sub">{html.escape(sub)}</p></div>'
+            for label_, value, sub in figures
+        )
+        + "</dl></section>"
+    )
+
+    parts.append('<div class="btc-main dry-main"><aside class="btc-side">')
+    parts.append(dry_run_side_tiles(paper, price if pair is not None else None, coin))
     parts.append("</aside></div>")
 
     read_ms = entry.get("read_ms")
@@ -11211,7 +11235,7 @@ def dry_run_card(
             "</section>"
         )
 
-    if version and not run.get("standalone"):
+    if version:
         parts.append('<footer class="foot btc-foot">')
         if run.get("script"):
             parts.append(
@@ -11326,18 +11350,339 @@ DRY_RUN_CSS = """
 .dry-config { font-size: 13px; color: var(--muted); }
 .dry-main { grid-template-columns: minmax(0, 1fr); }
 .dry-main .btc-side { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.btc-status .st-v b { font-weight: 650; }
+.btc-status .st-v b.pos, .btc-tx td.pos { color: var(--ok); }
+.btc-status .st-v b.neg, .btc-tx td.neg { color: var(--bad); }
+.btc-tx .tx-pct { margin-left: 4px; font-size: 11.5px; color: var(--muted); }
+.btc-tx td.tx-why { white-space: normal; color: var(--soft); }
 @media (max-width: 900px) {
   .dry-main .btc-side { grid-template-columns: 1fr 1fr; }
-  .dry-main .btc-side .tile-pos { grid-column: 1 / -1; }
+  .btc-side .tile-pos { grid-column: 1 / -1; }
   .dry-status { grid-template-columns: 1fr; }
 }
+@media (max-width: 520px) {
+  .btc-tx .tx-size { display: none; }
+  .dry-card .btc-tx th, .dry-card .btc-tx td { padding-left: 6px; }
+  .dry-card .btc-tx th:first-child, .dry-card .btc-tx td:first-child { padding-left: 0; }
+  .btc-tx .tx-pct { display: block; margin-left: 0; }
+}
 """
+
+
+# A pilot's chart marks the fills of this many of its newest closed trades, the same count its
+# Closed trades table shows, so a long run does not draw every fill on every range's chart.
+PILOT_MARKS_SHOWN = SCANNER_CLOSED_SHOWN
+
+
+def pilot_chart_marks(paper: dict, pair: str | None) -> list[dict]:
+    """A pilot's closed paper trades as chart marks: each trade's entry fill and its exit fill.
+
+    A long (BUY) opens with a paper buy and closes with a paper sell; a short is the other way
+    round. A fill with no time or price is left off, and so is a trade on another pair.
+    """
+    trades = paper.get("trades") if isinstance(paper.get("trades"), dict) else {}
+    rows = [row for row in trades.get("rows") or () if not row.get("pair") or row["pair"] == pair]
+    marks = []
+    for row in rows[-PILOT_MARKS_SHOWN:]:
+        if row["side"] not in {"BUY", "SELL"}:
+            continue
+        long = row["side"] == "BUY"
+        fills = (
+            (row["entry_ms"], row["entry_price"], long, "opens a long" if long else "opens a short"),
+            (row["exit_ms"], row["exit_price"], not long, "closes the long" if long else "closes the short"),
+        )
+        for moment, level, buy, what in fills:
+            if moment is None or level is None:
+                continue
+            word = "buy" if buy else "sell"
+            marks.append({
+                "ms": moment,
+                "price": level,
+                "buy": buy,
+                "label": f"Paper {word} at {run_price(level)} · {what} · {manila_time(moment)}",
+            })
+    return marks
+
+
+def pilot_chart_panel(
+    pair: str | None, market: dict, price: Decimal | None, position: dict | None, marks: list[dict],
+) -> str:
+    """The pilot page's daily chart of its own pair: the BTC card's panel, with the open paper
+    entry drawn as a dashed line and the closed trades' fills as triangles.
+
+    Candles are the snapshot's own cached daily candles, so the panel fetches nothing; each range
+    is drawn here and the page script only shows the one chosen.
+    """
+    title = html.escape(pair or DRY_RUN_NO_COIN)
+    label = f"{title} daily chart"
+    candles = market.get("candles") if market.get("state") == "ok" else []
+    candles = [c for c in candles if isinstance(c, dict)] if isinstance(candles, list) else []
+    if not candles or not pair:
+        return (
+            f'<section class="btc-chart-panel" aria-label="{label}">'
+            f'<div class="chart-top"><h3>{title} &middot; Daily</h3></div>'
+            '<div class="btc-chart-empty">Chart unavailable right now</div></section>'
+        )
+    entry = None
+    if position and position["entry_price"] is not None:
+        entry = {"price": position["entry_price"], "side": position["side"], "ms": position["entry_ms"]}
+    buttons, panels = [], []
+    for key, range_label, days in BTC_RANGES:
+        subset = candles[-days:]
+        active = key == "30d"
+        buttons.append(
+            f'<button type="button" data-range="{key}" aria-pressed="{"true" if active else "false"}">'
+            f"{range_label}</button>"
+        )
+        wide = dry_run_chart_svg(subset, entry, price, False, range_label, pair, "1d", marks)
+        narrow = dry_run_chart_svg(subset, entry, price, True, range_label, pair, "1d", marks)
+        panels.append(
+            f'<div class="btc-range-panel" data-range="{key}"{"" if active else " hidden"}>{wide}{narrow}</div>'
+        )
+    pivot = candles[-1]
+    pivot_day = datetime.fromtimestamp(pivot["ts"] / 1000, tz=timezone.utc)
+    readout = (
+        f'<p class="readout"><span class="ro-d">{MONTHS[pivot_day.month - 1]} {pivot_day.day}</span>'
+        f' O <b>{chart_price(pivot["open"])}</b> H <b>{chart_price(pivot["high"])}</b>'
+        f' L <b>{chart_price(pivot["low"])}</b> C <b>{chart_price(pivot["close"])}</b></p>'
+    )
+    open_key = ""
+    if entry:
+        tone = " dn" if entry["side"] == "SELL" else ""
+        open_key = f'<span><i class="k-entry{tone}"></i>Open paper entry</span>'
+    return (
+        f'<section class="btc-chart-panel" aria-label="{label}">'
+        f'<div class="chart-top"><h3>{title} &middot; Daily</h3>'
+        f'<div class="range" role="group" aria-label="Chart range">{"".join(buttons)}</div></div>'
+        f"{readout}"
+        f'<div class="btc-charts">{"".join(panels)}</div>'
+        f'<p class="chart-legend">{open_key}'
+        '<span><i class="k-mark">▼▲</i>Paper sells and buys appear here</span></p></section>'
+    )
+
+
+def pilot_status_strip(tile: dict, paper: dict, now_ms: int) -> str:
+    """The pilot page's four-stat strip: paper balance, open position, closed trades, and the
+    run's events and deadline. The first three are dry_run_figures' own values, so they read the
+    same as the Dashboard row and the strategy tabs."""
+    figures = {label: (value, sub) for label, value, sub in dry_run_figures(tile)}
+    started = paper.get("started") is not False
+    read = started and paper.get("read") is True
+    ends_sub = ""
+    if not started:
+        events_value, events_sub = "&mdash;", "Not started"
+    elif not read:
+        events_value, events_sub = "&mdash;", "Dry-run file not read"
+    else:
+        events = paper.get("events")
+        if events is None:
+            events_value, events_sub = "&mdash;", "Events file not read"
+        else:
+            events_value, events_sub = dry_run_event_summary(events)
+            events_value = html.escape(events_value)
+        deadline_ms = paper["state"].get("deadline_ms")
+        if deadline_ms is None:
+            ends_sub = "Deadline not in the dry-run file"
+        else:
+            left = dry_run_time_left(deadline_ms, now_ms)
+            ends_sub = f"Ends {manila_time(deadline_ms)}" + (f" · {left}" if left else "")
+    stats = [
+        ("Paper balance", *figures["Paper balance"]),
+        ("Open position", *figures["Open position"]),
+        ("Closed trades", *figures["Closed trades"]),
+    ]
+    cells = "".join(
+        f'<div class="st"><h3>{label}</h3><p class="st-v">{value}</p><p class="st-s">{html.escape(sub)}</p></div>'
+        for label, value, sub in stats
+    )
+    ends_line = f'<p class="st-s">{html.escape(ends_sub)}</p>' if ends_sub else ""
+    return (
+        '<section class="btc-status" aria-label="Paper run">'
+        f"{cells}"
+        '<div class="st"><h3>Events &middot; deadline</h3>'
+        f'<p class="st-v">{events_value}</p><p class="st-s">{html.escape(events_sub)}</p>{ends_line}</div>'
+        "</section>"
+    )
+
+
+def pilot_tx_panel(heading: str, label: str, note: str, body: str) -> str:
+    """One trades panel in the BTC card's Transactions style: a title with its count, then a
+    table or one plain line."""
+    note_html = f'<p class="tx-note">{note}</p>' if note else ""
+    return (
+        f'<section class="btc-tx" aria-label="{label}">'
+        f'<div class="tx-top"><h3>{heading}</h3>{note_html}</div>{body}</section>'
+    )
+
+
+def pilot_trade_panels(
+    paper: dict, state: dict | None, pair: str | None, price: Decimal | None, read_ms: int | None, now_ms: int,
+) -> str:
+    """The pilot's open and closed paper trades, each a table in the Transactions style.
+
+    Both come from the pilot's own files and pair alone: one open position at most, and the rows
+    of its own trades.jsonl, newest close first. A pilot that has not started, a file that was
+    not read and an empty table each say so in a plain line, never a zero.
+    """
+    dash = "&mdash;"
+    started = paper.get("started") is not False
+    read = started and paper.get("read") is True
+    open_label, closed_label = "Paper run open trades", "Paper run closed trades"
+
+    def plain(heading: str, label: str, line: str) -> str:
+        return pilot_tx_panel(heading, label, "", f'<p class="tx-empty">{line}</p>')
+
+    if not started or not read:
+        line = DRY_RUN_NOT_STARTED if not started else DRY_RUN_NOT_READ
+        return plain("Open trades", open_label, line) + plain("Closed trades", closed_label, line)
+
+    def side_cell(side: str) -> str:
+        if side not in {"BUY", "SELL"}:
+            return f"<td>{dash}</td>"
+        word, tone = ("Long", "buy") if side == "BUY" else ("Short", "sell")
+        return f'<td><span class="tx-side {tone}">{word}</span></td>'
+
+    def when_cell(moment: int | None) -> str:
+        return f'<td class="tx-time">{tx_time(moment) if moment is not None else dash}</td>'
+
+    def number(value: Decimal | None, text) -> str:
+        return text(value) if value is not None else dash
+
+    opened = dry_run_open_trades(state, pair, price, read_ms, now_ms)
+    if not opened:
+        open_panel = plain("Open trades", open_label, "No open trades")
+    else:
+        lines = []
+        for trade in opened:
+            if trade["unrealised"] is None:
+                unrealised = f'<td class="num">{dash}</td>'
+            else:
+                unrealised = (
+                    f'<td class="num {scanner_tone(trade["unrealised"])}">'
+                    f'{btc_usd(trade["unrealised"], signed=True)} '
+                    f'<span class="tx-pct">{btc_signed_pct(trade["pct"])}</span></td>'
+                )
+            stop = number(trade["stop"], scanner_price)
+            if trade["stop"] is not None and trade["at_entry"]:
+                stop += ' <span class="tx-pct">at entry</span>'
+            lines.append(
+                "<tr>" + when_cell(trade["opened_ms"]) + side_cell(trade["side"])
+                + f'<td class="num tx-size">{number(trade["size"], btc_usd)}</td>'
+                f'<td class="num">{number(trade["entry"], scanner_price)}</td>'
+                f'<td class="num">{number(trade["price"], scanner_price)}</td>'
+                + unrealised + f'<td class="num">{stop}</td></tr>'
+            )
+        body = (
+            '<table><thead><tr><th scope="col">Opened</th><th scope="col">Side</th>'
+            '<th scope="col" class="num tx-size">Size</th><th scope="col" class="num">Entry price</th>'
+            '<th scope="col" class="num">Price now</th><th scope="col" class="num">Unrealised</th>'
+            '<th scope="col" class="num">Stop-loss</th></tr></thead>'
+            f'<tbody>{"".join(lines)}</tbody></table>'
+            f'<p class="tx-note tx-help">{PAPER_OPEN_NOTE} Prices are in USDT.</p>'
+        )
+        open_panel = pilot_tx_panel("Open trades", open_label, f"{len(opened)} open &middot; Manila time", body)
+
+    rows = dry_run_closed_rows(paper, pair)
+    if rows is None:
+        return open_panel + plain("Closed trades", closed_label, "Paper trades unavailable right now")
+    if not rows:
+        return open_panel + plain("Closed trades", closed_label, "No closed trades yet")
+    lines = []
+    for row in rows[:SCANNER_CLOSED_SHOWN]:
+        if row["net"] is None:
+            result = f'<td class="num">{dash}</td>'
+        else:
+            result = f'<td class="num {scanner_tone(row["net"])}">{btc_usd(row["net"], signed=True)}</td>'
+        reason = scanner_close_reason(row["reason"]) if row.get("reason") else ""
+        lines.append(
+            "<tr>" + when_cell(row["closed_ms"]) + side_cell(row["side"])
+            + f'<td class="num">{number(row["entry"], scanner_price)}</td>'
+            f'<td class="num">{number(row["exit"], scanner_price)}</td>'
+            f'<td class="num tx-size">{number(row["size"], btc_usd)}</td>'
+            f'<td class="num tx-fee">{number(row["fees"], btc_usd)}</td>'
+            + result
+            + f'<td class="num tx-value">{number(row["value"], btc_usd)}</td>'
+            f'<td class="tx-why">{html.escape(reason) or dash}</td></tr>'
+        )
+    note = f"{len(rows)} closed &middot; newest first, Manila time"
+    if len(rows) > SCANNER_CLOSED_SHOWN:
+        note += f" &middot; latest {SCANNER_CLOSED_SHOWN} shown"
+    body = (
+        '<table><thead><tr><th scope="col">Closed</th><th scope="col">Side</th>'
+        '<th scope="col" class="num">Entry price</th><th scope="col" class="num">Exit price</th>'
+        '<th scope="col" class="num tx-size">Size</th><th scope="col" class="num tx-fee">Fee</th>'
+        '<th scope="col" class="num">Result</th><th scope="col" class="num">Total value</th>'
+        '<th scope="col">Why it closed</th></tr></thead>'
+        f'<tbody>{"".join(lines)}</tbody></table>'
+        f'<p class="tx-note tx-help">{PAPER_CLOSED_TEXT}</p>'
+    )
+    return open_panel + pilot_tx_panel("Closed trades", closed_label, note, body)
+
+
+def pilot_card(run: dict, entry: dict, market: dict, now_ms: int | None = None) -> str:
+    """One Strategy Lab pilot's card, in the BTC Spot Directional card's layout and order: the
+    header (name, state, Paper chip, venue and pair, price now), the pair's daily chart beside the
+    Start capital, P&L and Position tiles, a four-stat strip, then the open and closed paper
+    trades as tables in the Transactions style.
+
+    Every figure comes from the pilot's own records and its own pair's candles in the Dry Runs
+    snapshot; the tiles and strip read dry_run_tile and dry_run_side_tiles, the same helpers as
+    the Dashboard row and the strategy tabs.
+    """
+    candles = market.get("candles") if market.get("state") == "ok" else []
+    candles = [c for c in candles if isinstance(c, dict)] if isinstance(candles, list) else []
+    latest = candles[-1] if candles else None
+    price = dry_run_decimal(latest.get("close")) if latest else None
+    if price is not None and price <= 0:
+        price = None
+    paper = entry.get("paper") if isinstance(entry.get("paper"), dict) else {"read": False}
+    started = paper.get("started") is not False
+    read = started and paper.get("read") is True
+    state = paper.get("state") if read else None
+    position = dry_run_open_position(state)
+    pair = dry_run_card_pair(run, paper)
+    coin = pair.split("-")[0] if pair else None
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    tile = dry_run_tile(run, entry, now_ms, price)
+
+    parts = [
+        f'<article class="card btc-card dry-card" data-style="dry" data-run="{html.escape(run["slug"])}">'
+    ]
+    if not started:
+        parts.append(f'<div class="dry-note" role="status">{DRY_RUN_NOT_STARTED}</div>')
+    elif not read:
+        parts.append(f'<div class="dry-note" role="status">{DRY_RUN_NOT_READ}</div>')
+    parts.append(
+        '<header class="btc-head"><div class="btc-id">'
+        f'<h2>{html.escape(run["name"])}</h2>'
+        f'<div class="tags"><span class="pill {tile["state_class"]} dry-state">{html.escape(tile["state"])}</span>'
+        f'<span class="chip chip-paper">Paper</span><span class="chip">Run {html.escape(run["version"])}</span></div>'
+        f'<div class="btc-venue"><b>{html.escape(DRY_RUN_VENUE)}</b>'
+        f'<span class="pair">{html.escape(pair or DRY_RUN_NO_COIN)}</span></div>'
+        "</div>" + dry_run_price_block(latest, price, coin) + "</header>"
+    )
+    parts.append(
+        '<div class="btc-main">'
+        + pilot_chart_panel(pair, market, price, position, pilot_chart_marks(paper, pair))
+        + '<aside class="btc-side">'
+        + dry_run_side_tiles(paper, price, coin)
+        + "</aside></div>"
+    )
+    if not started:
+        parts.append(
+            '<p class="dry-config">This card picks up the paper run by itself once its state.json appears.</p>'
+        )
+    parts.append(pilot_status_strip(tile, paper, now_ms))
+    parts.append(pilot_trade_panels(paper, state, pair, price, entry.get("read_ms"), now_ms))
+    parts.append("</article>")
+    return "".join(parts)
 
 
 def strategy_lab_pilot_body(
     slug: str, snapshot: dict, problem: str = "", built_at: float | None = None,
 ) -> str:
-    """One Strategy Lab pilot's page: its own Paper run card alone, read from its own run."""
+    """One Strategy Lab pilot's page: its own card alone, read from its own run, in the BTC Spot
+    Directional page's layout."""
     run = STRATEGY_LAB_BY_SLUG[slug]
     pilots = snapshot.get("pilots") if isinstance(snapshot.get("pilots"), dict) else {}
     entry = pilots.get(slug) if isinstance(pilots.get(slug), dict) else dry_run_unread_pilot_entry(run)
@@ -11359,9 +11704,9 @@ def strategy_lab_pilot_body(
     if problem:
         body.append(f"<p class='problem'>{html.escape(problem)}</p>")
     now_ms = int(time.time() * 1000)
-    card = dry_run_card(run, entry, pair_market if isinstance(pair_market, dict) else {}, now_ms)
+    card = pilot_card(run, entry, pair_market if isinstance(pair_market, dict) else {}, now_ms)
     body.append(f'<div class="grid btc-grid">{card}</div>')
-    body.append(OT_CHART_SCRIPT)
+    body.append(BTC_RANGE_SCRIPT)
     return "".join(body)
 
 
@@ -11422,7 +11767,8 @@ def dry_run_page(
         dry_run_body(slug, snapshot, problem=problem, built_at=built_at),
         tabs=dry_run_tabs(slug),
         extra_css=DRY_RUN_CSS + SCANNER_CSS,
-        extra_body=OT_TOGGLE_SCRIPT,
+        # A pilot's page has no row charts to open, only the BTC range script its body carries.
+        extra_body="" if slug in STRATEGY_LAB_BY_SLUG else OT_TOGGLE_SCRIPT,
     )
 
 
