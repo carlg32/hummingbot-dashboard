@@ -6106,8 +6106,8 @@ def btc_bot_card(row: dict) -> str:
     if stopped:
         parts.append(
             '<div class="btc-stopped" role="status"><b>Controller stopped</b>'
-            "<span>It places no orders and runs no loss stop. The chart shows the orders "
-            "the bot's files list as still open.</span></div>"
+            "<span>It places no orders and runs no loss stop; a bot program shown as running is "
+            "not the controller. The chart shows the orders the bot's files list as still open.</span></div>"
         )
     if state and state.get("halted"):
         reason = html.escape(str(state.get("halt_reason") or "").strip())
