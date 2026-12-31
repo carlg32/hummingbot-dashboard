@@ -7077,6 +7077,13 @@ EARLY_SOL_FILES = {
     ],
 }
 PERP_BOOK_NOW = datetime(2026, 12, 25, 5, 5, tzinfo=timezone.utc)
+# The owner bought the 720 JELLYJELLY short on Binance back by hand at 0.0250 on Dec 22 at 11:02 UTC,
+# a fee of 0.009, instead of running the close script.
+JELLYJELLY_MANUAL_CLOSE = {
+    "connector": "binance_perpetual", "pair": "JELLYJELLY-USDT", "coin": "JELLYJELLY", "close_side": "BUY",
+    "size": 720, "price": 0.025, "fee": 0.009, "verified_flat_utc": "2026-12-22T11:02:00Z",
+    "source": "owner closed on Binance by hand",
+}
 PERP_TRADE_COLUMNS = [
     "Time", "Run", "Coin", "Maker → hedge", "Maker filled", "Hedge filled", "Seconds to hedge", "Left over",
     "Trading P&L", "Fees", "Funding", "Leftover P&L", "Real total", "Status",
@@ -7109,6 +7116,7 @@ class PerpPositionsTest(unittest.TestCase):
             self.addCleanup(patcher.stop)
         server.RUN_SUMMARY_CACHE.clear()
         server.PERP_TRADE_CACHE.clear()
+        server.PERP_MANUAL_CLOSE_CACHE.clear()
 
     def write_trades(self, container, name, fills, funding=()):
         path = self.roots.setdefault(container, self.base / container) / "data" / name
@@ -7133,6 +7141,15 @@ class PerpPositionsTest(unittest.TestCase):
         path = self.runs / folder_name / "06-review" / "run-summary.json"
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps(body, indent=2), encoding="utf-8")
+
+    def leave_jellyjelly_short_open(self):
+        (self.roots["hb4"] / "data" / "conf_perp_close_binance_jellyjelly_once.sqlite").unlink()
+
+    def write_manual_close(self, content):
+        """The manual-close file beside the JELLYJELLY run's summary: a dict is written as JSON, bytes as given."""
+        path = self.runs / "perp-xemm-binance-okx-jellyjelly-1" / "06-review" / "manual-close.json"
+        path.write_bytes(content if isinstance(content, bytes) else json.dumps(content).encode("utf-8"))
+        return path
 
     def book(self):
         return server.load_perp_book(PERP_BOOK_NOW)
@@ -7326,6 +7343,147 @@ class PerpPositionsTest(unittest.TestCase):
         self.assertEqual([trade["coin"] for trade in book["trades"]], ["STRN", "JELLYJELLY"])
         text = visible_text(server.perp_positions_page(book))
         self.assertIn("The trade files of hb1 could not be read, so their runs are left out.", text)
+
+    def test_a_manual_close_ends_the_open_jellyjelly_short_at_its_recomputed_real_total(self):
+        # Intent (HUD-166): the owner's hand close of a position no trade file shows closing.
+        # The 720 short was opened at 0.02448 and bought back at 0.02500: 720 x -0.00052 = -0.3744.
+        # Fees: the run's 0.020593 (see the close-later test above) plus the close's 0.009 = 0.029593.
+        # Real total: trading -0.022 - 0.020593 fees, leftover -0.3744 - 0.009, funding 0 = -0.425993.
+        self.leave_jellyjelly_short_open()
+        self.write_manual_close({"schema": 1, "closes": [JELLYJELLY_MANUAL_CLOSE]})
+        book = self.book()
+        jelly = self.trade(book, "JELLYJELLY", 2)
+        self.assertEqual(jelly["status"], "Closed manually")
+        self.assertEqual(jelly["leftover_pnl"], Decimal("-0.3744"))
+        self.assertEqual(jelly["fees"], Decimal("0.029593"))
+        self.assertEqual(jelly["total"], Decimal("-0.425993"))
+        # Verified flat on Dec 22 at 11:02:00 UTC.
+        self.assertEqual(jelly["end"], 1797937320000)
+        self.assertEqual((book["open"], book["manual_unmatched"]), ([], 0))
+        page = self.page()
+        _columns, trades = perp_table(page, "pp-trades")
+        self.assertEqual(
+            trades[1],
+            ["Dec 22 | 4:39 PM", "Run 2 | hb4", "JELLYJELLY", "Binance → OKX", "720", "700", "under 1 s",
+             "720 short on Binance, $17.63 | Unhedged", "−$0.0220", "−$0.0296",
+             "None recorded | none on file after the run ended", "−$0.3744", "−$0.4260", "Closed manually"],
+        )
+        text = visible_text(page)
+        self.assertIn("The tiles count 4 closed trades from 7 recorded runs.", text)
+        self.assertIn("Nothing is open.", text)
+        self.assertIn("Closed manually: closed outside the bot; a missing close price or fee stays not available.", text)
+        # The page shows the result, never the file's name or what its record says.
+        for hidden in ("manual-close", "owner closed on Binance by hand"):
+            self.assertNotIn(hidden, page)
+
+    def test_a_manual_close_without_a_price_or_fee_keeps_its_result_not_available(self):
+        # Intent (the project's standing rule): a value that cannot be read shows not available, never 0.
+        self.leave_jellyjelly_short_open()
+        counted = (
+            "The tiles count 3 closed trades from 7 recorded runs. 1 closed manually without a close fill on "
+            "file is left out until the close price is recorded."
+        )
+        for missing in ({"price": None}, {"fee": None}, {"price": None, "fee": None}):
+            with self.subTest(missing=missing):
+                self.write_manual_close({"schema": 1, "closes": [{**JELLYJELLY_MANUAL_CLOSE, **missing}]})
+                book = self.book()
+                jelly = self.trade(book, "JELLYJELLY", 2)
+                self.assertEqual(jelly["status"], "Closed manually")
+                self.assertIsNone(jelly["total"])
+                self.assertIsNone(jelly["leftover_after_fees"])
+                self.assertEqual(book["open"], [])
+                page = self.page()
+                _columns, trades = perp_table(page, "pp-trades")
+                # Only the run's own fees of 0.020593 are known, so the row shows them and gives no total.
+                self.assertEqual(
+                    trades[1][8:],
+                    ["−$0.0220", "−$0.0206 | closing fee not recorded",
+                     "None recorded | none on file after the run ended", "not recorded",
+                     "not available | close price not recorded", "Closed manually"],
+                )
+                self.assertIn(counted, visible_text(page))
+                # STRN -0.162629, BNB run 2 -0.031279 and BNB run 1 -0.029301 add up to -0.223209.
+                self.assertIn("Now −$0.2232 after 3 closed trades", section_text(page, "Real total over time"))
+
+    def test_a_manual_close_of_part_of_the_short_leaves_the_rest_open(self):
+        # 300 of the 720 bought back at 0.0250: 300 x -0.00052 = -0.156; 420 stay short at 0.02448.
+        self.leave_jellyjelly_short_open()
+        self.write_manual_close({"schema": 1, "closes": [{**JELLYJELLY_MANUAL_CLOSE, "size": 300, "fee": 0.004}]})
+        book = self.book()
+        jelly = self.trade(book, "JELLYJELLY", 2)
+        self.assertEqual(jelly["status"], "Still open")
+        self.assertEqual(jelly["leftover_pnl"], Decimal("-0.156"))
+        self.assertEqual(jelly["close_fees"], Decimal("0.004"))
+        self.assertIsNone(jelly["total"])
+        (group,) = book["open"]
+        (leg,) = group["legs"]
+        self.assertEqual(
+            (leg["connector"], leg["qty"], leg["entry"]),
+            ("binance_perpetual", Decimal("-420"), Decimal("0.02448")),
+        )
+        _columns, rows = perp_table(self.page(), "pp-open")
+        self.assertEqual(rows[0][:6], ["JELLYJELLY", "Run 2 | hb4", "Binance", "Short", "420", "$0.02448"])
+
+    def test_a_manual_close_that_matches_no_open_leg_leaves_the_short_open(self):
+        # A buy on OKX (which holds nothing), a SELL on Binance (the short's own side) and another coin.
+        self.leave_jellyjelly_short_open()
+        for wrong in ({"connector": "okx_perpetual"}, {"close_side": "SELL"}, {"coin": "STRN", "pair": "STRN-USDT"}):
+            with self.subTest(wrong=wrong):
+                self.write_manual_close({"schema": 1, "closes": [{**JELLYJELLY_MANUAL_CLOSE, **wrong}]})
+                book = self.book()
+                self.assertEqual(self.trade(book, "JELLYJELLY", 2)["status"], "Still open")
+                self.assertEqual(
+                    [(group["coin"], group["legs"][0]["qty"]) for group in book["open"]],
+                    [("JELLYJELLY", Decimal("-720"))],
+                )
+                self.assertEqual(book["manual_unmatched"], 1)
+
+    def test_a_manual_close_file_that_cannot_be_read_is_skipped_and_the_short_stays_open(self):
+        # Intent (the project's standing rule): a missing, partial or bad file never breaks the page.
+        self.leave_jellyjelly_short_open()
+        good = JELLYJELLY_MANUAL_CLOSE
+        bad_files = {
+            "not json": b"not json",
+            "another schema": {"schema": 2, "closes": [good]},
+            "closes not a list": {"schema": 1, "closes": good},
+            "record not an object": {"schema": 1, "closes": ["JELLYJELLY"]},
+            "no verified flat time": {"schema": 1, "closes": [{**good, "verified_flat_utc": None}]},
+            "time without a zone": {"schema": 1, "closes": [{**good, "verified_flat_utc": "2026-12-22T11:02:00"}]},
+            "blank coin": {"schema": 1, "closes": [{**good, "coin": " "}]},
+            "side neither buy nor sell": {"schema": 1, "closes": [{**good, "close_side": "HOLD"}]},
+            "price of 0": {"schema": 1, "closes": [{**good, "price": 0}]},
+            "negative fee": {"schema": 1, "closes": [{**good, "fee": -0.009}]},
+            "size of 0": {"schema": 1, "closes": [{**good, "size": 0}]},
+            "price as text": {"schema": 1, "closes": [{**good, "price": "0.025"}]},
+            "one bad record spoils the good one": {"schema": 1, "closes": [good, {**good, "fee": True}]},
+            "over 64 KB": {"schema": 1, "closes": [{**good, "source": "x" * 70_000}]},
+        }
+        for name, content in bad_files.items():
+            with self.subTest(name):
+                server.PERP_MANUAL_CLOSE_CACHE.clear()
+                self.write_manual_close(content)
+                with self.assertLogs("bot-page", "WARNING") as logs:
+                    book = self.book()
+                (line,) = logs.output
+                self.assertTrue(
+                    line.startswith("WARNING:bot-page:perp manual close skipped (perp-xemm-binance-okx-jellyjelly-1): "),
+                    line,
+                )
+                self.assertNotIn("owner closed", line)
+                self.assertEqual(self.trade(book, "JELLYJELLY", 2)["status"], "Still open")
+                self.assertEqual([group["coin"] for group in book["open"]], ["JELLYJELLY"])
+                self.assertIn("Open positions", visible_text(server.perp_positions_page(book)))
+
+    def test_a_manual_close_file_is_read_again_when_it_changes(self):
+        self.leave_jellyjelly_short_open()
+        path = self.write_manual_close({"schema": 1, "closes": [{**JELLYJELLY_MANUAL_CLOSE, "close_side": "SELL"}]})
+        self.assertEqual(self.trade(self.book(), "JELLYJELLY", 2)["status"], "Still open")
+        # The same file with its mistake corrected, which changes its size, is read at the next load.
+        path.write_text(json.dumps({"schema": 1, "closes": [JELLYJELLY_MANUAL_CLOSE]}, indent=2), encoding="utf-8")
+        self.assertEqual(self.trade(self.book(), "JELLYJELLY", 2)["status"], "Closed manually")
+        # Removing it puts the short back open.
+        path.unlink()
+        self.assertEqual(self.trade(self.book(), "JELLYJELLY", 2)["status"], "Still open")
 
     def test_page_is_display_only_and_names_no_folder_or_file(self):
         page = self.page()

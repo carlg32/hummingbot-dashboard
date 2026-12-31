@@ -517,6 +517,11 @@ CHIP_PAGES = {"spot-xemm": SPOT_XEMM_CHIPS, "perps-xemm": PERP_XEMM_CHIPS}
 # A leftover is often closed by a separate close script, which keeps its own trade file named
 # conf_perp_close_<...>.sqlite in the same container's data folder.
 PERP_CLOSE_FILE_RE = re.compile(r"^conf_perp_close_[A-Za-z0-9_.-]*\.sqlite$")
+# A position closed outside the bots (owner by hand on the exchange) has no fill in any trade
+# file. Each such close is recorded beside its run summary; the page reads it read-only.
+PERP_MANUAL_CLOSE_FILE = "manual-close.json"
+PERP_MANUAL_CLOSE_MAX_BYTES = 64 * 1024
+PERP_MANUAL_CLOSE_CACHE: dict[str, tuple[int, int, list[dict]]] = {}
 PERP_TRADE_CACHE: dict[str, tuple[int, int, dict]] = {}
 LEFTOVER_VENUE_NAMES = {"okx": "OKX", "mexc": "MEXC"}
 SETTINGS_STEM_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
@@ -9306,6 +9311,106 @@ def perp_run_bounds(run: dict) -> tuple[int, float] | None:
     return run["start"], math.inf if run["end"] is None else (run["end"] // 1000 + 1) * 1000
 
 
+def cached_perp_manual_closes(path: Path) -> list[dict]:
+    """Manual close records beside one run summary, read only and cached until the file changes."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return []
+    cached = PERP_MANUAL_CLOSE_CACHE.get(str(path))
+    if cached is not None and cached[0] == stat.st_size and cached[1] == stat.st_mtime_ns:
+        return cached[2]
+    records: list[dict] = []
+    try:
+        if stat.st_size > PERP_MANUAL_CLOSE_MAX_BYTES:
+            raise ValueError("file too large")
+        body = json.loads(path.read_bytes().decode("utf-8"), parse_float=Decimal)
+        if not isinstance(body, dict) or body.get("schema") != 1 or not isinstance(body.get("closes"), list):
+            raise ValueError("bad manual close file")
+        for item in body["closes"]:
+            if not isinstance(item, dict):
+                raise ValueError("bad close record")
+            names = [item.get(key) for key in ("connector", "pair", "coin", "close_side")]
+            if not all(isinstance(value, str) and value.strip() for value in names):
+                raise ValueError("close record missing names")
+            connector, pair, coin, side = (value.strip() for value in names)
+            side = side.upper()
+            if side not in {"BUY", "SELL"}:
+                raise ValueError("close side is not BUY or SELL")
+            moment = utc_milliseconds(item.get("verified_flat_utc"), "verified_flat_utc")
+            if moment is None:
+                raise ValueError("close record has no verified flat time")
+            price = summary_number(item, "price")
+            fee = summary_number(item, "fee")
+            size = summary_number(item, "size")
+            if price is not None and price <= 0:
+                raise ValueError("close price must be positive")
+            if fee is not None and fee < 0:
+                raise ValueError("close fee cannot be negative")
+            if size is not None and size <= 0:
+                raise ValueError("close size must be positive")
+            records.append(
+                {
+                    "connector": connector,
+                    "pair": pair.upper(),
+                    "coin": coin.upper(),
+                    "sign": 1 if side == "BUY" else -1,
+                    "size": size,
+                    "moment": moment,
+                    "price": price,
+                    "fee": fee,
+                    "source": item.get("source") if isinstance(item.get("source"), str) else "",
+                }
+            )
+    except Exception as exc:
+        logger.warning("perp manual close skipped (%s): %s", path.parent.parent.name[:80], type(exc).__name__)
+        records = []
+    PERP_MANUAL_CLOSE_CACHE[str(path)] = (stat.st_size, stat.st_mtime_ns, records)
+    return records
+
+
+def perp_apply_manual_closes(records: list[dict], still: dict, book: dict) -> None:
+    """Close matching open legs from exchange-verified manual closes, keeping missing values unknown."""
+    for record in records:
+        coin = record["coin"]
+        trade = still["trades"].get(coin)
+        key = (record["connector"], record["pair"])
+        leg = still["legs"].get(key)
+        if (
+            trade is None
+            or leg is None
+            or leg["coin"] != coin
+            or leg["qty"] == 0
+            or (leg["qty"] > 0) == (record["sign"] > 0)
+        ):
+            book["manual_unmatched"] += 1
+            continue
+        held = leg["qty"]
+        size = record["size"] if record["size"] is not None else abs(held)
+        used = min(abs(held), size)
+        if used <= 0:
+            book["manual_unmatched"] += 1
+            continue
+        trade["closed_later"] = True
+        trade["closed_manually"] = True
+        trade["manual_close_unknown"] = bool(trade.get("manual_close_unknown", False))
+        if record["price"] is not None:
+            trade["leftover_pnl"] += used * (record["price"] - leg["entry"]) * (1 if held > 0 else -1)
+        else:
+            trade["manual_close_unknown"] = True
+        if record["fee"] is not None:
+            trade["close_fees"] += record["fee"] * used / size
+        else:
+            trade["manual_close_unknown"] = True
+        leg["qty"] = held + record["sign"] * used
+        if leg["qty"] == 0:
+            leg["entry"], leg["since"] = None, None
+            still["legs"].pop(key, None)
+        if all(other["qty"] == 0 for other in still["legs"].values() if other["coin"] == coin):
+            trade["end"] = record["moment"]
+            still["trades"].pop(coin, None)
+
+
 def perp_events(runs: list[dict], readings: dict[str, dict], closes: list[dict], book: dict) -> list[tuple]:
     """The container's run fills, close fills and funding rows in time order.
 
@@ -9452,21 +9557,34 @@ def perp_trade_numbers(trade: dict, now_ms: int) -> dict:
             Decimal(0),
         )
     trading = trade["trading"] - trade["trade_fees"]
-    leftover = trade["leftover_pnl"] - trade["close_fees"]
     closed = trade["end"] is not None
+    unknown_manual = bool(trade.get("manual_close_unknown"))
+    leftover = None if unknown_manual else trade["leftover_pnl"] - trade["close_fees"]
+    fees = None if unknown_manual else trade["trade_fees"] + trade["close_fees"]
+    total = trading + leftover + trade["funding"] if closed and leftover is not None else None
+    if not closed:
+        status = "Still open"
+    elif trade.get("closed_manually"):
+        status = "Closed manually"
+    elif trade["closed_later"]:
+        status = "Closed later"
+    else:
+        status = "Closed"
     return {
         "maker": maker,
         "hedge": hedge,
         "maker_filled": maker_filled,
         "hedge_filled": hedge_filled,
-        "fees": trade["trade_fees"] + trade["close_fees"],
+        "closed": closed,
+        "manual_unknown": unknown_manual,
+        "fees": fees,
         "trading_after_fees": trading,
         "leftover_after_fees": leftover,
-        "total": trading + leftover + trade["funding"] if closed else None,
+        "total": total,
         # The bot records funding only while its run is going, so a leftover kept open past the
         # run's end may have paid or received funding that no trade file holds.
         "funding_gap": (trade["end"] if closed else now_ms) > trade["bound"],
-        "status": "Still open" if not closed else "Closed later" if trade["closed_later"] else "Closed",
+        "status": status,
     }
 
 
@@ -9480,6 +9598,7 @@ def load_perp_book(now: datetime | None = None) -> dict:
         logger.warning("run summaries unavailable: %s", type(exc).__name__)
         return {"state": "failed"}
     newest: dict[tuple, tuple[int, dict]] = {}
+    manual_by_run: dict[tuple, list[dict]] = {}
     for path in paths:
         summary, modified = cached_run_summary(path)
         if summary is None or strategy_kind(summary["settings"]) != "perps-xemm":
@@ -9487,12 +9606,14 @@ def load_perp_book(now: datetime | None = None) -> dict:
         key = (summary["container"], summary["settings"], summary["run"])
         if key not in newest or modified > newest[key][0]:
             newest[key] = (modified, summary)
+            manual_by_run[key] = cached_perp_manual_closes(path.parent / PERP_MANUAL_CLOSE_FILE)
     by_container: dict[str, list[dict]] = {}
     for _modified, summary in newest.values():
         by_container.setdefault(summary["container"], []).append(summary)
     book = {
         "state": "ok", "now": now_ms, "runs": len(newest), "trades": [], "open": [], "unread": [],
         "idle": [], "undated": 0, "outside": 0, "unmatched": 0, "unassigned_funding": 0, "excluded": 0,
+        "manual_unmatched": 0,
     }
     for container in sorted(by_container):
         runs = sorted(by_container[container], key=lambda run: (run["settings"], run["run"]))
@@ -9516,6 +9637,12 @@ def load_perp_book(now: datetime | None = None) -> dict:
             ]
             events = perp_events(runs, readings, [reading for reading in closes if reading], book)
             trades, still = perp_container_trades(container, events, book)
+            manual_closes = [
+                record
+                for run in runs
+                for record in manual_by_run.get((container, run["settings"], run["run"]), [])
+            ]
+            perp_apply_manual_closes(manual_closes, still, book)
         except Exception as exc:  # one bot's unreadable files cost its own runs, never the page
             logger.warning("perp trade files not read for %s: %s", container, type(exc).__name__)
             book.update(counts)
@@ -9694,15 +9821,24 @@ def perp_trade_row(trade: dict) -> str:
     if trade["funding_gap"]:
         funding += "<small>none on file after the run ended</small>"
     if trade["left"] and trade["closed_later"]:
-        leftover = perp_money_cell(trade["leftover_pnl"])
+        if trade["leftover_after_fees"] is None:
+            leftover = '<span class="pp-none">not recorded</span>'
+        else:
+            leftover = perp_money_cell(trade["leftover_pnl"])
     elif trade["left"]:
         leftover = '<span class="pp-none">still open</span>'
     else:
         leftover = '<span class="pp-none">None</span>'
+    if trade["fees"] is not None:
+        fees = perp_money_cell(-trade["fees"])
+    elif trade.get("manual_unknown"):
+        fees = perp_money_cell(-trade["trade_fees"]) + "<small>closing fee not recorded</small>"
+    else:
+        fees = perp_money_cell(None, "not recorded")
     total = perp_money_cell(trade["total"])
     if trade["total"] is None:
-        total += "<small>until it closes</small>"
-    tone = {"Closed": "ok", "Closed later": "late", "Still open": "bad"}[trade["status"]]
+        total += "<small>until it closes</small>" if not trade["closed"] else "<small>close price not recorded</small>"
+    tone = {"Closed": "ok", "Closed later": "late", "Closed manually": "late", "Still open": "bad"}[trade["status"]]
     cells = (
         perp_run_cell(trade),
         html.escape(trade["coin"]),
@@ -9712,7 +9848,7 @@ def perp_trade_row(trade: dict) -> str:
         html.escape(seconds),
         perp_left_text(trade),
         perp_money_cell(trade["trading"]),
-        perp_money_cell(-trade["fees"]),
+        fees,
         funding,
         leftover,
         total,
@@ -9840,14 +9976,20 @@ def perp_positions_body(book: dict, now: datetime | None = None) -> str:
         )
     now_ms = book["now"] if now is None else int(now.timestamp() * 1000)
     trades = book["trades"]
-    closed = [trade for trade in trades if trade["total"] is not None]
+    closed = [trade for trade in trades if trade["closed"]]
+    valued = [trade for trade in closed if trade["total"] is not None]
     open_count = len(trades) - len(closed)
+    unvalued = len(closed) - len(valued)
     unhedged = sum((perp_unhedged(group["legs"]) for group in book["open"]), Decimal(0))
-    tiles = perp_tiles(closed, unhedged, open_count)
-    counted = (
-        f"The tiles count {len(closed)} closed trades from {book['runs']} recorded runs."
-        + (f" {open_count} still open {'is' if open_count == 1 else 'are'} left out until it closes." if open_count else "")
-    )
+    tiles = perp_tiles(valued, unhedged, open_count)
+    counted = f"The tiles count {len(valued)} closed trades from {book['runs']} recorded runs."
+    if unvalued:
+        counted += (
+            f" {unvalued} closed manually without a close fill on file "
+            f"{'is' if unvalued == 1 else 'are'} left out until the close price is recorded."
+        )
+    if open_count:
+        counted += f" {open_count} still open {'is' if open_count == 1 else 'are'} left out until it closes."
     if book["open"]:
         positions = (
             f'<p class="pp-flag">{PERP_ON_RECORD}. {PERP_LIVE_FIELDS} show not available until the page has '
@@ -9872,8 +10014,9 @@ def perp_positions_body(book: dict, now: datetime | None = None) -> str:
         "what its own fills left open; a separate close script often closes it later.",
         "Trading P&L and Leftover P&L are price results before fees. Fees are every fee of the trade, "
         "closing the leftover included. Real total = Trading P&L + Fees + Funding + Leftover P&L.",
-        "Closed: the run closed everything itself. Closed later: something stayed open after the trade "
-        "and was closed afterwards. Still open: the trade records show a position open now.",
+        "Closed: the run closed everything itself. Closed later: something stayed open and the close "
+        "script closed it afterwards. Closed manually: closed outside the bot; a missing close price or "
+        "fee stays not available. Still open: the trade records show a position open now.",
         "Funding is recorded by the bot only while its run is going. A leftover kept open after the run "
         "ended may have paid or received funding that no file holds; such trades are marked.",
     ]
@@ -9900,9 +10043,9 @@ def perp_positions_body(book: dict, now: datetime | None = None) -> str:
         f"<p>Newest first. Times in Manila, dollar coins counted as $1.</p>{after}"
         '<ul class="sx-notes">' + "".join(f"<li>{html.escape(note)}</li>" for note in notes) + "</ul></section>"
         '<div class="lo-two"><section class="lo-card" aria-label="Result by coin"><h2>Result by coin</h2>'
-        f"<p>Closed trades, best first. The result includes funding.</p>{perp_by_coin(closed)}</section>"
+        f"<p>Closed trades, best first. The result includes funding.</p>{perp_by_coin(valued)}</section>"
         '<section class="lo-card" aria-label="Real total over time"><h2>Real total over time</h2>'
-        f"<p>Added up at each trade's close. Hover a dot for the trade.</p>{perp_total_chart(closed)}</section></div>"
+        f"<p>Added up at each trade's close. Hover a dot for the trade.</p>{perp_total_chart(valued)}</section></div>"
         f'<p class="sx-foot">{html.escape(PERP_LIVE_FIELDS)} need a live reading from the exchange, which this '
         "page does not have yet, so they show not available rather than a guess.</p>"
     )
