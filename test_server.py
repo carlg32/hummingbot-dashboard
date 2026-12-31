@@ -5831,7 +5831,14 @@ def clean(text):
 def dry_rows(markup):
     """The Dashboard Dry runs card's table rows, keyed by each strategy link's href."""
     dash = parse_dashboard(markup)
-    (table,) = [item for item in dash.tables if "dry-table" in item["cls"]]
+    (table,) = [item for item in dash.tables if "dry-table" in item["cls"] and "lab-table" not in item["cls"]]
+    return {row["href"]: row for row in table["rows"]}
+
+
+def lab_rows(markup):
+    """The Dashboard Dry runs card's Strategy Lab pilots table rows, keyed by each pilot link's href."""
+    dash = parse_dashboard(markup)
+    (table,) = [item for item in dash.tables if "lab-table" in item["cls"]]
     return {row["href"]: row for row in table["rows"]}
 
 
@@ -8564,6 +8571,91 @@ DRY_RUN_LIST_PATHS = {
     f"/1.0/instances/openrig-sandbox/files?path=/home/team/hummingbot/{slug}/data/dry_run/{slug}": slug
     for slug, _name in DRY_RUN_TABS
 }
+# Where a Strategy Lab pilot's own runner writes its records: its STATE_ROOT, <slug>/v1.
+PILOT_STATE_PULL_RE = re.compile(r"openrig-sandbox/home/hummingbot/data/dry_run/([a-z0-9-]+)/v1/([a-z.]+)")
+
+# Strategy Lab pilots' records at 9:33:40 AM Manila on Dec 25 (DRY_ROW_READ_AT), laid out as the pilots'
+# own runner writes them (Paper.save, _open and _close) with the cost arithmetic of their dry_run_engine.
+# Force-Led Cross (SOL-USDT): one long closed on a SAR flip, then a short open. Sanshinsei Three Judges
+# (XRP-USDT): a short open, nothing closed. Widening Break (BTC-USDT): nothing open, last tick hours old.
+# Flow-Led Flip (ETH-USDT): a state.json cut short. The other eight pilots have no files yet.
+FORCE_LED_CROSS_STATE = (
+    b'{"controller": {"_started_at": 1798128000.52, "executor_failed": false, "pending": null, "realiz'
+    b'ed_quote": "0", "trade": {"closing": null, "executor_id": "pilot-1798158000", "stop_sent": false'
+    b'}}, "deadline": 1798732800.52, "executor": {"close_type": null, "custom_info": {"current_positio'
+    b'n_average_price": "60.55"}, "filled_amount_quote": "19.999999999999997215", "id": "pilot-1798158'
+    b'000", "is_active": true, "is_done": false, "is_trading": true, "net_pnl_quote": "0", "side": "SE'
+    b'LL", "timestamp": 1798158000.0}, "first_started_at": 1798128000.52, "hashes": {"config_force-led'
+    b'-cross_v1.yml": "960287ef0040764c8e469c54a0cd4a0c539c3d3f4dc41e06831c8ca9438cf2fc", "dry_run_eng'
+    b'ine.py": "47d34dced82811490a7c2ee40e4ee8e26cffacbdd13e29118912f78a3af7bce8", "dry_run_sim.py": "'
+    b'c0ae116c958638d513c95b4d7ad8df4d341e265b3ac9d96c29a2bf127223a445", "run_dry.py": "a9cc340d76a58a'
+    b'65bbba9ac3de6c757ea662699b4dd7a0328c8b8608bed64240"}, "last_tick_ts": 1798162409.6, "loss_record'
+    b'ed": false, "open_position": {"entry_ask": "60.56", "entry_bid": "60.55", "entry_price": "60.55"'
+    b', "entry_ts": 1798158000.0, "executor_id": "pilot-1798158000", "funding": [], "funding_rate_bps"'
+    b': "1.0000", "levels": {"entry": "60.55", "entry_bar_close_ts": 1798161600.0, "time_exit_ts": 179'
+    b'8417200.0}, "open_funding_usdt": "0", "qty": "0.3303055326176713", "side": "SELL"}, "state_schem'
+    b'a": 1, "virtual_balance_usdt": "100.2040067310993137608234773"}'
+)
+SANSHINSEI_STATE = (
+    b'{"controller": {"_started_at": 1798128000.31, "executor_failed": false, "pending": null, "realiz'
+    b'ed_quote": "0", "trade": {"closing": null, "executor_id": "pilot-1798146010", "stop_sent": false'
+    b'}}, "deadline": 1798732800.31, "executor": {"close_type": null, "custom_info": {"current_positio'
+    b'n_average_price": "0.7996"}, "filled_amount_quote": "20.00000000000000001468", "id": "pilot-1798'
+    b'146010", "is_active": true, "is_done": false, "is_trading": true, "net_pnl_quote": "0", "side": '
+    b'"SELL", "timestamp": 1798146010.3}, "first_started_at": 1798128000.31, "hashes": {"config_sanshi'
+    b'nsei-three-judges_v1.yml": "960287ef0040764c8e469c54a0cd4a0c539c3d3f4dc41e06831c8ca9438cf2fc", "'
+    b'dry_run_engine.py": "47d34dced82811490a7c2ee40e4ee8e26cffacbdd13e29118912f78a3af7bce8", "dry_run'
+    b'_sim.py": "c0ae116c958638d513c95b4d7ad8df4d341e265b3ac9d96c29a2bf127223a445", "run_dry.py": "a9c'
+    b'c340d76a58a65bbba9ac3de6c757ea662699b4dd7a0328c8b8608bed64240"}, "last_tick_ts": 1798162411.2, "'
+    b'loss_recorded": false, "open_position": {"entry_ask": "0.7997", "entry_bid": "0.7996", "entry_pr'
+    b'ice": "0.7996", "entry_ts": 1798146010.3, "executor_id": "pilot-1798146010", "funding": [], "fun'
+    b'ding_rate_bps": "-0.3500", "levels": {"entry": "0.7996", "entry_bar_close_ts": 1798149610.3, "ti'
+    b'me_exit_ts": 1798405210.3}, "open_funding_usdt": "0", "qty": "25.0125062531265633", "side": "SEL'
+    b'L"}, "state_schema": 1, "virtual_balance_usdt": "100"}'
+)
+WIDENING_BREAK_STATE = (
+    b'{"controller": {"_started_at": 1798128000.77, "executor_failed": false, "pending": null, "realiz'
+    b'ed_quote": "0", "trade": null}, "deadline": 1798732800.77, "executor": null, "first_started_at":'
+    b' 1798128000.77, "hashes": {"config_widening-break_v1.yml": "960287ef0040764c8e469c54a0cd4a0c539c'
+    b'3d3f4dc41e06831c8ca9438cf2fc", "dry_run_engine.py": "47d34dced82811490a7c2ee40e4ee8e26cffacbdd13'
+    b'e29118912f78a3af7bce8", "dry_run_sim.py": "c0ae116c958638d513c95b4d7ad8df4d341e265b3ac9d96c29a2b'
+    b'f127223a445", "run_dry.py": "a9cc340d76a58a65bbba9ac3de6c757ea662699b4dd7a0328c8b8608bed64240"},'
+    b' "last_tick_ts": 1798140010.4, "loss_recorded": false, "open_position": null, "state_schema": 1,'
+    b' "virtual_balance_usdt": "100"}'
+)
+FLOW_LED_FLIP_STATE_TORN = (
+    b'{"controller": {"_started_at": 1798128000.9, "executor_failed": false, "pending": null, "realize'
+    b'd_quote": "0", "trade": null}, "deadline": 1798732800.9, "executor": null, "first_started_at": 1'
+    b'798128000.9, "hashes": {"config_flow-led-'
+)
+FORCE_LED_CROSS_EVENTS = (
+    b'{"bar_ts": 1798128000.52, "deadline": 1798732800.52, "kind": "start"}\n'
+    b'{"bar_ts": 1798131615.7, "kind": "entry", "price": "59.44", "qty": "0.3364737550471063", "side":'
+    b' "BUY"}\n'
+    b'{"bar_ts": 1798158000.0, "kind": "entry", "price": "60.55", "qty": "0.3303055326176713", "side":'
+    b' "SELL"}\n'
+)
+FORCE_LED_CROSS_TRADES = (
+    b'{"close_reason": "sar_flip", "coin": "SOL", "entry_price": "59.44", "entry_ts_utc": "2026-12-24T'
+    b'17:00:15.700000+00:00", "exit_price": "60.12", "exit_ts_utc": "2026-12-24T22:20:15.200000+00:00"'
+    b', "fees_usdt": "0.02011440107671601461400", "funding_missing": false, "funding_rate_bps": "1.000'
+    b'0", "funding_settlements": [], "funding_usdt": "0", "gap_close": false, "gross_pnl_usdt": "0.228'
+    b'802153432032284", "levels": {"entry": "59.44", "entry_bar_close_ts": 1798135215.7, "time_exit_ts'
+    b'": 1798390815.7}, "leverage": 2, "net_pnl_bps": "102.0033655496568882047957609", "net_pnl_usdt":'
+    b' "0.2040067310993137608234772659", "notional_usdt": "19.999999999999998472", "pair": "SOL-USDT",'
+    b' "quantity": "0.3364737550471063", "side": "BUY", "slippage_usdt": "0.00468102125600250856252273'
+    b'4124", "strategy": "force-led-cross", "ts_utc": "2026-12-24T22:20:15.200000+00:00", "venue": "bi'
+    b'nance_perpetual_public", "version": "v1", "virtual_balance_after_usdt": "100.2040067310993137608'
+    b'234773"}\n'
+)
+SANSHINSEI_EVENTS = (
+    b'{"bar_ts": 1798128000.31, "deadline": 1798732800.31, "kind": "start"}\n'
+    b'{"bar_ts": 1798146010.3, "kind": "entry", "price": "0.7996", "qty": "25.0125062531265633", "side'
+    b'": "SELL"}\n'
+)
+WIDENING_BREAK_EVENTS = (
+    b'{"bar_ts": 1798128000.77, "deadline": 1798732800.77, "kind": "start"}\n'
+)
 
 # The Scanner's two files in the format the Scanner captain's ask proposed. The scanner is not
 # built yet, so this is sample data, kept to tests: 20 Binance USDT perps, Squeeze Breakout and
@@ -9270,9 +9362,15 @@ class FakePracticeBox:
     """Stands in for incus: answers file pulls from each version folder of each paper run and of
     the scanner (files["kalman-supertrend"] is that run's v1, files["kalman-supertrend/v2"] its
     v2; files["scanner"] is the scanner's v1), lists each one's version folders, and answers the
-    practice box's docker inspect and top, by container, the way the box answers them."""
+    practice box's docker inspect and top, by container, the way the box answers them.
 
-    def __init__(self, files=None, fail_pulls=False, containers=None):
+    pilots holds each Strategy Lab pilot's v1 records by slug. A pilot's runner writes them under
+    its own state root (pilot_in="state") and its staged code sits in the strategy's own folder
+    (pilot_in="staged"); only the folder named holds the records, and the other answers Not Found.
+    processes is the practice box's `ps -eo args` listing, or None when the listing fails."""
+
+    def __init__(self, files=None, fail_pulls=False, containers=None, pilots=None, pilot_in="state",
+                 processes=""):
         if files is None:
             files = {
                 "session-breakout": {"state.json": DRY_RUN_STATE, "events.jsonl": DRY_RUN_EVENTS},
@@ -9286,6 +9384,9 @@ class FakePracticeBox:
         self.files = files
         self.containers = containers
         self.fail_pulls = fail_pulls
+        self.pilots = pilots or {}
+        self.pilot_in = pilot_in
+        self.processes = processes
         self.calls = []
 
     def pulled(self):
@@ -9303,6 +9404,20 @@ class FakePracticeBox:
 
     def scanner_folders(self):
         return self.version_folders("scanner")
+
+    def pilot_pull(self, path):
+        """(True, the file's bytes or None) for a pull inside a pilot's state folder or its staged
+        folder, (False, None) for any other path."""
+        at_state = PILOT_STATE_PULL_RE.fullmatch(path)
+        staged = DRY_RUN_PULL_RE.fullmatch(path)
+        if at_state:
+            slug, version, name, home = at_state.group(1), "v1", at_state.group(2), "state"
+        elif staged and staged.group(1) in server.STRATEGY_LAB_BY_SLUG:
+            slug, version, name, home = staged.group(1), staged.group(2), staged.group(3), "staged"
+        else:
+            return False, None
+        holds = home == self.pilot_in and version == "v1"
+        return True, self.pilots.get(slug, {}).get(name) if holds else None
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
@@ -9326,6 +9441,11 @@ class FakePracticeBox:
             return answer(0, json.dumps(versions).encode() + b"\n")
         if "pull" in argv:
             path = argv[argv.index("pull") + 1]
+            in_pilot, record = self.pilot_pull(path)
+            if in_pilot:
+                if self.fail_pulls:
+                    return answer(1, err=b"Error: permission denied")
+                return answer(0, record) if record is not None else answer(1, err=b"Error: Not Found")
             scanner = SCANNER_PULL_RE.fullmatch(path)
             match = scanner or DRY_RUN_PULL_RE.fullmatch(path)
             if not match:
@@ -9347,6 +9467,10 @@ class FakePracticeBox:
             return answer(0, self.containers[container][0].encode())
         if "top" in argv:
             return answer(0, self.containers[argv[argv.index("top") + 1]][1].encode())
+        if argv[-3:] == ["ps", "-eo", "args"]:
+            if self.processes is None:
+                return answer(1, err=b"Error: command not found")
+            return answer(0, self.processes.encode())
         raise AssertionError(f"unexpected command {argv}")
 
 
@@ -9367,14 +9491,210 @@ def keep_every_v1(test):
     test.addCleanup(patcher.stop)
 
 
+# XRPUSDT's perps candles for the same three days as SOL_KLINES, from Binance's public klines.
+XRP_KLINES = json.dumps([
+    [1797897600000, "0.7541", "0.8017", "0.7349", "0.7793", "771728054.4", 1797983999999,
+     "585503026.94476", 1486730, "381807039.6", "289752651.42281", "0"],
+    [1797984000000, "0.7794", "0.7800", "0.7532", "0.7750", "535306590.4", 1798070399999,
+     "410671299.19204", 1186212, "273852905.6", "210094599.60489", "0"],
+    [1798070400000, "0.7749", "0.8256", "0.7716", "0.8108", "949992386.7", 1798156799999,
+     "760529071.90549", 1696051, "488416688.1", "390894815.01188", "0"],
+]).encode()
+XRP_KLINES_1H = json.dumps([
+    [1797897600000, "0.7541", "0.7557", "0.7521", "0.7521", "9606361.0", 1797901199999,
+     "7239501.57689", 32791, "4221455.3", "3181391.34808", "0"],
+    [1797901200000, "0.7522", "0.7536", "0.7489", "0.7519", "19072354.6", 1797904799999,
+     "14317661.16831", 40954, "9184855.6", "6895694.83776", "0"],
+    [1797904800000, "0.7519", "0.7577", "0.7505", "0.7535", "17334639.2", 1797908399999,
+     "13065570.94708", 44827, "9651185.2", "7271725.57135", "0"],
+    [1797908400000, "0.7536", "0.7581", "0.7532", "0.7563", "15984141.6", 1797911999999,
+     "12078492.25284", 34994, "8024709.7", "6064361.28220", "0"],
+    [1797912000000, "0.7563", "0.7593", "0.7535", "0.7542", "15469182.5", 1797915599999,
+     "11702724.21186", 31481, "7397293.6", "5596567.63685", "0"],
+    [1797915600000, "0.7542", "0.7544", "0.7392", "0.7419", "56165618.4", 1797919199999,
+     "41830782.27592", 89976, "25300452.9", "18847013.60569", "0"],
+    [1797919200000, "0.7420", "0.7447", "0.7374", "0.7385", "27144091.7", 1797922799999,
+     "20091955.96967", 52644, "11648230.8", "8624567.44598", "0"],
+    [1797922800000, "0.7385", "0.7420", "0.7364", "0.7420", "17404682.1", 1797926399999,
+     "12864841.41248", 32221, "8926053.6", "6597659.81553", "0"],
+    [1797926400000, "0.7419", "0.7490", "0.7404", "0.7479", "22508869.2", 1797929999999,
+     "16770481.96936", 45850, "11477995.2", "8553321.98624", "0"],
+    [1797930000000, "0.7478", "0.7512", "0.7464", "0.7469", "18997800.7", 1797933599999,
+     "14218599.20350", 41501, "8494386.2", "6358293.89254", "0"],
+    [1797933600000, "0.7470", "0.7526", "0.7460", "0.7497", "16402864.0", 1797937199999,
+     "12294123.69153", 38119, "9359307.5", "7016883.05545", "0"],
+    [1797937200000, "0.7497", "0.7500", "0.7434", "0.7436", "15769286.4", 1797940799999,
+     "11778413.52531", 33231, "6775484.1", "5063207.57533", "0"],
+    [1797940800000, "0.7436", "0.7458", "0.7401", "0.7406", "19745136.3", 1797944399999,
+     "14671690.27355", 40611, "9351398.3", "6949596.16613", "0"],
+    [1797944400000, "0.7406", "0.7415", "0.7383", "0.7391", "23168239.7", 1797947999999,
+     "17149526.18002", 40438, "11473220.6", "8494079.97898", "0"],
+    [1797948000000, "0.7390", "0.7442", "0.7389", "0.7433", "36271034.1", 1797951599999,
+     "26913878.11353", 59189, "16647575.5", "12352075.13263", "0"],
+    [1797951600000, "0.7432", "0.7463", "0.7371", "0.7443", "32401228.8", 1797955199999,
+     "24052359.14381", 60991, "16566253.8", "12300823.09021", "0"],
+    [1797955200000, "0.7443", "0.7463", "0.7390", "0.7390", "15403442.7", 1797958799999,
+     "11422194.38113", 42816, "7355362.6", "5454081.07453", "0"],
+    [1797958800000, "0.7391", "0.7391", "0.7349", "0.7369", "25397800.8", 1797962399999,
+     "18716429.61956", 43705, "12312917.6", "9074652.00042", "0"],
+    [1797962400000, "0.7369", "0.7432", "0.7355", "0.7420", "13855893.5", 1797965999999,
+     "10245245.90221", 38396, "7941716.2", "5872580.69371", "0"],
+    [1797966000000, "0.7421", "0.7473", "0.7407", "0.7458", "18112894.9", 1797969599999,
+     "13463453.73498", 40290, "9170387.5", "6816458.33372", "0"],
+    [1797969600000, "0.7459", "0.7689", "0.7455", "0.7686", "87986916.9", 1797973199999,
+     "66780355.62693", 153067, "46974156.1", "35625506.32803", "0"],
+    [1797973200000, "0.7687", "0.7872", "0.7661", "0.7856", "96073302.0", 1797976799999,
+     "74588211.17155", 180723, "48932326.9", "37972033.37540", "0"],
+    [1797976800000, "0.7857", "0.8017", "0.7794", "0.7895", "112523758.5", 1797980399999,
+     "88779169.68339", 189195, "56223960.0", "44373457.51467", "0"],
+    [1797980400000, "0.7896", "0.7902", "0.7782", "0.7793", "38928514.8", 1797983999999,
+     "30467364.90935", 78720, "18396354.8", "14396619.68138", "0"],
+    [1797984000000, "0.7794", "0.7800", "0.7691", "0.7701", "48403265.0", 1797987599999,
+     "37475719.89478", 78455, "23351695.9", "18072653.16335", "0"],
+    [1797987600000, "0.7701", "0.7731", "0.7653", "0.7679", "26853781.8", 1797991199999,
+     "20655490.64526", 64205, "14312134.4", "11010657.03675", "0"],
+    [1797991200000, "0.7680", "0.7692", "0.7586", "0.7671", "32968831.9", 1797994799999,
+     "25169272.03099", 81076, "17999471.8", "13742731.71423", "0"],
+    [1797994800000, "0.7672", "0.7683", "0.7608", "0.7623", "19712099.6", 1797998399999,
+     "15060975.01794", 57025, "10369366.2", "7923935.38364", "0"],
+    [1797998400000, "0.7623", "0.7686", "0.7612", "0.7661", "15675542.0", 1798001999999,
+     "11995720.90861", 42894, "8423732.3", "6444547.77474", "0"],
+    [1798002000000, "0.7662", "0.7666", "0.7611", "0.7641", "13751226.2", 1798005599999,
+     "10503313.92855", 41472, "7663699.6", "5853822.12681", "0"],
+    [1798005600000, "0.7641", "0.7679", "0.7640", "0.7664", "11291428.9", 1798009199999,
+     "8649980.13118", 32809, "5952840.7", "4559746.40514", "0"],
+    [1798009200000, "0.7664", "0.7749", "0.7654", "0.7746", "20698797.2", 1798012799999,
+     "15941631.28849", 45581, "11879346.1", "9149954.38948", "0"],
+    [1798012800000, "0.7746", "0.7755", "0.7698", "0.7699", "24051379.3", 1798016399999,
+     "18573067.19054", 44987, "12372200.4", "9554821.55775", "0"],
+    [1798016400000, "0.7699", "0.7733", "0.7696", "0.7698", "11707050.3", 1798019999999,
+     "9026953.88905", 31590, "6048112.3", "4663912.57265", "0"],
+    [1798020000000, "0.7697", "0.7730", "0.7670", "0.7675", "15720865.1", 1798023599999,
+     "12102633.68297", 34603, "7068794.0", "5443049.30688", "0"],
+    [1798023600000, "0.7675", "0.7678", "0.7639", "0.7655", "19257144.8", 1798027199999,
+     "14747093.72600", 37735, "9724199.4", "7446748.02367", "0"],
+    [1798027200000, "0.7655", "0.7697", "0.7651", "0.7661", "15608010.4", 1798030799999,
+     "11976364.58096", 37288, "7133992.4", "5473742.47601", "0"],
+    [1798030800000, "0.7661", "0.7675", "0.7571", "0.7582", "35366107.2", 1798034399999,
+     "26943217.06994", 72610, "16427697.8", "12513453.94363", "0"],
+    [1798034400000, "0.7582", "0.7615", "0.7532", "0.7575", "38557409.6", 1798037999999,
+     "29194201.79607", 81182, "18841430.7", "14267337.09010", "0"],
+    [1798038000000, "0.7575", "0.7634", "0.7533", "0.7616", "28187621.1", 1798041599999,
+     "21362674.24846", 62055, "15368726.5", "11648625.89600", "0"],
+    [1798041600000, "0.7616", "0.7648", "0.7608", "0.7618", "15584718.5", 1798045199999,
+     "11885357.05620", 41291, "7769159.0", "5925912.53623", "0"],
+    [1798045200000, "0.7618", "0.7682", "0.7614", "0.7667", "21685043.2", 1798048799999,
+     "16582359.11927", 45375, "10960659.5", "8380914.92904", "0"],
+    [1798048800000, "0.7668", "0.7742", "0.7665", "0.7719", "27236981.9", 1798052399999,
+     "21002996.98035", 56269, "13863767.7", "10690208.58314", "0"],
+    [1798052400000, "0.7719", "0.7742", "0.7699", "0.7702", "16421738.3", 1798055999999,
+     "12670574.60002", 38177, "7546532.8", "5823127.87608", "0"],
+    [1798056000000, "0.7703", "0.7754", "0.7700", "0.7726", "18193127.5", 1798059599999,
+     "14045555.37142", 38500, "10617978.9", "8196939.50556", "0"],
+    [1798059600000, "0.7726", "0.7736", "0.7680", "0.7706", "20025522.1", 1798063199999,
+     "15414151.20983", 37583, "8933577.0", "6876706.99138", "0"],
+    [1798063200000, "0.7707", "0.7776", "0.7704", "0.7728", "28069099.5", 1798066799999,
+     "21736646.47160", 54112, "15384027.5", "11912069.21008", "0"],
+    [1798066800000, "0.7728", "0.7763", "0.7705", "0.7750", "10279799.0", 1798070399999,
+     "7955348.35356", 29338, "5839762.7", "4518981.11255", "0"],
+    [1798070400000, "0.7749", "0.7770", "0.7718", "0.7730", "11349820.2", 1798073999999,
+     "8788121.20482", 29917, "5563149.1", "4307262.23224", "0"],
+    [1798074000000, "0.7730", "0.7759", "0.7716", "0.7743", "9084124.0", 1798077599999,
+     "7030895.61287", 28808, "5704633.6", "4414876.52833", "0"],
+    [1798077600000, "0.7743", "0.7768", "0.7738", "0.7759", "19470103.3", 1798081199999,
+     "15090517.10306", 32920, "11765545.7", "9119025.76069", "0"],
+    [1798081200000, "0.7759", "0.7796", "0.7737", "0.7790", "33196004.4", 1798084799999,
+     "25778195.92407", 44595, "18260103.4", "14182405.09814", "0"],
+    [1798084800000, "0.7790", "0.7839", "0.7777", "0.7813", "19087298.0", 1798088399999,
+     "14898478.15177", 37533, "10184632.2", "7949431.63327", "0"],
+    [1798088400000, "0.7813", "0.7876", "0.7806", "0.7851", "22513276.1", 1798091999999,
+     "17656497.07224", 44911, "12572693.1", "9859064.76376", "0"],
+    [1798092000000, "0.7851", "0.7907", "0.7843", "0.7848", "24321964.5", 1798095599999,
+     "19146030.13143", 46059, "10754602.5", "8468317.74309", "0"],
+    [1798095600000, "0.7847", "0.7904", "0.7846", "0.7897", "24617267.5", 1798099199999,
+     "19385229.54148", 41588, "12338146.4", "9715613.13595", "0"],
+    [1798099200000, "0.7897", "0.7940", "0.7891", "0.7911", "28545699.5", 1798102799999,
+     "22603940.15104", 51567, "14813239.6", "11730636.71645", "0"],
+    [1798102800000, "0.7911", "0.7930", "0.7883", "0.7887", "36913172.3", 1798106399999,
+     "29192628.16911", 52211, "19049917.3", "15066224.45171", "0"],
+    [1798106400000, "0.7887", "0.7907", "0.7858", "0.7859", "17533816.8", 1798109999999,
+     "13825745.62235", 38422, "7915050.7", "6242332.15833", "0"],
+    [1798110000000, "0.7859", "0.7898", "0.7837", "0.7885", "40684728.7", 1798113599999,
+     "32027611.88382", 54188, "21420577.0", "16864441.76844", "0"],
+    [1798113600000, "0.7884", "0.7907", "0.7867", "0.7880", "21223714.7", 1798117199999,
+     "16736557.68100", 40744, "10386976.8", "8190872.70628", "0"],
+    [1798117200000, "0.7880", "0.7949", "0.7879", "0.7935", "41726499.9", 1798120799999,
+     "33053604.04994", 61615, "21579283.7", "17094028.09640", "0"],
+    [1798120800000, "0.7935", "0.8177", "0.7907", "0.8113", "111881210.7", 1798124399999,
+     "89748036.98137", 150483, "59426420.4", "47688806.80293", "0"],
+    [1798124400000, "0.8114", "0.8256", "0.8098", "0.8200", "154454744.4", 1798127999999,
+     "126267520.40916", 217125, "79105263.4", "64662275.95075", "0"],
+    [1798128000000, "0.8201", "0.8208", "0.8130", "0.8186", "58709405.6", 1798131599999,
+     "47971233.53410", 116758, "29831048.9", "24374370.51653", "0"],
+    [1798131600000, "0.8185", "0.8213", "0.8081", "0.8166", "49946822.4", 1798135199999,
+     "40643532.94753", 100137, "23879301.2", "19434010.79799", "0"],
+    [1798135200000, "0.8166", "0.8169", "0.7977", "0.8036", "69437815.0", 1798138799999,
+     "56080050.32877", 137050, "31815321.5", "25697582.57835", "0"],
+    [1798138800000, "0.8035", "0.8044", "0.7941", "0.7974", "28887834.8", 1798142399999,
+     "23062060.40009", 79611, "14095023.1", "11252888.94553", "0"],
+    [1798142400000, "0.7974", "0.8003", "0.7914", "0.7997", "29133578.1", 1798145999999,
+     "23179743.86509", 69306, "16359199.9", "13017251.39318", "0"],
+    [1798146000000, "0.7997", "0.8003", "0.7958", "0.7978", "21418318.1", 1798149599999,
+     "17095382.14307", 55380, "11766477.1", "9391565.71971", "0"],
+    [1798149600000, "0.7978", "0.8130", "0.7962", "0.8082", "49275243.1", 1798153199999,
+     "39716926.20010", 102758, "26005975.3", "20961255.86789", "0"],
+    [1798153200000, "0.8082", "0.8143", "0.8078", "0.8108", "26579924.6", 1798156799999,
+     "21550532.79721", 62365, "13824106.2", "11210273.64594", "0"],
+]).encode()
+XRP_KLINES_4H = json.dumps([
+    [1797897600000, "0.7541", "0.7581", "0.7489", "0.7563", "61997496.4", 1797911999999,
+     "46701225.94512", 153566, "31082205.8", "23413173.03939", "0"],
+    [1797912000000, "0.7563", "0.7593", "0.7364", "0.7420", "116183574.7", 1797926399999,
+     "86490303.86993", 206322, "53272030.9", "39665808.50405", "0"],
+    [1797926400000, "0.7419", "0.7526", "0.7404", "0.7436", "73678820.3", 1797940799999,
+     "55061618.38970", 158701, "36107173.0", "26991706.50956", "0"],
+    [1797940800000, "0.7436", "0.7463", "0.7371", "0.7443", "111585638.9", 1797955199999,
+     "82787453.71091", 201229, "54038448.2", "40096574.36795", "0"],
+    [1797955200000, "0.7443", "0.7473", "0.7349", "0.7458", "72770031.9", 1797969599999,
+     "53847323.63788", 165207, "36780383.9", "27217772.10238", "0"],
+    [1797969600000, "0.7459", "0.8017", "0.7455", "0.7793", "335512492.2", 1797983999999,
+     "260615101.39122", 601705, "170526797.8", "132367616.89948", "0"],
+    [1797984000000, "0.7794", "0.7800", "0.7586", "0.7623", "127937978.3", 1797998399999,
+     "98361457.58897", 280761, "66032668.3", "50749977.29797", "0"],
+    [1797998400000, "0.7623", "0.7749", "0.7611", "0.7746", "61416994.3", 1798012799999,
+     "47090646.25683", 162756, "33919618.7", "26008070.69617", "0"],
+    [1798012800000, "0.7746", "0.7755", "0.7639", "0.7655", "70736439.5", 1798027199999,
+     "54449748.48856", 148915, "35213306.1", "27108531.46095", "0"],
+    [1798027200000, "0.7655", "0.7697", "0.7532", "0.7616", "117719148.3", 1798041599999,
+     "89476457.69543", 253135, "57771847.4", "43903159.40574", "0"],
+    [1798041600000, "0.7616", "0.7742", "0.7608", "0.7702", "80928481.9", 1798055999999,
+     "62141287.75584", 181112, "40140119.0", "30820163.92449", "0"],
+    [1798056000000, "0.7703", "0.7776", "0.7680", "0.7750", "76567548.1", 1798070399999,
+     "59151701.40641", 159533, "40775346.1", "31504696.81957", "0"],
+    [1798070400000, "0.7749", "0.7796", "0.7716", "0.7790", "73100051.9", 1798084799999,
+     "56687729.84482", 136240, "41293431.8", "32023569.61940", "0"],
+    [1798084800000, "0.7790", "0.7907", "0.7777", "0.7897", "90539806.1", 1798099199999,
+     "71086234.89692", 170091, "45850074.2", "35992427.27607", "0"],
+    [1798099200000, "0.7897", "0.7940", "0.7837", "0.7885", "123677417.3", 1798113599999,
+     "97649925.82632", 196388, "63198784.6", "49903635.09493", "0"],
+    [1798113600000, "0.7884", "0.8256", "0.7867", "0.8200", "329286169.7", 1798127999999,
+     "265805719.12147", 469967, "170497944.3", "137635983.55636", "0"],
+    [1798128000000, "0.8201", "0.8213", "0.7941", "0.7974", "206981877.8", 1798142399999,
+     "167756877.21049", 433556, "99620694.7", "80758852.83840", "0"],
+    [1798142400000, "0.7974", "0.8143", "0.7914", "0.8108", "126407063.9", 1798156799999,
+     "101542585.00547", 289809, "67955758.5", "54580346.62672", "0"],
+]).encode()
+
+
 class FakeKlines:
-    """Stands in for urlopen against Binance's public klines: SOLUSDT's and 1000PEPEUSDT's daily,
+    """Stands in for urlopen against Binance's public klines: SOLUSDT's, 1000PEPEUSDT's and XRPUSDT's daily,
     1h and 4h candles. An interval named in `down` answers like an unreachable server."""
 
     BODIES = {
         ("SOLUSDT", "1d"): SOL_KLINES, ("SOLUSDT", "1h"): SOL_KLINES_1H, ("SOLUSDT", "4h"): SOL_KLINES_4H,
         ("1000PEPEUSDT", "1d"): PEPE_KLINES, ("1000PEPEUSDT", "1h"): PEPE_KLINES_1H,
         ("1000PEPEUSDT", "4h"): PEPE_KLINES_4H,
+        ("XRPUSDT", "1d"): XRP_KLINES, ("XRPUSDT", "1h"): XRP_KLINES_1H, ("XRPUSDT", "4h"): XRP_KLINES_4H,
     }
 
     def __init__(self, fail=False, down=()):
@@ -9484,9 +9804,13 @@ class DryRunsTest(unittest.TestCase):
                 mock.patch.object(server.urllib.request, "urlopen", side_effect=klines):
             return server.build_dry_runs()
 
-    def test_dry_runs_icon_stays_current_on_every_page_with_scanner_first_then_five_named_tabs(self):
+    def test_dry_runs_icon_stays_current_on_every_page_with_scanner_first_then_five_named_tabs_then_strategy_lab(self):
         pages = [("scanner", server.scanner_page({}))]
         pages += [(slug, server.dry_run_page(slug, {})) for slug, _name in DRY_RUN_TABS]
+        # Strategy Lab's own page and each pilot's page keep the same seven tabs, with Strategy Lab
+        # the current one on all of them.
+        pages += [("strategy-lab", server.strategy_lab_page({}))]
+        pages += [(run["slug"], server.dry_run_page(run["slug"], {})) for run in server.STRATEGY_LAB_RUNS]
         for slug, payload in pages:
             with self.subTest(slug=slug):
                 page = payload.decode()
@@ -9505,6 +9829,11 @@ class DryRunsTest(unittest.TestCase):
                             slug == "adaptive-volatility-trend",
                         ),
                         ("/dry-runs/kalman-supertrend", "Kalman SuperTrend Sentinel", slug == "kalman-supertrend"),
+                        (
+                            "/dry-runs/strategy-lab",
+                            "Strategy Lab",
+                            slug == "strategy-lab" or slug in server.STRATEGY_LAB_BY_SLUG,
+                        ),
                     ],
                 )
                 self.assertNotIn("perp-trial", page.lower())
@@ -9851,7 +10180,10 @@ class DryRunsTest(unittest.TestCase):
                 if verb == ["file", "pull"]:
                     # Pulled to standard output; nothing is written in the practice box or on the host.
                     self.assertEqual(argv[-1], "-")
-                    self.assertTrue(argv[incus + 3].startswith("openrig-sandbox/home/team/hummingbot/"))
+                    # The Strategy Lab pilots' runner state root is the one other place a file is pulled from.
+                    self.assertTrue(argv[incus + 3].startswith((
+                        "openrig-sandbox/home/team/hummingbot/", "openrig-sandbox/home/hummingbot/data/dry_run/",
+                    )))
                 elif verb[0] == "query":
                     # A records folder's list: with no --request, incus query sends a GET.
                     self.assertEqual(argv[incus + 1], "query")
@@ -11963,9 +12295,17 @@ class ScannerV3FollowersTest(unittest.TestCase):
             "amd-po3": "v6", "adaptive-volatility-trend": "v2",
         }
         read = {}
+        pilots = {}
         for path in box.pulled():
+            if path.startswith("openrig-sandbox/home/hummingbot/data/dry_run/"):
+                pilots.setdefault(path.split("/")[-3], []).append(path.split("/")[-1])
+                continue
             match = re.fullmatch(r"openrig-sandbox/home/team/hummingbot/([a-z0-9-]+)/data/dry_run/\1/(v\d+)/.+", path)
             read.setdefault(match.group(1), set()).add(match.group(2))
+        # No pilot has started, so each is looked at for its state.json alone, in both of its folders.
+        self.assertEqual(pilots, {run["slug"]: ["state.json"] for run in server.STRATEGY_LAB_RUNS})
+        for slug in pilots:
+            self.assertEqual(read.pop(slug), {"v1"})
         # Kalman SuperTrend's v4 is only looked at for its state.json, which is not there yet.
         self.assertEqual(read.pop("kalman-supertrend"), {"v4", "v3"})
         self.assertEqual(
@@ -12067,6 +12407,317 @@ class DryRunsOwnerReportTest(unittest.TestCase):
         )
         self.assertEqual(rounded_balances, Decimal("498.62"))
         self.assertEqual(rounded_pnl, Decimal("-1.38"))
+
+
+# HUD-173 owner request: the owner's list of Strategy Lab paper pilots, each with the pair it trades.
+# The slugs are the strategies' folder names in hummingbot-strategies, where each pilot's runner
+# writes its records under <slug>/v1.
+OWNER_PILOTS = (
+    ("force-led-cross", "Force-Led Cross", "SOL-USDT"),
+    ("sanshinsei-three-judges", "Sanshinsei Three Judges", "XRP-USDT"),
+    ("vob-volumetric-order-block", "VOB Volumetric Order Blocks", "SOL-USDT"),
+    ("multitimescale-zloop", "Multi-Timescale Z-Loop", "SOL-USDT"),
+    ("flow-led-flip", "Flow-Led Flip", "ETH-USDT"),
+    ("precision-sniper", "Precision Sniper", "BNB-USDT"),
+    ("widening-break", "Widening Break", "BTC-USDT"),
+    ("signed-crowd", "Signed Crowd", "SOL-USDT"),
+    ("apex-941-failed-breakdown", "Apex 941 Failed Breakdown", "SOL-USDT"),
+    ("nnfx-indicator-stack", "NNFX Indicator Stack", "XRP-USDT"),
+    ("value-area-80rule", "Value-Area 80% Rule", "SOL-USDT"),
+    ("obv-led-macd-cross", "OBV-Led MACD Cross (variant)", "SOL-USDT"),
+)
+PILOT_RUNNER_LINE = (
+    "/opt/conda/envs/hummingbot/bin/python "
+    "/home/hummingbot/data/dry_run/{slug}/v1/code/run_dry.py --strategy {slug} --version v1 "
+    "--deadline 1798732800\n"
+)
+PILOT_STARTED = {
+    "force-led-cross": {
+        "state.json": FORCE_LED_CROSS_STATE, "events.jsonl": FORCE_LED_CROSS_EVENTS,
+        "trades.jsonl": FORCE_LED_CROSS_TRADES,
+    },
+    "sanshinsei-three-judges": {"state.json": SANSHINSEI_STATE, "events.jsonl": SANSHINSEI_EVENTS},
+    "widening-break": {"state.json": WIDENING_BREAK_STATE, "events.jsonl": WIDENING_BREAK_EVENTS},
+    "flow-led-flip": {"state.json": FLOW_LED_FLIP_STATE_TORN},
+}
+# The practice box's listing with Force-Led Cross and Sanshinsei Three Judges running.
+PILOT_PROCESSES = "/sbin/docker-init -- sleep infinity\n" + "".join(
+    PILOT_RUNNER_LINE.format(slug=slug) for slug in ("force-led-cross", "sanshinsei-three-judges")
+)
+PILOT_FORBIDDEN_WORDS = ("/home/", "run_dry", "hb-paper-python", "--deadline", "openrig", "incus", "docker")
+
+
+class StrategyLabPilotsTest(unittest.TestCase):
+    """HUD-173 owner request: the Dry Runs page and the Dashboard Dry runs card display and track
+    the Strategy Lab paper pilots, read only. Each pilot is a standalone single-pair run whose own
+    records give its balance, open trade, closed trades and state; it reads Not started until its
+    state.json exists; and the five strategy rows and the Scanner stay as they were."""
+
+    def setUp(self):
+        server.reset_page_cache()
+        server.reset_dry_run_candles_cache()
+        self.addCleanup(server.reset_page_cache)
+        self.addCleanup(server.reset_dry_run_candles_cache)
+        keep_every_v1(self)
+
+    def snapshot(self, pilots=None, pilot_in="state", processes="", box=None):
+        self.box = box or FakePracticeBox(pilots=pilots, pilot_in=pilot_in, processes=processes)
+        with mock.patch.object(server.subprocess, "run", side_effect=self.box), \
+                mock.patch.object(server.urllib.request, "urlopen", side_effect=FakeKlines()), \
+                mock.patch.object(server.time, "time", return_value=DRY_ROW_READ_AT):
+            return server.build_dry_runs()
+
+    def dashboard(self, snapshot):
+        return server.dry_runs_row(snapshot, built_at=time.monotonic(), now_ms=int(DRY_ROW_READ_AT * 1000))
+
+    def pilot_pulls(self):
+        slugs = [slug for slug, _name, _pair in OWNER_PILOTS]
+        return [path for path in self.box.pulled() if any(f"/{slug}/" in path for slug in slugs)]
+
+    def pills(self, rows):
+        return {href.rsplit("/", 1)[1]: clean(row["pill"]) for href, row in rows.items()}
+
+    def test_pilots_are_the_owners_twelve_in_order_each_on_its_own_pair_and_folders(self):
+        runs = server.STRATEGY_LAB_RUNS
+        self.assertEqual([(run["slug"], run["name"], run["pair"]) for run in runs], list(OWNER_PILOTS))
+        slugs = [run["slug"] for run in runs]
+        self.assertEqual(len(set(slugs)), 12)
+        # A slug is a folder name, a --strategy value and a page path, so it takes no other characters.
+        self.assertTrue(all(re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug) for slug in slugs))
+        self.assertEqual(set(slugs) & ({"scanner", "strategy-lab"} | set(server.DRY_RUN_BY_SLUG)), set())
+        for run in runs:
+            slug = run["slug"]
+            with self.subTest(pilot=slug):
+                self.assertEqual(
+                    run["folders"],
+                    (
+                        f"/home/hummingbot/data/dry_run/{slug}/v1",
+                        f"/home/team/hummingbot/{slug}/data/dry_run/{slug}/v1",
+                    ),
+                )
+
+    def test_every_pilot_reads_not_started_until_its_state_json_exists(self):
+        records_only = {"force-led-cross": {"events.jsonl": FORCE_LED_CROSS_EVENTS}}
+        snapshot = self.snapshot(records_only, processes=PILOT_PROCESSES)
+        rows = lab_rows(self.dashboard(snapshot))
+        self.assertEqual(self.pills(rows), {slug: "Not started" for slug, _name, _pair in OWNER_PILOTS})
+        for row in rows.values():
+            self.assertEqual([clean(cell["text"]) for cell in row["cells"][1:7]], ["—"] * 6)
+        # Each pilot's state.json is looked for in both folders and nothing else is pulled, and
+        # the practice box's process list is not asked about while nothing has started.
+        expected = []
+        for slug, _name, _pair in OWNER_PILOTS:
+            expected += [
+                f"openrig-sandbox/home/hummingbot/data/dry_run/{slug}/v1/state.json",
+                f"openrig-sandbox/home/team/hummingbot/{slug}/data/dry_run/{slug}/v1/state.json",
+            ]
+        self.assertEqual(self.pilot_pulls(), expected)
+        self.assertEqual([call for call in self.box.calls if call[-3:] == ["ps", "-eo", "args"]], [])
+        page = visible_text(server.dry_run_page("force-led-cross", snapshot))
+        self.assertIn("Dry run has not started", page)
+        self.assertIn("This card picks up the paper run by itself once its state.json appears.", page)
+
+    def test_a_started_pilot_shows_its_own_balance_closed_trades_open_trade_and_state_on_the_dashboard(self):
+        snapshot = self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES)
+        markup = self.dashboard(snapshot)
+        rows = lab_rows(markup)
+        cells = lambda slug: [clean(cell["text"]) for cell in rows[f"/dry-runs/{slug}"]["cells"][1:7]]
+        # Force-Led Cross: balance $100.20 after one closed trade of +$0.20, a short on SOL open at
+        # 60.55 against the daily close of 60.62 (0.3303 SOL x 0.07 down).
+        self.assertEqual(clean(rows["/dry-runs/force-led-cross"]["pill"]), "Running")
+        self.assertEqual(
+            cells("force-led-cross"),
+            ["+$0.20", "$100.00", "$100.20", "1", "Short −$0.02", "6d 14h left of 7 days"],
+        )
+        self.assertEqual(clean(rows["/dry-runs/force-led-cross"]["meta"][1]), "+0.20% of start")
+        # Sanshinsei Three Judges trades XRP, so its short at 0.7996 is marked at XRP's 0.8108 close
+        # (25.0125 XRP x 0.0112 up), never SOL's.
+        self.assertEqual(clean(rows["/dry-runs/sanshinsei-three-judges"]["pill"]), "Running")
+        self.assertEqual(
+            cells("sanshinsei-three-judges"),
+            ["No closed trade yet", "$100.00", "$100.00", "0", "Short −$0.28", "6d 14h left of 7 days"],
+        )
+        # Widening Break's last tick is hours old and its runner is not in the process list.
+        self.assertEqual(clean(rows["/dry-runs/widening-break"]["pill"]), "Stopped")
+        self.assertEqual(cells("widening-break")[:4], ["No closed trade yet", "$100.00", "$100.00", "0"])
+        self.assertEqual(clean(rows["/dry-runs/widening-break"]["meta"][1]), "None")
+        # Flow-Led Flip's state.json is cut short: its figures are dashes, never zero.
+        self.assertEqual(cells("flow-led-flip"), ["—"] * 6)
+        # The other eight have no files yet.
+        for slug, _name, _pair in OWNER_PILOTS:
+            if slug not in PILOT_STARTED:
+                with self.subTest(pilot=slug):
+                    self.assertEqual(clean(rows[f"/dry-runs/{slug}"]["pill"]), "Not started")
+                    self.assertEqual(cells(slug), ["—"] * 6)
+        # The totals add only the three pilots read: $100.20 + $100.00 + $100.00.
+        self.assertIn(
+            "Strategy Lab pilots total</strong> &middot; 4 of 12 pilots started &middot; Paper balance $300.20 "
+            "&middot; Paper P&amp;L +$0.20 &middot; 1 closed trade &middot; 2 open positions "
+            "&middot; 1 started but not read",
+            markup,
+        )
+
+    def test_the_five_strategy_rows_and_their_totals_read_the_same_with_or_without_pilots(self):
+        before = self.dashboard(self.snapshot())
+        after = self.dashboard(self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES))
+        self.assertEqual(
+            sorted(dry_rows(after)),
+            [f"/dry-runs/{slug}" for slug, _name in sorted(DRY_RUN_TABS)],
+        )
+        self.assertEqual(dry_rows(after), dry_rows(before))
+        totals = re.compile(r'<p class="row-note dry-totals"><strong>Paper runs total</strong>.*?</p>')
+        self.assertEqual(totals.search(after).group(0), totals.search(before).group(0))
+        self.assertIn('href="/dry-runs/scanner"', after)
+
+    def test_the_strategy_lab_page_lists_every_pilot_with_the_same_figures_as_the_dashboard(self):
+        snapshot = self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES)
+        page = server.strategy_lab_page(snapshot, built_at=time.monotonic())
+        shell = parse_shell(page)
+        self.assertEqual(shell.heading, "Strategy Lab")
+        lab = lab_rows(page)
+        dashboard = lab_rows(self.dashboard(snapshot))
+        self.assertEqual(list(lab), [f"/dry-runs/{slug}" for slug, _name, _pair in OWNER_PILOTS])
+        for href, row in dashboard.items():
+            with self.subTest(pilot=href):
+                self.assertEqual(clean(lab[href]["pill"]), clean(row["pill"]))
+                self.assertEqual(
+                    [clean(cell["text"]) for cell in lab[href]["cells"][1:6]],
+                    [clean(cell["text"]) for cell in row["cells"][1:6]],
+                )
+
+    def test_a_pilots_own_page_shows_its_run_and_pair_alone(self):
+        snapshot = self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES)
+        flc = visible_text(server.dry_run_page("force-led-cross", snapshot))
+        self.assertIn("A Strategy Lab paper pilot: one standalone run on SOL-USDT, not part of the scanner.", flc)
+        self.assertIn("Paper run · Force-Led Cross Running Paper Run v1 Binance perps SOL-USDT", flc)
+        self.assertIn("SOL price now $60.62", flc)
+        self.assertIn("Paper P&L +$0.20 +0.20% of start Start capital $100.00", flc)
+        self.assertIn("Paper balance $100.20", flc)
+        self.assertIn("Open position Short −$0.02 unrealised", flc)
+        # The open short, then the one closed long: 0.3364 SOL bought at 59.44 and sold at 60.12 on a SAR flip.
+        self.assertIn("SOL Short — — $20.00 60.55 60.62 −$0.02", flc)
+        self.assertIn("SOL Long — — $20.00 59.44 60.12 $0.02 $100.20 +$0.20 SAR flip", flc)
+        self.assertNotIn("XRP", flc)
+        xrp = visible_text(server.dry_run_page("sanshinsei-three-judges", snapshot))
+        self.assertIn("one standalone run on XRP-USDT", xrp)
+        self.assertIn("XRP price now $0.8108", xrp)
+        self.assertIn("Paper balance $100.00", xrp)
+        self.assertIn("XRP Short — — $20.00 0.7996 0.8108 −$0.28", xrp)
+        self.assertIn("No closed trades yet", xrp)
+        self.assertNotIn("SOL", xrp)
+        self.assertNotIn("59.44", xrp)
+        # A stopped pilot with nothing open says so and keeps its own balance.
+        widening = visible_text(server.dry_run_page("widening-break", snapshot))
+        self.assertIn("Widening Break Stopped Paper Run v1 Binance perps BTC-USDT", widening)
+        self.assertIn("No open trades", widening)
+        self.assertIn("Paper balance $100.00", widening)
+
+    def test_a_pilot_whose_state_file_cannot_be_read_shows_dashes_and_a_plain_message(self):
+        snapshot = self.snapshot({"flow-led-flip": PILOT_STARTED["flow-led-flip"]}, processes=PILOT_PROCESSES)
+        page = visible_text(server.dry_run_page("flow-led-flip", snapshot))
+        self.assertIn("The dry-run file was not read", page)
+        self.assertIn("Paper balance — Start capital plus closed paper trades", page)
+        self.assertNotIn("$0.00", page)
+        self.assertNotIn("$100", page)
+        markup = self.dashboard(snapshot)
+        self.assertIn("&middot; 1 started but not read", markup)
+        self.assertNotIn("Paper balance $", re.search(r"Strategy Lab pilots total.*?</p>", markup).group(0))
+
+    def test_a_pilot_is_running_stopped_or_too_old_by_its_runner_and_its_newest_tick(self):
+        both = {slug: PILOT_STARTED[slug] for slug in ("force-led-cross", "widening-break")}
+        listed = "".join(PILOT_RUNNER_LINE.format(slug=slug) for slug in both)
+        cases = [
+            # (processes, Force-Led Cross's tick is 11 s old, Widening Break's is 6 h old)
+            ("runners both listed", listed, "Running", "Data too old"),
+            ("no runner listed", "/sbin/docker-init -- sleep infinity\n", "Running", "Stopped"),
+            ("listing unreadable", None, "Running", "Data too old"),
+        ]
+        for words, processes, fresh, old in cases:
+            with self.subTest(words):
+                rows = lab_rows(self.dashboard(self.snapshot(both, processes=processes)))
+                self.assertEqual(clean(rows["/dry-runs/force-led-cross"]["pill"]), fresh)
+                self.assertEqual(clean(rows["/dry-runs/widening-break"]["pill"]), old)
+
+    def test_a_pilot_is_read_from_its_staged_folder_when_its_state_root_holds_nothing(self):
+        snapshot = self.snapshot({"force-led-cross": PILOT_STARTED["force-led-cross"]}, pilot_in="staged")
+        rows = lab_rows(self.dashboard(snapshot))
+        self.assertEqual(
+            [clean(cell["text"]) for cell in rows["/dry-runs/force-led-cross"]["cells"][1:5]],
+            ["+$0.20", "$100.00", "$100.20", "1"],
+        )
+        flc = [path for path in self.pilot_pulls() if "/force-led-cross/" in path]
+        self.assertEqual(
+            flc[:3],
+            [
+                "openrig-sandbox/home/hummingbot/data/dry_run/force-led-cross/v1/state.json",
+                "openrig-sandbox/home/team/hummingbot/force-led-cross/data/dry_run/force-led-cross/v1/state.json",
+                "openrig-sandbox/home/team/hummingbot/force-led-cross/data/dry_run/force-led-cross/v1/events.jsonl",
+            ],
+        )
+
+    def test_pilots_are_read_with_file_pulls_and_one_process_listing_and_nothing_is_changed(self):
+        self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES)
+        changing = {"push", "delete", "start", "stop", "restart", "kill", "rm", "edit", "create", "launch", "config"}
+        for call in self.box.calls:
+            self.assertEqual(changing & set(call), set(), call)
+        for path in self.pilot_pulls():
+            (call,) = [call for call in self.box.calls if path in call]
+            self.assertEqual(call[call.index("pull") + 2], "-", call)
+        listings = [call for call in self.box.calls if call[-3:] == ["ps", "-eo", "args"]]
+        self.assertEqual(len(listings), 1)
+        self.assertEqual(listings[0][-4], "--")
+
+    def test_pilot_pages_show_no_folder_path_process_command_or_container_name(self):
+        snapshot = self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES)
+        pages = [server.strategy_lab_page(snapshot, built_at=time.monotonic())]
+        pages += [server.dry_run_page(slug, snapshot) for slug, _name, _pair in OWNER_PILOTS]
+        pages.append(server.strategy_lab_section(snapshot, "", int(DRY_ROW_READ_AT * 1000)))
+        for index, page in enumerate(pages):
+            markup = page.decode() if isinstance(page, bytes) else page
+            for word in PILOT_FORBIDDEN_WORDS:
+                with self.subTest(page=index, word=word):
+                    self.assertNotIn(word, markup.lower())
+
+    def test_the_process_listing_names_a_runner_only_by_its_exact_strategy_argument(self):
+        listing = (
+            "/sbin/init\n"
+            + PILOT_RUNNER_LINE.format(slug="force-led-cross")
+            + "/opt/conda/envs/hummingbot/bin/python run_dry.py --strategy sanshinsei-three-judges --version v1\n"
+            + "/opt/conda/envs/hummingbot/bin/python run_dry.py --strategy=signed-crowd --version v1\n"
+            + "/opt/conda/envs/hummingbot/bin/python run_dry.py --strategy force-led-cross-2 --version v1\n"
+            + "tail -f /home/hummingbot/data/dry_run/widening-break/v1/events.jsonl --strategy widening-break\n"
+        )
+        self.assertEqual(
+            server.parse_pilot_processes(listing),
+            {"force-led-cross", "sanshinsei-three-judges", "signed-crowd", "force-led-cross-2"},
+        )
+
+    def test_the_strategy_lab_and_every_pilot_page_are_served_on_their_own_paths(self):
+        def get(path):
+            sent = []
+            direct_handler(path, sent.append).do_GET()
+            return sent[0]
+
+        server.PAGE_STATE["dashboard"].update(rows=[], problem="", built_at=time.monotonic())
+        with mock.patch.object(server, "schedule_page_refresh"):
+            # First visit: the snapshot is still building, so the shell and tabs answer at once.
+            body = get("/dry-runs/force-led-cross")
+            self.assertIn("Loading the dry run", visible_text(body))
+            self.assertEqual(parse_shell(body).heading, "Force-Led Cross")
+            body = get("/dry-runs/strategy-lab")
+            self.assertIn("Loading the dry run", visible_text(body))
+            self.assertEqual(parse_shell(body).heading, "Strategy Lab")
+            snapshot = self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES)
+            server.PAGE_STATE["dryruns"].update(runs=snapshot, problem="", built_at=time.monotonic())
+            body = get("/dry-runs/strategy-lab")
+            self.assertEqual(parse_shell(body).heading, "Strategy Lab")
+            self.assertEqual(len(lab_rows(body)), 12)
+            for slug, name, _pair in OWNER_PILOTS:
+                path = f"/dry-runs/{slug}"
+                body = get(path)
+                self.assertEqual(parse_shell(body).heading, name, path)
+                self.assertIn(f'<article class="card btc-card dry-card" data-style="dry" data-run="{slug}">', body.decode())
+            self.assertEqual(len(lab_rows(get("/"))), 12)
 
 
 class FakeServer:
