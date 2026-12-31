@@ -12460,10 +12460,10 @@ class StrategyLabPilotsTest(unittest.TestCase):
         self.addCleanup(server.reset_dry_run_candles_cache)
         keep_every_v1(self)
 
-    def snapshot(self, pilots=None, pilot_in="state", processes="", box=None):
+    def snapshot(self, pilots=None, pilot_in="state", processes="", box=None, klines=None):
         self.box = box or FakePracticeBox(pilots=pilots, pilot_in=pilot_in, processes=processes)
         with mock.patch.object(server.subprocess, "run", side_effect=self.box), \
-                mock.patch.object(server.urllib.request, "urlopen", side_effect=FakeKlines()), \
+                mock.patch.object(server.urllib.request, "urlopen", side_effect=klines or FakeKlines()), \
                 mock.patch.object(server.time, "time", return_value=DRY_ROW_READ_AT):
             return server.build_dry_runs()
 
@@ -12585,31 +12585,350 @@ class StrategyLabPilotsTest(unittest.TestCase):
                     [clean(cell["text"]) for cell in row["cells"][1:6]],
                 )
 
+    # HUD-178 owner request: a pilot's page follows the BTC Spot Directional layout, so every pilot is
+    # tracked the same way. The fixtures are the pilots' records and Binance's candles of Dec 22 to 24.
+    def pilot_page(self, snapshot, slug):
+        with mock.patch.object(server.time, "time", return_value=DRY_ROW_READ_AT):
+            return server.dry_run_page(slug, snapshot).decode()
+
+    def pilot_card(self, snapshot, slug):
+        markup = self.pilot_page(snapshot, slug)
+        start = markup.index('<article class="card btc-card dry-card"')
+        return parse_tree(markup[start:markup.index("</article>", start) + len("</article>")]).find("article")[0]
+
+    @staticmethod
+    def spaced(node):
+        """A node's child elements' text, one space apart, as a reader sees a stat's lines."""
+        return " ".join(child.text() for child in node.children if isinstance(child, TreeNode))
+
+    @staticmethod
+    def tx_table(panel):
+        """A trades panel's headings and its rows' cell text."""
+        return (
+            [th.text() for th in panel.find("th")],
+            [[td.text() for td in row.find("td")] for row in panel.find("tbody")[0].find("tr")],
+        )
+
+    def test_a_pilots_page_follows_the_btc_spot_directional_layout_in_its_order(self):
+        snapshot = self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES)
+        card = self.pilot_card(snapshot, "force-led-cross")
+        # Header, main block, four-stat strip, then the two trade tables: the BTC card's order, with no
+        # Paper run figures block and no strategy-tab section in between.
+        self.assertEqual(
+            [(node.tag, node.attrs["class"]) for node in card.children if isinstance(node, TreeNode)],
+            [("header", "btc-head"), ("div", "btc-main"), ("section", "btc-status"),
+             ("section", "btc-tx"), ("section", "btc-tx")],
+        )
+        self.assertEqual(card.find("h2")[0].text(), "Force-Led Cross")
+        self.assertEqual(
+            [tag.text() for tag in card.find("div", cls="tags")[0].children if isinstance(tag, TreeNode)],
+            ["Running", "Paper", "Run v1"],
+        )
+        venue = card.find("div", cls="btc-venue")[0]
+        self.assertEqual([node.text() for node in venue.children], ["Binance perps", "SOL-USDT"])
+        price = card.find("div", cls="btc-price")[0]
+        self.assertEqual(price.find("span", cls="btc-now-label")[0].text(), "SOL price now")
+        self.assertEqual(price.find("strong")[0].text(), "$60.62")
+        main = card.find("div", cls="btc-main")[0]
+        self.assertEqual(
+            [(node.tag, node.attrs.get("class")) for node in main.children],
+            [("section", "btc-chart-panel"), ("aside", "btc-side")],
+        )
+        self.assertEqual(
+            [tile.find("h3")[0].text() for tile in main.find("aside")[0].find("section")],
+            ["Start capital", "P&L", "Position · paper"],
+        )
+        self.assertEqual(
+            [stat.find("h3")[0].text() for stat in card.find("section", cls="btc-status")[0].find("div", cls="st")],
+            ["Paper balance", "Open position", "Closed trades", "Events · deadline"],
+        )
+        self.assertEqual(
+            [panel.find("h3")[0].text() for panel in card.find("section", cls="btc-tx")],
+            ["Open trades", "Closed trades"],
+        )
+        # What the strategy tabs' card has, and the pilot page no longer does.
+        self.assertEqual(card.find(cls="dry-figs") + card.find(cls="sc-part") + card.find(cls="sc-table"), [])
+        self.assertNotIn("Paper run figures", card.text())
+        self.assertEqual(card.find("button", cls="ot-toggle"), [])
+
+    def test_a_pilots_chart_is_its_own_pairs_daily_candles_with_btc_ranges_and_an_ohlc_readout(self):
+        snapshot = self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES)
+        panel = self.pilot_card(snapshot, "sanshinsei-three-judges").find("section", cls="btc-chart-panel")[0]
+        self.assertEqual(panel.attrs["aria-label"], "XRP-USDT daily chart")
+        self.assertEqual(panel.find("h3")[0].text(), "XRP-USDT · Daily")
+        self.assertEqual(
+            [(b.attrs["data-range"], b.attrs["aria-pressed"], b.text()) for b in panel.find("button")],
+            [("30d", "true", "30D"), ("90d", "false", "90D"), ("1y", "false", "1Y")],
+        )
+        # XRP's own newest daily candle (Dec 24), never SOL's.
+        self.assertEqual(panel.find("p", cls="readout")[0].text(), "Dec 24 O 0.7749 H 0.8256 L 0.7716 C 0.8108")
+        shown = panel.find("div", cls="btc-range-panel")
+        self.assertEqual([(div.attrs["data-range"], "hidden" in div.attrs) for div in shown],
+                         [("30d", False), ("90d", True), ("1y", True)])
+        for div in shown:
+            wide, narrow = div.find("svg")
+            self.assertEqual(
+                [wide.attrs["aria-label"], narrow.attrs["aria-label"]],
+                [f"XRP-USDT Daily candles, {div.attrs['data-range'].upper()}"] * 2,
+            )
+            self.assertEqual(len(wide.find("g", cls="candle")), 3)
+            self.assertEqual(len(narrow.find("g", cls="candle")), 3)
+            # Price now is the newest daily close, as the tag on the right.
+            self.assertEqual([t.text() for t in wide.find("text", cls="now-t")], ["0.8108"])
+        self.assertEqual(
+            panel.find("p", cls="chart-legend")[0].text(), "Open paper entry▼▲Paper sells and buys appear here"
+        )
+
+    def test_a_pilots_chart_marks_its_open_entry_and_each_closed_trades_fills(self):
+        snapshot = self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES)
+        panel = self.pilot_card(snapshot, "force-led-cross").find("section", cls="btc-chart-panel")[0]
+        for div in panel.find("div", cls="btc-range-panel"):
+            for svg in div.find("svg"):
+                with self.subTest(range=div.attrs["data-range"], svg=svg.attrs["class"]):
+                    # The open short: a dashed sell line at its entry price. Its fill is at 12:20 AM UTC on
+                    # Dec 25, after the newest daily candle opened, so no triangle is drawn for it.
+                    self.assertEqual(svg.find("line", cls="entry-l")[0].attrs["class"], "entry-l dn")
+                    self.assertEqual([t.text() for t in svg.find("text", cls="lvl")], ["Paper sell 60.55"])
+                    # The closed long: bought at 59.44 and sold at 60.12 on Dec 24 (UTC), both on that day's candle.
+                    buy, sell = svg.find("polygon", cls="mark-buy"), svg.find("polygon", cls="mark-sell")
+                    self.assertEqual([m.find("title")[0].text() for m in buy],
+                                     ["Paper buy at 59.44 · opens a long · Dec 25, 1:00 AM"])
+                    self.assertEqual([m.find("title")[0].text() for m in sell],
+                                     ["Paper sell at 60.12 · closes the long · Dec 25, 6:20 AM"])
+                    day = [g for g in svg.find("g", cls="candle") if g.find("title")[0].text().startswith("Dec 24 ")]
+                    candle_x = float(day[0].find("line")[0].attrs["x1"])
+                    for mark in buy + sell:
+                        self.assertAlmostEqual(float(mark.attrs["points"].split()[0].split(",")[0]), candle_x, delta=0.06)
+                    # The buy points up (apex above its price) and the sell down (apex below it).
+                    up = [float(p.split(",")[1]) for p in buy[0].attrs["points"].split()]
+                    down = [float(p.split(",")[1]) for p in sell[0].attrs["points"].split()]
+                    self.assertLess(up[0], up[1])
+                    self.assertGreater(down[0], down[1])
+
+    def test_a_closed_trades_fills_are_marks_by_side_and_only_for_its_own_pair_and_newest_fifty(self):
+        def line(side, opened, closed, pair="XRP-USDT"):
+            row = {"pair": pair, "side": side, "entry_price": "0.80", "entry_ts_utc": opened}
+            if closed is not None:
+                row.update(exit_price="0.81", exit_ts_utc=closed)
+            return json.dumps(row) + "\n"
+
+        def marks_of(lines):
+            paper = {"trades": server.parse_dry_run_trades(lines.encode())}
+            return server.pilot_chart_marks(paper, "XRP-USDT")
+
+        # 01:00 and 05:00 UTC on Dec 24 are 1798074000000 and 1798088400000 ms; a short opens with a
+        # paper sell and closes with a paper buy.
+        self.assertEqual(
+            [(m["ms"], str(m["price"]), m["buy"], m["label"]) for m in marks_of(
+                line("SELL", "2026-12-24T01:00:00+00:00", "2026-12-24T05:00:00+00:00"))],
+            [
+                (1798074000000, "0.80", False, "Paper sell at 0.80 · opens a short · Dec 24, 9:00 AM"),
+                (1798088400000, "0.81", True, "Paper buy at 0.81 · closes the short · Dec 24, 1:00 PM"),
+            ],
+        )
+        # A long opens with a buy and closes with a sell.
+        self.assertEqual(
+            [m["buy"] for m in marks_of(line("BUY", "2026-12-24T01:00:00+00:00", "2026-12-24T05:00:00+00:00"))],
+            [True, False],
+        )
+        # A trade with no exit recorded marks its entry alone; another pair's trade is left off.
+        rows = line("BUY", "2026-12-24T01:00:00+00:00", None) + line(
+            "BUY", "2026-12-24T02:00:00+00:00", "2026-12-24T03:00:00+00:00", pair="SOL-USDT"
+        )
+        self.assertEqual([m["ms"] for m in marks_of(rows)], [1798074000000])
+        # Sixty closed trades an hour apart: the newest fifty are marked, two fills each, so the first
+        # mark is trade 11's entry, ten hours after the first trade's.
+        sixty = "".join(
+            json.dumps({
+                "pair": "XRP-USDT", "side": "BUY", "entry_price": "0.80", "exit_price": "0.81",
+                "entry_ts_utc": 1798074000 + hour * 3600, "exit_ts_utc": 1798074000 + hour * 3600 + 1800,
+            }) + "\n"
+            for hour in range(60)
+        )
+        marks = marks_of(sixty)
+        self.assertEqual(len(marks), 100)
+        self.assertEqual(marks[0]["ms"], 1798074000000 + 10 * 3_600_000)
+
+    def test_a_chart_draws_a_mark_only_on_a_candle_it_covers_and_leaves_the_price_axis_alone_for_others(self):
+        candles = server.normalize_btc_candles(json.loads(SOL_KLINES), keep=3)
+        self.assertEqual(len(candles), 3)
+        inside = {"ms": 1798074000000, "price": Decimal("60.10"), "buy": True, "label": "inside"}
+        # A fill a month before the shown days, and one priced far above them, would stretch the axis.
+        before = {"ms": 1795400000000, "price": Decimal("500"), "buy": False, "label": "before"}
+        plain = server.dry_run_chart_svg(candles, None, None, False, "30D", "SOL-USDT", "1d")
+        self.assertEqual(server.dry_run_chart_svg(candles, None, None, False, "30D", "SOL-USDT", "1d", [before]), plain)
+        drawn = server.dry_run_chart_svg(candles, None, None, False, "30D", "SOL-USDT", "1d", [inside, before])
+        self.assertEqual(re.findall(r'<polygon [^>]*class="(mark mark-[a-z]+)"', drawn), ["mark mark-buy"])
+        self.assertIn("<title>inside</title>", drawn)
+        self.assertNotIn("before", drawn)
+
+    def test_a_pilots_trades_are_two_tables_in_the_transactions_style_with_its_own_columns(self):
+        snapshot = self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES)
+        card = self.pilot_card(snapshot, "force-led-cross")
+        opened, closed = card.find("section", cls="btc-tx")
+        self.assertEqual(opened.attrs["aria-label"], "Paper run open trades")
+        self.assertEqual(opened.find("p", cls="tx-note")[0].text(), "1 open · Manila time")
+        headings, rows = self.tx_table(opened)
+        self.assertEqual(headings, ["Opened", "Side", "Size", "Entry price", "Price now", "Unrealised", "Stop-loss"])
+        # The short opened at 60.55, 0.3303 SOL, against the 60.62 close: 0.0231 down on $20.00.
+        self.assertEqual(rows, [["Dec 25, 8:20 AM", "Short", "$20.00", "60.55", "60.62", "−$0.02 −0.12%", "—"]])
+        self.assertEqual(opened.find("span", cls="tx-side")[0].attrs["class"], "tx-side sell")
+        self.assertEqual(closed.attrs["aria-label"], "Paper run closed trades")
+        self.assertEqual(closed.find("p", cls="tx-note")[0].text(), "1 closed · newest first, Manila time")
+        headings, rows = self.tx_table(closed)
+        self.assertEqual(
+            headings,
+            ["Closed", "Side", "Entry price", "Exit price", "Size", "Fee", "Result", "Total value", "Why it closed"],
+        )
+        self.assertEqual(
+            rows, [["Dec 25, 6:20 AM", "Long", "59.44", "60.12", "$20.00", "$0.02", "+$0.20", "$100.20", "SAR flip"]]
+        )
+        self.assertEqual(closed.find("span", cls="tx-side")[0].attrs["class"], "tx-side buy")
+        self.assertEqual(closed.find("td", cls="tx-value")[0].text(), "$100.20")
+        # A pilot has no metrics feed, so neither table has a column for one.
+        for panel in (opened, closed):
+            self.assertEqual({"Market direction", "Trend alignment", "Holding (minutes)", "Coin"} & set(self.tx_table(panel)[0]), set())
+        # Another pilot's own trades alone: Sanshinsei Three Judges has one short open and nothing closed.
+        xrp = self.pilot_card(snapshot, "sanshinsei-three-judges").find("section", cls="btc-tx")
+        self.assertEqual(
+            self.tx_table(xrp[0])[1],
+            [["Dec 25, 5:00 AM", "Short", "$20.00", "0.7996", "0.8108", "−$0.28 −1.40%", "—"]],
+        )
+        self.assertEqual(xrp[1].find("p", cls="tx-empty")[0].text(), "No closed trades yet")
+        widening = self.pilot_card(snapshot, "widening-break").find("section", cls="btc-tx")
+        self.assertEqual([p.find("p", cls="tx-empty")[0].text() for p in widening], ["No open trades", "No closed trades yet"])
+
+    def test_a_pilots_strip_reads_the_dashboard_rows_figures_and_adds_its_events_and_deadline(self):
+        snapshot = self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES)
+        row = lab_rows(self.dashboard(snapshot))["/dry-runs/force-led-cross"]
+        paper_balance, closed, position = [clean(cell["text"]) for cell in row["cells"][3:6]]
+        strip = self.pilot_card(snapshot, "force-led-cross").find("section", cls="btc-status")[0]
+        stats = [self.spaced(stat) for stat in strip.find("div", cls="st")]
+        self.assertEqual(
+            stats,
+            [
+                f"Paper balance {paper_balance} Start capital plus closed paper trades",
+                f"Open position {position} unrealised, before fees and funding",
+                f"Closed trades {closed} Closed paper trades so far",
+                "Events · deadline 1 start · 2 entry Last: entry, Dec 25, 8:20 AM "
+                "Ends Jan 1, 12:00 AM · 6d 14h left of 7 days",
+            ],
+        )
+        self.assertEqual((paper_balance, closed, position), ("$100.20", "1", "Short −$0.02"))
+
+    def test_a_long_run_lists_its_newest_fifty_closed_trades_first_and_says_how_many_there_are(self):
+        # Sixty SOL longs an hour apart from 01:00 UTC on Dec 24, each closed half an hour after it opened.
+        sixty = "".join(
+            json.dumps({
+                "pair": "SOL-USDT", "side": "BUY", "entry_price": "60.00", "exit_price": "60.50",
+                "entry_ts_utc": 1798074000 + hour * 3600, "exit_ts_utc": 1798074000 + hour * 3600 + 1800,
+            }) + "\n"
+            for hour in range(60)
+        )
+        pilots = {"force-led-cross": {**PILOT_STARTED["force-led-cross"], "trades.jsonl": sixty.encode()}}
+        card = self.pilot_card(self.snapshot(pilots, processes=PILOT_PROCESSES), "force-led-cross")
+        closed = card.find("section", cls="btc-tx")[1]
+        self.assertEqual(
+            closed.find("p", cls="tx-note")[0].text(),
+            "60 closed · newest first, Manila time · latest 50 shown",
+        )
+        shown = [row[0] for row in self.tx_table(closed)[1]]
+        self.assertEqual(len(shown), 50)
+        # The last trade closed at 12:30 UTC on Dec 26 (8:30 PM Manila); the fiftieth newest, trade 11,
+        # closed at 11:30 UTC on Dec 24 (7:30 PM Manila).
+        self.assertEqual((shown[0], shown[-1]), ("Dec 26, 8:30 PM", "Dec 24, 7:30 PM"))
+
+    def test_a_pilot_that_has_not_started_or_cannot_be_read_keeps_the_layout_with_dashes_and_a_message(self):
+        snapshot = self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES)
+        dash = "—"
+        card = self.pilot_card(snapshot, "signed-crowd")
+        self.assertEqual(
+            [(node.tag, node.attrs["class"]) for node in card.children if isinstance(node, TreeNode)],
+            [("div", "dry-note"), ("header", "btc-head"), ("div", "btc-main"), ("p", "dry-config"),
+             ("section", "btc-status"), ("section", "btc-tx"), ("section", "btc-tx")],
+        )
+        self.assertEqual(card.find("div", cls="dry-note")[0].text(), "Dry run has not started")
+        self.assertEqual(card.find("span", cls="dry-state")[0].text(), "Not started")
+        strip = [self.spaced(stat) for stat in card.find("div", cls="st")]
+        self.assertEqual(
+            strip,
+            [f"Paper balance {dash} Start capital plus closed paper trades", f"Open position {dash} Not started",
+             f"Closed trades {dash} Not started", f"Events · deadline {dash} Not started"],
+        )
+        self.assertEqual(
+            [p.find("p", cls="tx-empty")[0].text() for p in card.find("section", cls="btc-tx")],
+            ["Dry run has not started"] * 2,
+        )
+        # No zero stands in for a figure that was not read.
+        self.assertNotIn("$0.00", card.text())
+        # A cut-short state.json says so in both tables and the strip and keeps the page whole.
+        torn = self.pilot_card(snapshot, "flow-led-flip")
+        self.assertEqual(
+            [p.find("p", cls="tx-empty")[0].text() for p in torn.find("section", cls="btc-tx")],
+            ["The dry-run file was not read"] * 2,
+        )
+        self.assertEqual(
+            self.spaced(torn.find("div", cls="st")[3]), f"Events · deadline {dash} Dry-run file not read"
+        )
+
+    def test_a_pilot_whose_pair_has_no_candles_says_the_chart_is_unavailable_and_keeps_its_tables(self):
+        snapshot = self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES, klines=FakeKlines(fail=True))
+        card = self.pilot_card(snapshot, "force-led-cross")
+        panel = card.find("section", cls="btc-chart-panel")[0]
+        self.assertEqual(panel.find("div", cls="btc-chart-empty")[0].text(), "Chart unavailable right now")
+        self.assertEqual(panel.find("button"), [])
+        self.assertEqual(card.find("strong", cls="btc-now-price")[0].text(), "—")
+        self.assertEqual(card.find("span", cls="btc-now-change")[0].text(), "Price unavailable right now")
+        # Without a price the open short has no unrealised result, shown as a dash and never a zero.
+        self.assertEqual(self.tx_table(card.find("section", cls="btc-tx")[0])[1][0][4:6], ["—", "—"])
+        self.assertEqual(self.tx_table(card.find("section", cls="btc-tx")[1])[1][0][6], "+$0.20")
+
+    def test_pilot_pages_only_display_and_the_strategy_tabs_keep_their_own_paper_run_card(self):
+        snapshot = self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES)
+        for slug, _name, _pair in OWNER_PILOTS:
+            with self.subTest(pilot=slug):
+                markup = self.pilot_page(snapshot, slug)
+                card = self.pilot_card(snapshot, slug)
+                # The only controls are the chart's three range buttons: nothing trades, starts or stops.
+                self.assertNotIn("<form", markup)
+                self.assertIn([button.text() for button in card.find("button")], ([], ["30D", "90D", "1Y"]))
+                self.assertEqual({button.attrs["type"] for button in card.find("button")} - {"button"}, set())
+                self.assertEqual(card.find("a") + card.find("input"), [])
+                self.assertIn(server.BTC_RANGE_SCRIPT, markup)
+                self.assertNotIn(server.OT_CHART_SCRIPT, markup)
+        for slug, _name in DRY_RUN_TABS:
+            with self.subTest(tab=slug):
+                markup = self.pilot_page(snapshot, slug)
+                self.assertIn('class="sc-part dry-figs"', markup)
+                self.assertIn("Paper run figures", visible_text(markup))
+                self.assertIn(server.OT_CHART_SCRIPT, markup)
+                self.assertNotIn('class="btc-tx"', markup)
+
     def test_a_pilots_own_page_shows_its_run_and_pair_alone(self):
         snapshot = self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES)
-        flc = visible_text(server.dry_run_page("force-led-cross", snapshot))
+        flc = visible_text(self.pilot_page(snapshot, "force-led-cross"))
         self.assertIn("A Strategy Lab paper pilot: one standalone run on SOL-USDT, not part of the scanner.", flc)
-        self.assertIn("Paper run · Force-Led Cross Running Paper Run v1 Binance perps SOL-USDT", flc)
-        self.assertIn("SOL price now $60.62", flc)
-        self.assertIn("Paper P&L +$0.20 +0.20% of start Start capital $100.00", flc)
+        self.assertIn("Force-Led Cross Running Paper Run v1 Binance perps SOL-USDT SOL price now $60.62", flc)
+        self.assertIn("Start capital $100.00", flc)
+        self.assertIn("P&L +$0.20 1 closed trade", flc)
         self.assertIn("Paper balance $100.20", flc)
-        self.assertIn("Open position Short −$0.02 unrealised", flc)
+        self.assertIn("Open position Short \u2212$0.02 unrealised", flc)
         # The open short, then the one closed long: 0.3364 SOL bought at 59.44 and sold at 60.12 on a SAR flip.
-        self.assertIn("SOL Short — — $20.00 60.55 60.62 −$0.02", flc)
-        self.assertIn("SOL Long — — $20.00 59.44 60.12 $0.02 $100.20 +$0.20 SAR flip", flc)
+        self.assertIn("Dec 25, 8:20 AM Short $20.00 60.55 60.62 \u2212$0.02 \u22120.12%", flc)
+        self.assertIn("Dec 25, 6:20 AM Long 59.44 60.12 $20.00 $0.02 +$0.20 $100.20 SAR flip", flc)
         self.assertNotIn("XRP", flc)
-        xrp = visible_text(server.dry_run_page("sanshinsei-three-judges", snapshot))
+        xrp = visible_text(self.pilot_page(snapshot, "sanshinsei-three-judges"))
         self.assertIn("one standalone run on XRP-USDT", xrp)
         self.assertIn("XRP price now $0.8108", xrp)
         self.assertIn("Paper balance $100.00", xrp)
-        self.assertIn("XRP Short — — $20.00 0.7996 0.8108 −$0.28", xrp)
-        self.assertIn("No closed trades yet", xrp)
+        self.assertIn("Dec 25, 5:00 AM Short $20.00 0.7996 0.8108 \u2212$0.28 \u22121.40%", xrp)
+        self.assertIn("Closed trades No closed trades yet", xrp)
         self.assertNotIn("SOL", xrp)
         self.assertNotIn("59.44", xrp)
         # A stopped pilot with nothing open says so and keeps its own balance.
-        widening = visible_text(server.dry_run_page("widening-break", snapshot))
+        widening = visible_text(self.pilot_page(snapshot, "widening-break"))
         self.assertIn("Widening Break Stopped Paper Run v1 Binance perps BTC-USDT", widening)
-        self.assertIn("No open trades", widening)
+        self.assertIn("Open trades No open trades", widening)
         self.assertIn("Paper balance $100.00", widening)
 
     def test_a_pilot_whose_state_file_cannot_be_read_shows_dashes_and_a_plain_message(self):
