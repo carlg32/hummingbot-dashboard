@@ -8571,8 +8571,16 @@ DRY_RUN_LIST_PATHS = {
     f"/1.0/instances/openrig-sandbox/files?path=/home/team/hummingbot/{slug}/data/dry_run/{slug}": slug
     for slug, _name in DRY_RUN_TABS
 }
-# Where a Strategy Lab pilot's own runner writes its records: its STATE_ROOT, <slug>/v1.
-PILOT_STATE_PULL_RE = re.compile(r"openrig-sandbox/home/hummingbot/data/dry_run/([a-z0-9-]+)/v1/([a-z.]+)")
+# Where a Strategy Lab pilot's own runner writes its records: its STATE_ROOT, <slug>/v<N>, one folder
+# per version, and the folder the page lists to find them.
+PILOT_STATE_PULL_RE = re.compile(r"openrig-sandbox/home/hummingbot/data/dry_run/([a-z0-9-]+)/(v[0-9]+)/([a-z.]+)")
+PILOT_LIST_PATHS = {
+    f"/1.0/instances/openrig-sandbox/files?path={root}" for run in server.STRATEGY_LAB_RUNS for root in run["roots"]
+}
+PILOT_STATE_LIST_RE = re.compile(r"/1\.0/instances/openrig-sandbox/files\?path=/home/hummingbot/data/dry_run/([a-z0-9-]+)")
+PILOT_STAGED_LIST_RE = re.compile(
+    r"/1\.0/instances/openrig-sandbox/files\?path=/home/team/hummingbot/([a-z0-9-]+)/data/dry_run/\1"
+)
 
 # Strategy Lab pilots' records at 9:33:40 AM Manila on Dec 25 (DRY_ROW_READ_AT), laid out as the pilots'
 # own runner writes them (Paper.save, _open and _close) with the cost arithmetic of their dry_run_engine.
@@ -9364,13 +9372,16 @@ class FakePracticeBox:
     v2; files["scanner"] is the scanner's v1), lists each one's version folders, and answers the
     practice box's docker inspect and top, by container, the way the box answers them.
 
-    pilots holds each Strategy Lab pilot's v1 records by slug. A pilot's runner writes them under
-    its own state root (pilot_in="state") and its staged code sits in the strategy's own folder
-    (pilot_in="staged"); only the folder named holds the records, and the other answers Not Found.
+    pilots holds each Strategy Lab pilot's v1 records by slug, and pilot_versions the records of
+    any version by slug then version name. A pilot's runner writes them under its own state root
+    (pilot_in="state") and its staged code sits in the strategy's own folder (pilot_in="staged");
+    only the folder named holds the records, and the other answers Not Found. Each root lists the
+    version folders it holds, and the staged root also lists a pilot_code version, a folder with
+    only its code, as an install leaves it. A root named in fail_lists fails when listed.
     processes is the practice box's `ps -eo args` listing, or None when the listing fails."""
 
     def __init__(self, files=None, fail_pulls=False, containers=None, pilots=None, pilot_in="state",
-                 processes=""):
+                 processes="", pilot_versions=None, pilot_code=None, fail_lists=()):
         if files is None:
             files = {
                 "session-breakout": {"state.json": DRY_RUN_STATE, "events.jsonl": DRY_RUN_EVENTS},
@@ -9384,8 +9395,12 @@ class FakePracticeBox:
         self.files = files
         self.containers = containers
         self.fail_pulls = fail_pulls
-        self.pilots = pilots or {}
+        self.pilots = {slug: {"v1": records} for slug, records in (pilots or {}).items()}
+        for slug, versions in (pilot_versions or {}).items():
+            self.pilots.setdefault(slug, {}).update(versions)
         self.pilot_in = pilot_in
+        self.pilot_code = pilot_code or {}
+        self.fail_lists = set(fail_lists)
         self.processes = processes
         self.calls = []
 
@@ -9411,13 +9426,29 @@ class FakePracticeBox:
         at_state = PILOT_STATE_PULL_RE.fullmatch(path)
         staged = DRY_RUN_PULL_RE.fullmatch(path)
         if at_state:
-            slug, version, name, home = at_state.group(1), "v1", at_state.group(2), "state"
+            slug, version, name, home = at_state.group(1), at_state.group(2), at_state.group(3), "state"
         elif staged and staged.group(1) in server.STRATEGY_LAB_BY_SLUG:
             slug, version, name, home = staged.group(1), staged.group(2), staged.group(3), "staged"
         else:
             return False, None
-        holds = home == self.pilot_in and version == "v1"
-        return True, self.pilots.get(slug, {}).get(name) if holds else None
+        holds = home == self.pilot_in and version in self.pilots.get(slug, {})
+        return True, self.pilots[slug][version].get(name) if holds else None
+
+    def pilot_listing(self, path):
+        """(True, the version folders a pilot's state root or staged root holds, or None when it
+        is not there) for a listing of a pilot's folder, (False, None) for any other path."""
+        at_state = PILOT_STATE_LIST_RE.fullmatch(path)
+        staged = PILOT_STAGED_LIST_RE.fullmatch(path)
+        if at_state and at_state.group(1) in server.STRATEGY_LAB_BY_SLUG:
+            slug, home = at_state.group(1), "state"
+        elif staged and staged.group(1) in server.STRATEGY_LAB_BY_SLUG:
+            slug, home = staged.group(1), "staged"
+        else:
+            return False, None
+        names = set(self.pilots.get(slug, {})) if home == self.pilot_in else set()
+        if home == "staged":
+            names |= set(self.pilot_code.get(slug, ()))
+        return True, sorted(names) or None
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
@@ -9430,6 +9461,13 @@ class FakePracticeBox:
 
         if "query" in argv:
             path = argv[argv.index("query") + 1]
+            in_pilot, folders = self.pilot_listing(path)
+            if in_pilot:
+                if self.fail_pulls or path.split("path=")[1] in self.fail_lists:
+                    return answer(1, err=b"Error: permission denied")
+                if folders is None:
+                    return answer(1, err=b"Error: Not Found")
+                return answer(0, json.dumps(folders).encode() + b"\n")
             if path != SCANNER_LIST_PATH and path not in DRY_RUN_LIST_PATHS:
                 raise AssertionError(f"listing outside the paper runs' records: {path}")
             if self.fail_pulls:
@@ -10187,7 +10225,7 @@ class DryRunsTest(unittest.TestCase):
                 elif verb[0] == "query":
                     # A records folder's list: with no --request, incus query sends a GET.
                     self.assertEqual(argv[incus + 1], "query")
-                    self.assertIn(argv[incus + 2], {SCANNER_LIST_PATH, *DRY_RUN_LIST_PATHS})
+                    self.assertIn(argv[incus + 2], {SCANNER_LIST_PATH, *DRY_RUN_LIST_PATHS, *PILOT_LIST_PATHS})
                     self.assertEqual(len(argv), incus + 3)
                 else:
                     self.assertEqual(verb, ["exec", "openrig-sandbox"])
@@ -12302,10 +12340,10 @@ class ScannerV3FollowersTest(unittest.TestCase):
                 continue
             match = re.fullmatch(r"openrig-sandbox/home/team/hummingbot/([a-z0-9-]+)/data/dry_run/\1/(v\d+)/.+", path)
             read.setdefault(match.group(1), set()).add(match.group(2))
-        # No pilot has started, so each is looked at for its state.json alone, in both of its folders.
-        self.assertEqual(pilots, {run["slug"]: ["state.json"] for run in server.STRATEGY_LAB_RUNS})
-        for slug in pilots:
-            self.assertEqual(read.pop(slug), {"v1"})
+        # No pilot has a version folder, so each is only listed, in both of its roots, and no file of it is pulled.
+        self.assertEqual(pilots, {})
+        listed_roots = [path for path in box.listed() if path.rsplit("/", 1)[1] in server.STRATEGY_LAB_BY_SLUG]
+        self.assertEqual(len(listed_roots), 2 * len(server.STRATEGY_LAB_RUNS))
         # Kalman SuperTrend's v4 is only looked at for its state.json, which is not there yet.
         self.assertEqual(read.pop("kalman-supertrend"), {"v4", "v3"})
         self.assertEqual(
@@ -12411,7 +12449,8 @@ class DryRunsOwnerReportTest(unittest.TestCase):
 
 # HUD-173 owner request: the owner's list of Strategy Lab paper pilots, each with the pair it trades.
 # The slugs are the strategies' folder names in hummingbot-strategies, where each pilot's runner
-# writes its records under <slug>/v1.
+# writes its records under <slug>/v<N>. The last five started overnight on Jan 1, 2027; their
+# slugs are the --strategy values of their 05-paper run scripts.
 OWNER_PILOTS = (
     ("force-led-cross", "Force-Led Cross", "SOL-USDT"),
     ("sanshinsei-three-judges", "Sanshinsei Three Judges", "XRP-USDT"),
@@ -12425,6 +12464,11 @@ OWNER_PILOTS = (
     ("nnfx-indicator-stack", "NNFX Indicator Stack", "XRP-USDT"),
     ("value-area-80rule", "Value-Area 80% Rule", "SOL-USDT"),
     ("obv-led-macd-cross", "OBV-Led MACD Cross (variant)", "SOL-USDT"),
+    ("aroon-extreme-eom", "Aroon Extreme + EMV Lead", "SOL-USDT"),
+    ("cci-led-mfi-cross", "CCI-Led MFI Cross", "ETH-USDT"),
+    ("ichimoku-tenkan-kijun-chikou", "Ichimoku Tenkan/Kijun + Chikou Span Cross", "SOL-USDT"),
+    ("stochastic-ultimate-osc", "Stochastic + Ultimate Oscillator Cross", "BNB-USDT"),
+    ("vortex-williams-r", "Vortex + Williams %R Cross", "XRP-USDT"),
 )
 PILOT_RUNNER_LINE = (
     "/opt/conda/envs/hummingbot/bin/python "
@@ -12443,6 +12487,13 @@ PILOT_STARTED = {
 # The practice box's listing with Force-Led Cross and Sanshinsei Three Judges running.
 PILOT_PROCESSES = "/sbin/docker-init -- sleep infinity\n" + "".join(
     PILOT_RUNNER_LINE.format(slug=slug) for slug in ("force-led-cross", "sanshinsei-three-judges")
+)
+# Signed Crowd's v1 after its restart on v2 (Jan 1, 2027): the run's record 2 h 20 min before the read,
+# frozen, with a balance of its own so a page that reads it shows it.
+PILOT_FROZEN_V1_STATE = FORCE_LED_CROSS_STATE.replace(
+    b'"last_tick_ts": 1798162409.6', b'"last_tick_ts": 1798154009.6',
+).replace(
+    b'"virtual_balance_usdt": "100.2040067310993137608234773"', b'"virtual_balance_usdt": "97.50"',
 )
 PILOT_FORBIDDEN_WORDS = ("/home/", "run_dry", "hb-paper-python", "--deadline", "openrig", "incus", "docker")
 
@@ -12477,11 +12528,11 @@ class StrategyLabPilotsTest(unittest.TestCase):
     def pills(self, rows):
         return {href.rsplit("/", 1)[1]: clean(row["pill"]) for href, row in rows.items()}
 
-    def test_pilots_are_the_owners_twelve_in_order_each_on_its_own_pair_and_folders(self):
+    def test_pilots_are_the_owners_seventeen_in_order_each_on_its_own_pair_and_roots(self):
         runs = server.STRATEGY_LAB_RUNS
         self.assertEqual([(run["slug"], run["name"], run["pair"]) for run in runs], list(OWNER_PILOTS))
         slugs = [run["slug"] for run in runs]
-        self.assertEqual(len(set(slugs)), 12)
+        self.assertEqual(len(set(slugs)), 17)
         # A slug is a folder name, a --strategy value and a page path, so it takes no other characters.
         self.assertTrue(all(re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug) for slug in slugs))
         self.assertEqual(set(slugs) & ({"scanner", "strategy-lab"} | set(server.DRY_RUN_BY_SLUG)), set())
@@ -12489,11 +12540,8 @@ class StrategyLabPilotsTest(unittest.TestCase):
             slug = run["slug"]
             with self.subTest(pilot=slug):
                 self.assertEqual(
-                    run["folders"],
-                    (
-                        f"/home/hummingbot/data/dry_run/{slug}/v1",
-                        f"/home/team/hummingbot/{slug}/data/dry_run/{slug}/v1",
-                    ),
+                    run["roots"],
+                    (f"/home/hummingbot/data/dry_run/{slug}", f"/home/team/hummingbot/{slug}/data/dry_run/{slug}"),
                 )
 
     def test_every_pilot_reads_not_started_until_its_state_json_exists(self):
@@ -12503,15 +12551,20 @@ class StrategyLabPilotsTest(unittest.TestCase):
         self.assertEqual(self.pills(rows), {slug: "Not started" for slug, _name, _pair in OWNER_PILOTS})
         for row in rows.values():
             self.assertEqual([clean(cell["text"]) for cell in row["cells"][1:7]], ["—"] * 6)
-        # Each pilot's state.json is looked for in both folders and nothing else is pulled, and
-        # the practice box's process list is not asked about while nothing has started.
+        # Both roots of each pilot are listed; the one version folder found, Force-Led Cross's v1
+        # holding only an events file, is looked at for its state.json alone, and nothing else is
+        # pulled, and the practice box's process list is not asked about while nothing has started.
         expected = []
         for slug, _name, _pair in OWNER_PILOTS:
             expected += [
-                f"openrig-sandbox/home/hummingbot/data/dry_run/{slug}/v1/state.json",
-                f"openrig-sandbox/home/team/hummingbot/{slug}/data/dry_run/{slug}/v1/state.json",
+                f"/1.0/instances/openrig-sandbox/files?path=/home/hummingbot/data/dry_run/{slug}",
+                f"/1.0/instances/openrig-sandbox/files?path=/home/team/hummingbot/{slug}/data/dry_run/{slug}",
             ]
-        self.assertEqual(self.pilot_pulls(), expected)
+        self.assertEqual([path for path in self.box.listed() if path.rsplit("/", 1)[1] in server.STRATEGY_LAB_BY_SLUG], expected)
+        self.assertEqual(
+            self.pilot_pulls(),
+            ["openrig-sandbox/home/hummingbot/data/dry_run/force-led-cross/v1/state.json"],
+        )
         self.assertEqual([call for call in self.box.calls if call[-3:] == ["ps", "-eo", "args"]], [])
         page = visible_text(server.dry_run_page("force-led-cross", snapshot))
         self.assertIn("Dry run has not started", page)
@@ -12543,7 +12596,7 @@ class StrategyLabPilotsTest(unittest.TestCase):
         self.assertEqual(clean(rows["/dry-runs/widening-break"]["meta"][1]), "None")
         # Flow-Led Flip's state.json is cut short: its figures are dashes, never zero.
         self.assertEqual(cells("flow-led-flip"), ["—"] * 6)
-        # The other eight have no files yet.
+        # The other thirteen have no files yet.
         for slug, _name, _pair in OWNER_PILOTS:
             if slug not in PILOT_STARTED:
                 with self.subTest(pilot=slug):
@@ -12551,7 +12604,7 @@ class StrategyLabPilotsTest(unittest.TestCase):
                     self.assertEqual(cells(slug), ["—"] * 6)
         # The totals add only the three pilots read: $100.20 + $100.00 + $100.00.
         self.assertIn(
-            "Strategy Lab pilots total</strong> &middot; 4 of 12 pilots started &middot; Paper balance $300.20 "
+            "Strategy Lab pilots total</strong> &middot; 4 of 17 pilots started &middot; Paper balance $300.20 "
             "&middot; Paper P&amp;L +$0.20 &middot; 1 closed trade &middot; 2 open positions "
             "&middot; 1 started but not read",
             markup,
@@ -12966,13 +13019,83 @@ class StrategyLabPilotsTest(unittest.TestCase):
         )
         flc = [path for path in self.pilot_pulls() if "/force-led-cross/" in path]
         self.assertEqual(
-            flc[:3],
+            flc[:2],
             [
-                "openrig-sandbox/home/hummingbot/data/dry_run/force-led-cross/v1/state.json",
                 "openrig-sandbox/home/team/hummingbot/force-led-cross/data/dry_run/force-led-cross/v1/state.json",
                 "openrig-sandbox/home/team/hummingbot/force-led-cross/data/dry_run/force-led-cross/v1/events.jsonl",
             ],
         )
+
+    # Owner request, Jan 1, 2027: a pilot restarted on a corrected version writes a new folder, v2,
+    # and leaves its v1 on disk, frozen; the page must read the newest version that has started.
+    def test_a_pilot_restarted_on_a_newer_version_is_read_from_that_version_alone(self):
+        versions = {
+            "signed-crowd": {
+                "v1": {"state.json": PILOT_FROZEN_V1_STATE, "events.jsonl": FORCE_LED_CROSS_EVENTS},
+                "v2": PILOT_STARTED["force-led-cross"],
+            },
+            "force-led-cross": {"v2": PILOT_STARTED["force-led-cross"]},
+        }
+        runner = PILOT_RUNNER_LINE.replace("/v1/", "/v2/").replace("--version v1", "--version v2")
+        processes = "".join(runner.format(slug=slug) for slug in versions)
+        snapshot = self.snapshot(box=FakePracticeBox(pilot_versions=versions, processes=processes))
+        figures = ["+$0.20", "$100.00", "$100.20", "1", "Short −$0.02", "6d 14h left of 7 days"]
+        lab = lab_rows(self.dashboard(snapshot))
+        tab = lab_rows(server.strategy_lab_page(snapshot, built_at=time.monotonic()))
+        for slug in versions:
+            for where, rows in (("dashboard", lab), ("strategy lab tab", tab)):
+                with self.subTest(pilot=slug, page=where):
+                    row = rows[f"/dry-runs/{slug}"]
+                    self.assertEqual(clean(row["pill"]), "Running")
+                    # The tab reads the clock itself, so its time left is not compared.
+                    shown = [clean(cell["text"]) for cell in row["cells"][1:7]]
+                    self.assertEqual(shown[:5], figures[:5])
+                    self.assertEqual(clean(row["meta"][0]), "Strategy Lab pilot · Run v2 · SOL-USDT")
+            with self.subTest(pilot=slug, page="pilot page"):
+                card = self.pilot_card(snapshot, slug)
+                self.assertEqual(
+                    [tag.text() for tag in card.find("div", cls="tags")[0].children if isinstance(tag, TreeNode)],
+                    ["Running", "Paper", "Run v2"],
+                )
+                self.assertNotIn("$97.50", card.text())
+        # The frozen v1 is never read, so nothing of it shows. A pilot with no version folder reads
+        # Not started and names no run.
+        self.assertEqual([path for path in self.pilot_pulls() if "/signed-crowd/v1/" in path], [])
+        self.assertIn("2 of 17 pilots started", self.dashboard(snapshot))
+        idle = lab["/dry-runs/vortex-williams-r"]
+        self.assertEqual(clean(idle["pill"]), "Not started")
+        self.assertEqual(clean(idle["meta"][0]), "Strategy Lab pilot · XRP-USDT")
+
+    def test_a_newer_folder_with_no_state_json_does_not_hide_the_version_still_running(self):
+        box = FakePracticeBox(
+            pilot_versions={"signed-crowd": {"v1": PILOT_STARTED["force-led-cross"]}},
+            pilot_code={"signed-crowd": ["v2"]},
+            processes=PILOT_RUNNER_LINE.format(slug="signed-crowd"),
+        )
+        snapshot = self.snapshot(box=box)
+        row = lab_rows(self.dashboard(snapshot))["/dry-runs/signed-crowd"]
+        self.assertEqual(clean(row["pill"]), "Running")
+        self.assertEqual(clean(row["meta"][0]), "Strategy Lab pilot · Run v1 · SOL-USDT")
+        # The staged v2, holding only code, is looked at for its state.json and passed over.
+        self.assertEqual(
+            [path.split("/dry_run/")[1] for path in self.pilot_pulls() if "/signed-crowd/" in path][:2],
+            ["signed-crowd/v2/state.json", "signed-crowd/v1/state.json"],
+        )
+
+    def test_a_pilot_whose_version_folders_cannot_be_listed_is_unread_and_never_not_started(self):
+        box = FakePracticeBox(
+            fail_lists={"/home/hummingbot/data/dry_run/signed-crowd"}, processes=PILOT_PROCESSES,
+            pilots={"force-led-cross": PILOT_STARTED["force-led-cross"]},
+        )
+        snapshot = self.snapshot(box=box)
+        rows = lab_rows(self.dashboard(snapshot))
+        crowd = rows["/dry-runs/signed-crowd"]
+        self.assertNotEqual(clean(crowd["pill"]), "Not started")
+        self.assertEqual([clean(cell["text"]) for cell in crowd["cells"][1:6]], ["—"] * 5)
+        self.assertIn("Dry-run file not read", crowd["meta"])
+        self.assertEqual(clean(rows["/dry-runs/force-led-cross"]["pill"]), "Running")
+        self.assertEqual(clean(rows["/dry-runs/widening-break"]["pill"]), "Not started")
+        self.assertIn("The dry-run file was not read", visible_text(server.dry_run_page("signed-crowd", snapshot)))
 
     def test_pilots_are_read_with_file_pulls_and_one_process_listing_and_nothing_is_changed(self):
         self.snapshot(PILOT_STARTED, processes=PILOT_PROCESSES)
@@ -13030,13 +13153,13 @@ class StrategyLabPilotsTest(unittest.TestCase):
             server.PAGE_STATE["dryruns"].update(runs=snapshot, problem="", built_at=time.monotonic())
             body = get("/dry-runs/strategy-lab")
             self.assertEqual(parse_shell(body).heading, "Strategy Lab")
-            self.assertEqual(len(lab_rows(body)), 12)
+            self.assertEqual(len(lab_rows(body)), 17)
             for slug, name, _pair in OWNER_PILOTS:
                 path = f"/dry-runs/{slug}"
                 body = get(path)
                 self.assertEqual(parse_shell(body).heading, name, path)
                 self.assertIn(f'<article class="card btc-card dry-card" data-style="dry" data-run="{slug}">', body.decode())
-            self.assertEqual(len(lab_rows(get("/"))), 12)
+            self.assertEqual(len(lab_rows(get("/"))), 17)
 
 
 class FakeServer:

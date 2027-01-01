@@ -199,13 +199,13 @@ def retired_versions(slug: str) -> frozenset[str]:
     return STRATEGY_BY_SLUG[slug]["retired_versions"]
 
 
-# Strategy Lab paper pilots: standalone single-pair v1 runners, not the scanner's followers.
+# Strategy Lab paper pilots: standalone single-pair runners, not the scanner's followers.
 # Each is one row of this table, in the order the Strategy Lab tab and the Dashboard list them,
 # and the table is the only place that names them: the strategies repo that decides which
 # pilots exist is private, so the page holds no copy of it and no credential for it. Slug, name
 # and pair mirror each strategy's merged 05-paper stage (its install script's folder name, its
 # run config and its controller's trading pair); adding a pilot is one line here, and it shows
-# Not started until its state.json exists. A slug is a folder name in the practice box and a
+# Not started until a version folder holds its state.json. A slug is a folder name in the practice box and a
 # --strategy value on its runner's command line, so it stays lowercase letters, digits and dashes.
 STRATEGY_LAB_SLUG = "strategy-lab"
 STRATEGY_LAB_NAME = "Strategy Lab"
@@ -223,15 +223,26 @@ STRATEGY_LAB_PILOTS = (
     {"slug": "nnfx-indicator-stack", "name": "NNFX Indicator Stack", "pair": "XRP-USDT"},
     {"slug": "value-area-80rule", "name": "Value-Area 80% Rule", "pair": "SOL-USDT"},
     {"slug": "obv-led-macd-cross", "name": "OBV-Led MACD Cross (variant)", "pair": "SOL-USDT"},
+    {"slug": "aroon-extreme-eom", "name": "Aroon Extreme + EMV Lead", "pair": "SOL-USDT"},
+    {"slug": "cci-led-mfi-cross", "name": "CCI-Led MFI Cross", "pair": "ETH-USDT"},
+    {
+        "slug": "ichimoku-tenkan-kijun-chikou",
+        "name": "Ichimoku Tenkan/Kijun + Chikou Span Cross",
+        "pair": "SOL-USDT",
+    },
+    {"slug": "stochastic-ultimate-osc", "name": "Stochastic + Ultimate Oscillator Cross", "pair": "BNB-USDT"},
+    {"slug": "vortex-williams-r", "name": "Vortex + Williams %R Cross", "pair": "XRP-USDT"},
 )
 # A pilot's runner (run_dry.py) writes state.json, events.jsonl and trades.jsonl under its
-# STATE_ROOT, /home/hummingbot/data/dry_run, in <slug>/v1: state.json and events.jsonl were seen
-# there live with Apex 941 Failed Breakdown on Dec 31, 2026. Its staged code sits under
+# STATE_ROOT, /home/hummingbot/data/dry_run, in <slug>/v<N>: state.json and events.jsonl were seen
+# there live with Apex 941 Failed Breakdown on Dec 31, 2026. A pilot restarted on a corrected
+# version starts a new folder and leaves the old one on disk, frozen (Signed Crowd and Force-Led
+# Cross run in v2 beside their v1), so the page lists the version folders and reads the newest
+# one that holds a state.json, as it does for the scanner. Its staged code sits under
 # DRY_RUN_ROOT, where the old strategies keep their records, but for a pilot that folder holds
-# only code. Both folders are still tried in this order and the first with a state.json is the
-# run, so a pilot staged some other way is found at the cost of one more pull while it has not
-# started.
-DRY_RUN_PILOT_STATE = "/home/hummingbot/data/dry_run/{slug}/v1"
+# only code. Both roots are still listed and the newest version with a state.json in either is
+# the run, the state root first on a tie, so a pilot staged some other way is found.
+DRY_RUN_PILOT_STATE_ROOT = "/home/hummingbot/data/dry_run/{slug}"
 DRY_RUN_PILOT_PROCESS = "run_dry.py"
 
 
@@ -239,7 +250,8 @@ def pilot_run(row: dict) -> dict:
     """One Strategy Lab pilot laid out as a run the Paper run card and the Dashboard row read.
 
     It has no container: its runner is a plain process in the practice box, so the card shows
-    no container, script, settings or records folder, only what the run itself says.
+    no container, script, settings or records folder, only what the run itself says. Its version
+    is the newest one found on each snapshot; v1 stands in until a version folder says otherwise.
     """
     slug = row["slug"]
     return {
@@ -248,10 +260,7 @@ def pilot_run(row: dict) -> dict:
         "version": "v1",
         "pair": row["pair"],
         "standalone": True,
-        "folders": (
-            DRY_RUN_PILOT_STATE.format(slug=slug),
-            f"{DRY_RUN_ROOT.format(slug=slug)}/v1",
-        ),
+        "roots": (DRY_RUN_PILOT_STATE_ROOT.format(slug=slug), DRY_RUN_ROOT.format(slug=slug)),
         "container": None,
         "folder": "",
         "script": None,
@@ -3801,14 +3810,42 @@ def read_dry_run_files(folder: str) -> dict:
     }
 
 
-def read_pilot_files(run: dict) -> dict:
-    """One Strategy Lab pilot's files, read only, from the first of its folders that holds a
-    state.json; a pilot with no state.json in any of them has not started."""
-    for folder in run["folders"]:
-        reading = read_dry_run_files(folder)
-        if reading.get("started") is not False:
-            return reading
-    return {"read": False, "started": False}
+def pilot_version_folders(run: dict) -> tuple[list[tuple[str, str]], bool]:
+    """(version, folder) for every version folder of one pilot, newest version first, and whether
+    every root could be listed.
+
+    Both roots are listed and merged, the state root ahead of the staged one for the same version.
+    """
+    found = []
+    listed = True
+    for root in run["roots"]:
+        listing, names = version_folders(root)
+        listed = listed and listing != "failed"
+        found += [(name, f"{root}/{name}") for name in names]
+    found.sort(key=lambda item: int(item[0][1:]), reverse=True)
+    return found, listed
+
+
+def read_pilot_files(run: dict) -> tuple[str, dict]:
+    """One Strategy Lab pilot's newest started version and that version's files, read only.
+
+    The version folders are tried newest first and the walk stops at the first that holds a
+    state.json, so an older version's records (a v1 left frozen by a restart on v2) are never
+    pulled once a newer one runs, and a newer folder holding only its code does not hide the
+    version still running. A pilot with no state.json in any folder has not started, and shows the
+    newest folder's version, else v1. A root that could not be listed says nothing, so a pilot
+    with no started version in the others is unread, never Not started.
+    """
+    folders, listed = pilot_version_folders(run)
+    versions = {folder: version for version, folder in folders}
+    folder, paper, started = newest_started_version(
+        [path for _version, path in folders], frozenset(), read_dry_run_files,
+    )
+    if started:
+        return versions[folder], paper
+    if not listed:
+        return run["version"], {"read": False}
+    return (versions[folder] if folder else run["version"]), {"read": False, "started": False}
 
 
 def parse_pilot_processes(text: str) -> set[str]:
@@ -3863,12 +3900,13 @@ def dry_run_pilot_bot(running: set[str] | None, slug: str, paper: dict, read_ms:
     return "stopped"
 
 
-def dry_run_pilot_entry(run: dict, paper: dict, read_ms: int, running: set[str] | None) -> dict:
-    """One pilot's snapshot entry from its files, read at read_ms, and the box's process list."""
+def dry_run_pilot_entry(run: dict, version: str, paper: dict, read_ms: int, running: set[str] | None) -> dict:
+    """One pilot's snapshot entry from its newest version's files, read at read_ms, and the box's
+    process list."""
     started = paper.get("started") is not False
     return {
         "slug": run["slug"],
-        "version": run["version"],
+        "version": version,
         "read_ms": read_ms,
         "paper": paper,
         "bot": dry_run_pilot_bot(running, run["slug"], paper, read_ms) if started else "unknown",
@@ -3886,13 +3924,13 @@ def build_strategy_lab() -> dict:
     readings = {}
     for run in STRATEGY_LAB_RUNS:
         try:
-            paper = read_pilot_files(run)
+            version, paper = read_pilot_files(run)
         except Exception as exc:
             logger.warning("dry-run pilot file read failed: %s", type(exc).__name__)
-            paper = {"read": False}
-        readings[run["slug"]] = (paper, int(time.time() * 1000))
+            version, paper = run["version"], {"read": False}
+        readings[run["slug"]] = (version, paper, int(time.time() * 1000))
     running = None
-    if any(paper.get("started") is not False for paper, _read_ms in readings.values()):
+    if any(paper.get("started") is not False for _version, paper, _read_ms in readings.values()):
         running = dry_run_pilot_processes()
     return {
         run["slug"]: dry_run_pilot_entry(run, *readings[run["slug"]], running)
@@ -7460,7 +7498,9 @@ def strategy_lab_section(
         parts.append(
             dry_run_row_html(
                 run["slug"], run["name"], tile,
-                f"Strategy Lab pilot &middot; {html.escape(pair or DRY_RUN_NO_COIN)}",
+                "Strategy Lab pilot"
+                + (f" &middot; Run {html.escape(tile['version'])}" if tile["started"] else "")
+                + f" &middot; {html.escape(pair or DRY_RUN_NO_COIN)}",
                 "Open trades",
             )
         )
@@ -11656,7 +11696,7 @@ def pilot_card(run: dict, entry: dict, market: dict, now_ms: int | None = None) 
         '<header class="btc-head"><div class="btc-id">'
         f'<h2>{html.escape(run["name"])}</h2>'
         f'<div class="tags"><span class="pill {tile["state_class"]} dry-state">{html.escape(tile["state"])}</span>'
-        f'<span class="chip chip-paper">Paper</span><span class="chip">Run {html.escape(run["version"])}</span></div>'
+        f'<span class="chip chip-paper">Paper</span><span class="chip">Run {html.escape(tile["version"])}</span></div>'
         f'<div class="btc-venue"><b>{html.escape(DRY_RUN_VENUE)}</b>'
         f'<span class="pair">{html.escape(pair or DRY_RUN_NO_COIN)}</span></div>'
         "</div>" + dry_run_price_block(latest, price, coin) + "</header>"
