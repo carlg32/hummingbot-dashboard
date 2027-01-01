@@ -238,6 +238,7 @@ STRATEGY_LAB_PILOTS = (
     {"slug": "zeiierman-vwap-structure", "name": "Zeiierman VWAP Structure", "pair": "SOL-USDT"},
     {"slug": "reaction-level-matrix", "name": "Reaction Level Matrix", "pair": "XRP-USDT"},
     {"slug": "adaptive-momentum-classifier", "name": "Adaptive Momentum Classifier", "pair": "SOL-USDT"},
+    {"slug": "adaptive-spectral-forecast", "name": "Adaptive Spectral Forecast", "pair": "SOL-USDT"},
     # Staged and not launched until about Jan 10, 2027: it reads Not started until its state.json appears.
     {"slug": "residual-halt", "name": "Residual Halt", "pair": "ETH-USDT"},
 )
