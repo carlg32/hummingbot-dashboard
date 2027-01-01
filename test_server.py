@@ -12449,8 +12449,9 @@ class DryRunsOwnerReportTest(unittest.TestCase):
 
 # HUD-173 owner request: the owner's list of Strategy Lab paper pilots, each with the pair it trades.
 # The slugs are the strategies' folder names in hummingbot-strategies, where each pilot's runner
-# writes its records under <slug>/v<N>. The last five started overnight on Jan 1, 2027; their
-# slugs are the --strategy values of their 05-paper run scripts.
+# writes its records under <slug>/v<N>. The five before the last started overnight on Jan 1, 2027 and
+# the four after them the next morning; their slugs are the --strategy values of their 05-paper run
+# scripts. Residual Halt is staged and deliberately not launched until about Jan 10, 2027.
 OWNER_PILOTS = (
     ("force-led-cross", "Force-Led Cross", "SOL-USDT"),
     ("sanshinsei-three-judges", "Sanshinsei Three Judges", "XRP-USDT"),
@@ -12469,6 +12470,11 @@ OWNER_PILOTS = (
     ("ichimoku-tenkan-kijun-chikou", "Ichimoku Tenkan/Kijun + Chikou Span Cross", "SOL-USDT"),
     ("stochastic-ultimate-osc", "Stochastic + Ultimate Oscillator Cross", "BNB-USDT"),
     ("vortex-williams-r", "Vortex + Williams %R Cross", "XRP-USDT"),
+    ("inside-trail-pullback", "Inside-Trail Pullback", "ETH-USDT"),
+    ("htf-sweep-cisd", "HTF Sweep CISD", "XRP-USDT"),
+    ("directed-release", "Directed Release", "BNB-USDT"),
+    ("zeiierman-vwap-structure", "Zeiierman VWAP Structure", "SOL-USDT"),
+    ("residual-halt", "Residual Halt", "ETH-USDT"),
 )
 PILOT_RUNNER_LINE = (
     "/opt/conda/envs/hummingbot/bin/python "
@@ -12528,11 +12534,11 @@ class StrategyLabPilotsTest(unittest.TestCase):
     def pills(self, rows):
         return {href.rsplit("/", 1)[1]: clean(row["pill"]) for href, row in rows.items()}
 
-    def test_pilots_are_the_owners_seventeen_in_order_each_on_its_own_pair_and_roots(self):
+    def test_pilots_are_the_owners_twenty_two_in_order_each_on_its_own_pair_and_roots(self):
         runs = server.STRATEGY_LAB_RUNS
         self.assertEqual([(run["slug"], run["name"], run["pair"]) for run in runs], list(OWNER_PILOTS))
         slugs = [run["slug"] for run in runs]
-        self.assertEqual(len(set(slugs)), 17)
+        self.assertEqual(len(set(slugs)), 22)
         # A slug is a folder name, a --strategy value and a page path, so it takes no other characters.
         self.assertTrue(all(re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug) for slug in slugs))
         self.assertEqual(set(slugs) & ({"scanner", "strategy-lab"} | set(server.DRY_RUN_BY_SLUG)), set())
@@ -12596,7 +12602,7 @@ class StrategyLabPilotsTest(unittest.TestCase):
         self.assertEqual(clean(rows["/dry-runs/widening-break"]["meta"][1]), "None")
         # Flow-Led Flip's state.json is cut short: its figures are dashes, never zero.
         self.assertEqual(cells("flow-led-flip"), ["—"] * 6)
-        # The other thirteen have no files yet.
+        # The other eighteen have no files yet.
         for slug, _name, _pair in OWNER_PILOTS:
             if slug not in PILOT_STARTED:
                 with self.subTest(pilot=slug):
@@ -12604,7 +12610,7 @@ class StrategyLabPilotsTest(unittest.TestCase):
                     self.assertEqual(cells(slug), ["—"] * 6)
         # The totals add only the three pilots read: $100.20 + $100.00 + $100.00.
         self.assertIn(
-            "Strategy Lab pilots total</strong> &middot; 4 of 17 pilots started &middot; Paper balance $300.20 "
+            "Strategy Lab pilots total</strong> &middot; 4 of 22 pilots started &middot; Paper balance $300.20 "
             "&middot; Paper P&amp;L +$0.20 &middot; 1 closed trade &middot; 2 open positions "
             "&middot; 1 started but not read",
             markup,
@@ -12637,6 +12643,56 @@ class StrategyLabPilotsTest(unittest.TestCase):
                     [clean(cell["text"]) for cell in lab[href]["cells"][1:6]],
                     [clean(cell["text"]) for cell in row["cells"][1:6]],
                 )
+
+    def test_the_four_pilots_started_on_jan_1_show_live_and_residual_halt_reads_not_started(self):
+        # Zeiierman VWAP Structure (SOL) and HTF Sweep CISD (XRP) hold an open short, Inside-Trail
+        # Pullback (ETH) and Directed Release (BNB) are flat; all four ticked a few seconds before the read.
+        flat = WIDENING_BREAK_STATE.replace(b'"last_tick_ts": 1798140010.4', b'"last_tick_ts": 1798162409.6')
+        started = {
+            "inside-trail-pullback": {"state.json": flat},
+            "htf-sweep-cisd": {"state.json": SANSHINSEI_STATE},
+            "directed-release": {"state.json": flat},
+            "zeiierman-vwap-structure": {
+                "state.json": FORCE_LED_CROSS_STATE, "events.jsonl": FORCE_LED_CROSS_EVENTS,
+                "trades.jsonl": FORCE_LED_CROSS_TRADES,
+            },
+        }
+        processes = "".join(PILOT_RUNNER_LINE.format(slug=slug) for slug in started)
+        snapshot = self.snapshot(started, processes=processes)
+        markup = self.dashboard(snapshot)
+        rows = lab_rows(markup)
+        new_slugs = [*started, "residual-halt"]
+        self.assertEqual(list(rows)[-5:], [f"/dry-runs/{slug}" for slug in new_slugs])
+        self.assertEqual(list(lab_rows(server.strategy_lab_page(snapshot, built_at=time.monotonic())))[-5:], list(rows)[-5:])
+        cells = lambda slug: [clean(cell["text"]) for cell in rows[f"/dry-runs/{slug}"]["cells"][1:7]]
+        for slug, pair in (
+            ("inside-trail-pullback", "ETH-USDT"), ("htf-sweep-cisd", "XRP-USDT"),
+            ("directed-release", "BNB-USDT"), ("zeiierman-vwap-structure", "SOL-USDT"),
+        ):
+            with self.subTest(pilot=slug):
+                self.assertEqual(clean(rows[f"/dry-runs/{slug}"]["pill"]), "Running")
+                self.assertEqual(clean(rows[f"/dry-runs/{slug}"]["meta"][0]), f"Strategy Lab pilot · Run v1 · {pair}")
+        self.assertEqual(
+            cells("zeiierman-vwap-structure"),
+            ["+$0.20", "$100.00", "$100.20", "1", "Short −$0.02", "6d 14h left of 7 days"],
+        )
+        self.assertEqual(
+            cells("htf-sweep-cisd"),
+            ["No closed trade yet", "$100.00", "$100.00", "0", "Short −$0.28", "6d 14h left of 7 days"],
+        )
+        for slug in ("inside-trail-pullback", "directed-release"):
+            self.assertEqual(cells(slug)[:4], ["No closed trade yet", "$100.00", "$100.00", "0"])
+        # Residual Halt has no state.json yet: Not started with dashes, never a zero, and it is
+        # looked for in both roots but nothing of it is pulled.
+        self.assertEqual(clean(rows["/dry-runs/residual-halt"]["pill"]), "Not started")
+        self.assertEqual(cells("residual-halt"), ["—"] * 6)
+        self.assertEqual(clean(rows["/dry-runs/residual-halt"]["meta"][0]), "Strategy Lab pilot · ETH-USDT")
+        self.assertEqual([path for path in self.pilot_pulls() if "/residual-halt/" in path], [])
+        self.assertIn("4 of 22 pilots started", markup)
+        page = server.dry_run_page("residual-halt", snapshot)
+        self.assertIn("Dry run has not started", visible_text(page))
+        self.assertEqual(parse_shell(page).heading, "Residual Halt")
+        self.assertEqual(parse_shell(server.dry_run_page("zeiierman-vwap-structure", snapshot)).heading, "Zeiierman VWAP Structure")
 
     # HUD-178 owner request: a pilot's page follows the BTC Spot Directional layout, so every pilot is
     # tracked the same way. The fixtures are the pilots' records and Binance's candles of Dec 22 to 24.
@@ -13061,7 +13117,7 @@ class StrategyLabPilotsTest(unittest.TestCase):
         # The frozen v1 is never read, so nothing of it shows. A pilot with no version folder reads
         # Not started and names no run.
         self.assertEqual([path for path in self.pilot_pulls() if "/signed-crowd/v1/" in path], [])
-        self.assertIn("2 of 17 pilots started", self.dashboard(snapshot))
+        self.assertIn("2 of 22 pilots started", self.dashboard(snapshot))
         idle = lab["/dry-runs/vortex-williams-r"]
         self.assertEqual(clean(idle["pill"]), "Not started")
         self.assertEqual(clean(idle["meta"][0]), "Strategy Lab pilot · XRP-USDT")
@@ -13153,13 +13209,13 @@ class StrategyLabPilotsTest(unittest.TestCase):
             server.PAGE_STATE["dryruns"].update(runs=snapshot, problem="", built_at=time.monotonic())
             body = get("/dry-runs/strategy-lab")
             self.assertEqual(parse_shell(body).heading, "Strategy Lab")
-            self.assertEqual(len(lab_rows(body)), 17)
+            self.assertEqual(len(lab_rows(body)), 22)
             for slug, name, _pair in OWNER_PILOTS:
                 path = f"/dry-runs/{slug}"
                 body = get(path)
                 self.assertEqual(parse_shell(body).heading, name, path)
                 self.assertIn(f'<article class="card btc-card dry-card" data-style="dry" data-run="{slug}">', body.decode())
-            self.assertEqual(len(lab_rows(get("/"))), 17)
+            self.assertEqual(len(lab_rows(get("/"))), 22)
 
 
 class FakeServer:

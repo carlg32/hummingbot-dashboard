@@ -232,6 +232,12 @@ STRATEGY_LAB_PILOTS = (
     },
     {"slug": "stochastic-ultimate-osc", "name": "Stochastic + Ultimate Oscillator Cross", "pair": "BNB-USDT"},
     {"slug": "vortex-williams-r", "name": "Vortex + Williams %R Cross", "pair": "XRP-USDT"},
+    {"slug": "inside-trail-pullback", "name": "Inside-Trail Pullback", "pair": "ETH-USDT"},
+    {"slug": "htf-sweep-cisd", "name": "HTF Sweep CISD", "pair": "XRP-USDT"},
+    {"slug": "directed-release", "name": "Directed Release", "pair": "BNB-USDT"},
+    {"slug": "zeiierman-vwap-structure", "name": "Zeiierman VWAP Structure", "pair": "SOL-USDT"},
+    # Staged and not launched until about Jan 10, 2027: it reads Not started until its state.json appears.
+    {"slug": "residual-halt", "name": "Residual Halt", "pair": "ETH-USDT"},
 )
 # A pilot's runner (run_dry.py) writes state.json, events.jsonl and trades.jsonl under its
 # STATE_ROOT, /home/hummingbot/data/dry_run, in <slug>/v<N>: state.json and events.jsonl were seen
