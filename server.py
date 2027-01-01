@@ -236,6 +236,7 @@ STRATEGY_LAB_PILOTS = (
     {"slug": "htf-sweep-cisd", "name": "HTF Sweep CISD", "pair": "XRP-USDT"},
     {"slug": "directed-release", "name": "Directed Release", "pair": "BNB-USDT"},
     {"slug": "zeiierman-vwap-structure", "name": "Zeiierman VWAP Structure", "pair": "SOL-USDT"},
+    {"slug": "reaction-level-matrix", "name": "Reaction Level Matrix", "pair": "XRP-USDT"},
     # Staged and not launched until about Jan 10, 2027: it reads Not started until its state.json appears.
     {"slug": "residual-halt", "name": "Residual Halt", "pair": "ETH-USDT"},
 )
