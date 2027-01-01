@@ -240,6 +240,7 @@ STRATEGY_LAB_PILOTS = (
     {"slug": "adaptive-momentum-classifier", "name": "Adaptive Momentum Classifier", "pair": "SOL-USDT"},
     {"slug": "adaptive-spectral-forecast", "name": "Adaptive Spectral Forecast", "pair": "SOL-USDT"},
     {"slug": "trix-chande", "name": "TRIX + Chande Momentum", "pair": "BNB-USDT"},
+    {"slug": "breakout-pattern-setup", "name": "Breakout Pattern Setup", "pair": "XRP-USDT"},
     # Staged and not launched until about Jan 10, 2027: it reads Not started until its state.json appears.
     {"slug": "residual-halt", "name": "Residual Halt", "pair": "ETH-USDT"},
 )
