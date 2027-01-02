@@ -9505,6 +9505,16 @@ class FakePracticeBox:
             return answer(0, self.containers[container][0].encode())
         if "top" in argv:
             return answer(0, self.containers[argv[argv.index("top") + 1]][1].encode())
+        if "ps" in argv and argv[-1] == "{{.Names}}":
+            names = []
+            for name, (inspected, _top) in self.containers.items():
+                try:
+                    state = json.loads(inspected)
+                except ValueError:
+                    continue
+                if isinstance(state, dict) and state.get("Status") == "running":
+                    names.append(name)
+            return answer(0, ("\n".join(names) + "\n").encode() if names else b"")
         if argv[-3:] == ["ps", "-eo", "args"]:
             if self.processes is None:
                 return answer(1, err=b"Error: command not found")
@@ -10055,8 +10065,9 @@ class DryRunsTest(unittest.TestCase):
                 page = server.dry_run_page(slug, self.snapshot(box=box))
                 text = visible_text(page)
                 self.assertIn(
-                    f"Dry run has not started Paper run · {name} No container yet Bot not running Paper Run v1", text
+                    f"Dry run has not started Paper run · {name} No container yet Bot not running Paper", text
                 )
+                self.assertNotIn("Run v1", text)
                 self.assertNotIn("The dry-run file was not read", text)
                 self.assertEqual(section_text(page, "Start capital"), "Start capital — Dry run has not started")
                 self.assertEqual(section_text(page, "P&amp;L"), "P&L — Dry run has not started")
@@ -10080,8 +10091,9 @@ class DryRunsTest(unittest.TestCase):
                 page = server.dry_run_page(slug, self.snapshot(box=FakePracticeBox(containers=containers)))
                 text = visible_text(page)
                 self.assertIn(
-                    f"Dry run has not started Paper run · {name} Container exited Bot not running Paper Run v1", text
+                    f"Dry run has not started Paper run · {name} Container exited Bot not running Paper", text
                 )
+                self.assertNotIn("Run v1", text)
 
                 # The runner writes its first state.json: the next snapshot shows the run.
                 files = dict(FakePracticeBox().files)
@@ -10231,7 +10243,7 @@ class DryRunsTest(unittest.TestCase):
                     self.assertEqual(verb, ["exec", "openrig-sandbox"])
                     docker = argv[argv.index("--") + 1:]
                     self.assertEqual(docker[0], "docker")
-                    self.assertIn(docker[1], {"inspect", "top"})
+                    self.assertIn(docker[1], {"inspect", "top", "ps"})
         # Both builds inside ten minutes made one public, keyless request per timeframe: the daily
         # candles as before, and the Open Trades chart's 1h and 4h candles beside them, 31 days of each.
         self.assertEqual(
@@ -11519,6 +11531,110 @@ class DryRunsV1RemovedTest(unittest.TestCase):
                 self.assertEqual([clean(meta) for meta in row["meta"]], [])
 
 
+# HUD-203 (Jan 2, 2027): AMD Po3's v7 follower runs inside the existing container hb-amd-po3-v6
+# (Up 6 days), with no hb-amd-po3-v7 container built. Read at 07:23:03 UTC; its state ticked
+# 07:22:02 UTC with an open XRP-USDT long, and hb-amd-po3-v6's docker top holds the v7 marker.
+AMD_PO3_V7_READ_AT = 1798874583.0
+AMD_PO3_V6_INSPECT = (
+    '{"Status":"running","Running":true,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,'
+    '"Pid":2460208,"ExitCode":0,"Error":"","StartedAt":"2026-12-26T19:56:22.595483942Z",'
+    '"FinishedAt":"0001-01-01T00:00:00Z"}'
+)
+AMD_PO3_V7_TOP = (
+    "PID                 CMD\n"
+    "2460208             sleep infinity\n"
+    "3923907             /opt/conda/envs/hummingbot/bin/python "
+    "/home/hummingbot/data/dry_run/amd-po3/v7/code/run_follower.py --strategy amd-po3 "
+    "--version v7 --deadline 1799431248\n"
+)
+AMD_PO3_V7_STATE = json.dumps({
+    "state_schema": 1, "virtual_balance_usdt": "99.33", "deadline": 1799431248.0,
+    "last_tick_ts": 1798874522.0,
+    "open_position": {
+        "side": "BUY", "pair": "XRP-USDT", "entry_price": "0.7174", "qty": "27.8",
+        "entry_ts": 1798867800.0,
+    },
+}).encode()
+
+
+class DryRunsContainerLookupTest(unittest.TestCase):
+    """HUD-203 (Jan 2, 2027): a paper run's runner is found by its process marker across the
+    practice box's running containers, trying hb-<slug>-<version> first; the hosting container's
+    state is shown, and a fresh state.json tick keeps a runner not seen anywhere from reading as
+    stopped or No container yet. A not-started run or pilot has no Run v1 chip."""
+
+    def setUp(self):
+        server.reset_page_cache()
+        server.reset_dry_run_candles_cache()
+        self.addCleanup(server.reset_page_cache)
+        self.addCleanup(server.reset_dry_run_candles_cache)
+
+    def snapshot(self, box, read_at=AMD_PO3_V7_READ_AT):
+        with mock.patch.object(server.subprocess, "run", side_effect=box), \
+                mock.patch.object(server.urllib.request, "urlopen", side_effect=FakeKlines()), \
+                mock.patch.object(server.time, "time", return_value=read_at):
+            return server.build_dry_runs()
+
+    def test_amd_po3_v7_shows_running_in_the_container_that_holds_its_marker(self):
+        box = FakePracticeBox(
+            files={"amd-po3/v7": {"state.json": AMD_PO3_V7_STATE}},
+            containers={"hb-amd-po3-v6": (AMD_PO3_V6_INSPECT, AMD_PO3_V7_TOP)},
+        )
+        snapshot = self.snapshot(box)
+        page = server.dry_run_page("amd-po3", snapshot)
+        text = visible_text(page)
+        self.assertNotIn("No container yet", text)
+        self.assertNotIn("Bot not running", text)
+        # hb-amd-po3-v6 started 19:56 UTC on Dec 26: 3:56 AM Manila on Dec 27.
+        self.assertIn("AMD Po3 Container running since Dec 27, 3:56 AM Bot running Paper Run v7", text)
+        self.assertIn("Container hb-amd-po3-v6", text)
+        self.assertIn("XRP-USDT", text)
+        inspected = [argv[argv.index("container") + 1] for argv in box.calls if "inspect" in argv]
+        self.assertEqual(inspected, ["hb-amd-po3-v7", "hb-amd-po3-v6"])
+        row = dry_rows(server.dry_runs_row(snapshot, now_ms=int(AMD_PO3_V7_READ_AT * 1000)))
+        self.assertEqual(clean(row["/dry-runs/amd-po3"]["pill"]), "Running")
+
+    def test_a_fresh_tick_is_evidence_when_no_container_holds_the_marker(self):
+        fresh = {"state.json": AMD_PO3_V7_STATE}
+        old_state = json.loads(AMD_PO3_V7_STATE)
+        old_state["last_tick_ts"] = AMD_PO3_V7_READ_AT - 11 * 60
+        stale = {"state.json": json.dumps(old_state).encode()}
+        no_tick = json.loads(AMD_PO3_V7_STATE)
+        no_tick.pop("last_tick_ts")
+        missing = {"state.json": json.dumps(no_tick).encode()}
+        for case, files, reading in (
+            ("fresh tick", fresh, "fresh"),
+            ("stale tick", stale, "old"),
+            ("missing tick", missing, "old"),
+        ):
+            with self.subTest(case):
+                server.reset_dry_run_candles_cache()
+                box = FakePracticeBox(
+                    files={"amd-po3/v7": files},
+                    containers={"hb-session-breakout": (SESSION_INSPECT, SESSION_TOP)},
+                )
+                snapshot = self.snapshot(box)
+                page = visible_text(server.dry_run_page("amd-po3", snapshot))
+                row = dry_rows(server.dry_runs_row(snapshot, now_ms=int(AMD_PO3_V7_READ_AT * 1000)))
+                if reading == "fresh":
+                    self.assertNotIn("No container yet", page)
+                    self.assertIn("Container state unknown Bot running Paper Run v7", page)
+                    self.assertEqual(clean(row["/dry-runs/amd-po3"]["pill"]), "Running")
+                else:
+                    self.assertIn("No container yet", page)
+                    self.assertIn("Bot not running", page)
+                    self.assertEqual(clean(row["/dry-runs/amd-po3"]["pill"]), "Stopped")
+
+    def test_a_not_started_run_shows_no_run_chip(self):
+        box = FakePracticeBox(files={}, containers={})
+        snapshot = self.snapshot(box)
+        for slug in ("amd-po3", "session-breakout"):
+            with self.subTest(slug):
+                page = visible_text(server.dry_run_page(slug, snapshot))
+                self.assertIn("Dry run has not started", page)
+                self.assertNotIn("Run v1", page)
+
+
 # HUD-128 captain's ask (Dec 27): real readings from the practice box, pulled read only at
 # 5:02 PM Manila on Dec 27, seven seconds after scanner v3's check. Scanner v3's status.json and
 # config whole; its state.json with AMD Po3's two open trades and every strategy's results (its
@@ -12737,6 +12853,7 @@ class StrategyLabPilotsTest(unittest.TestCase):
         self.assertIn("11 of 42 pilots started", markup)
         page = server.dry_run_page("residual-halt", snapshot)
         self.assertIn("Dry run has not started", visible_text(page))
+        self.assertNotIn("Run v1", visible_text(page))
         self.assertEqual(parse_shell(page).heading, "Residual Halt")
         self.assertEqual(parse_shell(server.dry_run_page("zeiierman-vwap-structure", snapshot)).heading, "Zeiierman VWAP Structure")
 
