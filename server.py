@@ -103,9 +103,9 @@ def paper_run(slug: str, name: str, version: str = "v1") -> dict:
     A run has not started until its state.json exists, so a folder that is not there yet is
     pulled like any other and the card picks the run up once the runner writes the file.
 
-    v1 runs in the container hb-<slug>; a later version in its own, hb-<slug>-<version>, beside
-    it. Its runner is found by its records folder on the command line, since only v1's script
-    name is known; every runner in the box is started from <folder>/code.
+    v1 runs in the container hb-<slug>; a later version is expected in hb-<slug>-<version> beside
+    it, though a runner may live in any running container. Its runner is found by its records
+    folder on the command line; every runner in the box is started from <folder>/code.
     """
     first = version == "v1"
     folder = f"{DRY_RUN_ROOT.format(slug=slug)}/{version}"
@@ -116,7 +116,7 @@ def paper_run(slug: str, name: str, version: str = "v1") -> dict:
         "container": f"hb-{slug}" if first else f"hb-{slug}-{version}",
         "folder": folder,
         "script": "run_dry.py" if first else None,
-        "process": "run_dry.py" if first else f"/dry_run/{slug}/{version}/",
+        "process": f"/dry_run/{slug}/{version}/",
         "settings": f"config_{slug}_{version}.yml",
         "pair": DRY_RUN_PAIR if first else None,
     }
@@ -3993,11 +3993,8 @@ def dry_run_card_pair(run: dict, paper: dict) -> str | None:
     return run.get("pair")
 
 
-def dry_run_docker(container: str, process: str = "run_dry.py") -> dict:
-    """The container's state and whether its paper runner is running, from the practice box's Docker.
-
-    The runner is running when a command line in the container holds process.
-    """
+def dry_run_inspect_container(container: str) -> dict:
+    """One container's own state from the practice box's Docker, or missing or unknown."""
     try:
         inspected = subprocess.run(
             incus_argv(
@@ -4008,17 +4005,16 @@ def dry_run_docker(container: str, process: str = "run_dry.py") -> dict:
             capture_output=True,
             timeout=DRY_RUN_TIMEOUT,
         )
-        if inspected.returncode != 0 and "no such container" in (inspected.stderr or "").lower():
-            # A strategy listed before its container is built: not a failed read.
-            return {"container_state": {"status": "missing", "since_ms": None}, "bot": "not-running"}
-        container_state_now = parse_container_state(inspected.returncode, inspected.stdout)
     except (OSError, subprocess.SubprocessError):
-        container_state_now = {"status": "unknown", "since_ms": None}
-    status = container_state_now["status"]
-    if status == "unknown":
-        return {"container_state": container_state_now, "bot": "unknown"}
-    if status != "running":
-        return {"container_state": container_state_now, "bot": "not-running"}
+        return {"status": "unknown", "since_ms": None}
+    if inspected.returncode != 0 and "no such container" in (inspected.stderr or "").lower():
+        # A strategy listed before its container is built: not a failed read.
+        return {"status": "missing", "since_ms": None}
+    return parse_container_state(inspected.returncode, inspected.stdout)
+
+
+def dry_run_container_holds(container: str, process: str) -> bool | None:
+    """Whether a command line in the container holds process; None when its list could not be read."""
     try:
         top = subprocess.run(
             incus_argv(
@@ -4030,11 +4026,96 @@ def dry_run_docker(container: str, process: str = "run_dry.py") -> dict:
             timeout=DRY_RUN_TIMEOUT,
         )
     except (OSError, subprocess.SubprocessError):
-        return {"container_state": container_state_now, "bot": "unknown"}
+        return None
     if top.returncode != 0:
-        return {"container_state": container_state_now, "bot": "unknown"}
-    running = any(process in line for line in top.stdout.splitlines())
-    return {"container_state": container_state_now, "bot": "running" if running else "stopped"}
+        return None
+    return any(process in line for line in top.stdout.splitlines())
+
+
+def dry_run_running_containers() -> list[str] | None:
+    """The practice box's running container names, or None when Docker could not list them."""
+    try:
+        listing = subprocess.run(
+            incus_argv(
+                "exec", DRY_RUN_INSTANCE, "--mode", "non-interactive", "--",
+                "docker", "ps", "--format", "{{.Names}}",
+            ),
+            text=True,
+            capture_output=True,
+            timeout=DRY_RUN_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if listing.returncode != 0:
+        return None
+    return [name.strip() for name in listing.stdout.splitlines() if name.strip()]
+
+
+def dry_run_tick_is_fresh(paper: dict | None, read_ms: int | None) -> bool:
+    """Whether state.json's newest tick is within the stale limit of the file read, as pilots use it."""
+    if not isinstance(paper, dict) or paper.get("read") is not True:
+        return False
+    state = paper.get("state")
+    tick_ms = state.get("tick_ms") if isinstance(state, dict) else None
+    return (
+        tick_ms is not None
+        and isinstance(read_ms, int)
+        and read_ms - tick_ms <= DRY_RUN_STALE_AFTER_S * 1000
+    )
+
+
+def dry_run_docker(
+    container: str, process: str = "run_dry.py", paper: dict | None = None, read_ms: int | None = None,
+) -> dict:
+    """The hosting container's state and whether its paper runner is running, from the box's Docker.
+
+    The expected container is tried first; when it is missing or no command line there holds
+    process, every running container is tried for it, so a follower started inside an older
+    container is still found. A runner not seen anywhere is stopped only when state.json's newest
+    tick is old or missing; a fresh tick is the better evidence, as for the Strategy Lab pilots.
+    """
+    container_state_now = dry_run_inspect_container(container)
+    status = container_state_now["status"]
+    if status == "unknown":
+        return {"container_state": container_state_now, "bot": "unknown", "container": container}
+    primary_unread = False
+    if status == "running":
+        holds = dry_run_container_holds(container, process)
+        if holds is True:
+            return {"container_state": container_state_now, "bot": "running", "container": container}
+        primary_unread = holds is None
+    names = dry_run_running_containers()
+    if names is not None:
+        for name in names:
+            if name == container:
+                continue
+            if dry_run_container_holds(name, process) is True:
+                host_state = dry_run_inspect_container(name)
+                if host_state["status"] == "unknown":
+                    host_state = {"status": "running", "since_ms": None}
+                return {"container_state": host_state, "bot": "running", "container": name}
+    if primary_unread:
+        return {"container_state": container_state_now, "bot": "unknown", "container": container}
+    fresh = dry_run_tick_is_fresh(paper, read_ms)
+    if status == "missing":
+        if fresh:
+            return {
+                "container_state": {"status": "unknown", "since_ms": None},
+                "bot": "running",
+                "container": container,
+            }
+        return {"container_state": container_state_now, "bot": "not-running", "container": container}
+    if status == "running":
+        return {
+            "container_state": container_state_now,
+            "bot": "unknown" if fresh else "stopped",
+            "container": container,
+        }
+    return {
+        "container_state": container_state_now,
+        "bot": "not-running",
+        "container": container,
+    }
 
 
 def dry_run_symbol(pair: str | None) -> str | None:
@@ -4682,18 +4763,23 @@ def read_scanner_files() -> dict:
 def dry_run_entry(run: dict, paper: dict | None = None) -> dict:
     """One run's Docker state and files, read now; paper when its files are already read."""
     entry = {"slug": run["slug"], "version": run["version"]}
-    try:
-        entry.update(dry_run_docker(run["container"], run["process"]))
-    except Exception as exc:
-        logger.warning("dry-run container state failed: %s", type(exc).__name__)
-        entry.update({"container_state": {"status": "unknown", "since_ms": None}, "bot": "unknown"})
-    entry["read_ms"] = int(time.time() * 1000)
     if paper is None:
         try:
             paper = read_dry_run_files(run["folder"])
         except Exception as exc:
             logger.warning("dry-run file read failed: %s", type(exc).__name__)
             paper = {"read": False}
+    read_ms = int(time.time() * 1000)
+    try:
+        entry.update(dry_run_docker(run["container"], run["process"], paper, read_ms))
+    except Exception as exc:
+        logger.warning("dry-run container state failed: %s", type(exc).__name__)
+        entry.update({
+            "container_state": {"status": "unknown", "since_ms": None},
+            "bot": "unknown",
+            "container": run["container"],
+        })
+    entry["read_ms"] = read_ms
     entry["paper"] = paper
     return entry
 
@@ -11227,7 +11313,7 @@ def dry_run_card(
             f'{badge}<span class="pill {pill_class}">{html.escape(pill_text)}</span>'
             '<span class="chip chip-paper">Paper</span>'
         )
-    if version:
+    if version and started:
         tags += f'<span class="chip">Run {html.escape(version)}</span>'
 
     later = f' data-version="{html.escape(version)}"' if version and version != "v1" else ""
@@ -11310,7 +11396,8 @@ def dry_run_card(
             )
         else:
             parts.append(f'<section><h3>Records</h3><code>{html.escape(run["folder"])}</code></section>')
-        parts.append(f'<section class="ctr"><h3>Container</h3><code>{html.escape(run["container"])}</code></section>')
+        container_name = entry.get("container") or run["container"]
+        parts.append(f'<section class="ctr"><h3>Container</h3><code>{html.escape(container_name)}</code></section>')
         parts.append("</footer>")
     parts.append("</article>")
     return "".join(parts)
@@ -11722,7 +11809,9 @@ def pilot_card(run: dict, entry: dict, market: dict, now_ms: int | None = None) 
         '<header class="btc-head"><div class="btc-id">'
         f'<h2>{html.escape(run["name"])}</h2>'
         f'<div class="tags"><span class="pill {tile["state_class"]} dry-state">{html.escape(tile["state"])}</span>'
-        f'<span class="chip chip-paper">Paper</span><span class="chip">Run {html.escape(tile["version"])}</span></div>'
+        f'<span class="chip chip-paper">Paper</span>'
+        + (f'<span class="chip">Run {html.escape(tile["version"])}</span>' if tile["started"] else "")
+        + '</div>'
         f'<div class="btc-venue"><b>{html.escape(DRY_RUN_VENUE)}</b>'
         f'<span class="pair">{html.escape(pair or DRY_RUN_NO_COIN)}</span></div>'
         "</div>" + dry_run_price_block(latest, price, coin) + "</header>"
