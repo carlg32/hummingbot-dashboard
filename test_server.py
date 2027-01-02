@@ -12485,6 +12485,19 @@ OWNER_PILOTS = (
     ("breakout-pattern-setup", "Breakout Pattern Setup", "XRP-USDT"),
     ("coppock-bop", "Coppock Curve Signal-Line Cross + Balance of Power Lead", "BTC-USDT"),
     ("nexus-fusion-engine-ml", "Nexus Fusion Engine ML", "ETH-USDT"),
+    ("adaptive-fibonacci-trailing-system", "Adaptive Fibonacci Trailing System", "ETH-USDT"),
+    ("adaptive-ichimoku-nexus", "Adaptive Ichimoku Nexus", "SOL-USDT"),
+    ("auto-sr-channels", "Auto S/R Channels", "XRP-USDT"),
+    ("daily-volume-profile-pro", "Daily Volume Profile Pro", "XRP-USDT"),
+    ("ict-session-zones", "ICT Session Zones & Sweep Signals", "XRP-USDT"),
+    ("liquidity-trail-matrix", "Liquidity Trail Matrix", "BTC-USDT"),
+    ("meridian-flow", "Meridian Flow", "XRP-USDT"),
+    ("mirage-liquidity-sweep-pro", "Mirage Liquidity Sweep Pro", "BNB-USDT"),
+    ("phantom-trend-cloud", "Phantom Trend Cloud", "ETH-USDT"),
+    ("pulse-trend-radar", "Pulse Trend Radar", "XRP-USDT"),
+    ("self-aware-trend", "Self-Aware Trend System", "XRP-USDT"),
+    ("tg-session-map", "T&G Session Map opening-range breakout", "SOL-USDT"),
+    ("volume-weighted-sr-zones", "Volume-Weighted S/R Zones", "XRP-USDT"),
     ("residual-halt", "Residual Halt", "ETH-USDT"),
 )
 PILOT_RUNNER_LINE = (
@@ -12545,11 +12558,11 @@ class StrategyLabPilotsTest(unittest.TestCase):
     def pills(self, rows):
         return {href.rsplit("/", 1)[1]: clean(row["pill"]) for href, row in rows.items()}
 
-    def test_pilots_are_the_owners_twenty_nine_in_order_each_on_its_own_pair_and_roots(self):
+    def test_pilots_are_the_owners_forty_two_in_order_each_on_its_own_pair_and_roots(self):
         runs = server.STRATEGY_LAB_RUNS
         self.assertEqual([(run["slug"], run["name"], run["pair"]) for run in runs], list(OWNER_PILOTS))
         slugs = [run["slug"] for run in runs]
-        self.assertEqual(len(set(slugs)), 29)
+        self.assertEqual(len(set(slugs)), 42)
         # A slug is a folder name, a --strategy value and a page path, so it takes no other characters.
         self.assertTrue(all(re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug) for slug in slugs))
         self.assertEqual(set(slugs) & ({"scanner", "strategy-lab"} | set(server.DRY_RUN_BY_SLUG)), set())
@@ -12613,7 +12626,7 @@ class StrategyLabPilotsTest(unittest.TestCase):
         self.assertEqual(clean(rows["/dry-runs/widening-break"]["meta"][1]), "None")
         # Flow-Led Flip's state.json is cut short: its figures are dashes, never zero.
         self.assertEqual(cells("flow-led-flip"), ["—"] * 6)
-        # The other twenty-five have no files yet.
+        # The other thirty-eight have no files yet.
         for slug, _name, _pair in OWNER_PILOTS:
             if slug not in PILOT_STARTED:
                 with self.subTest(pilot=slug):
@@ -12621,7 +12634,7 @@ class StrategyLabPilotsTest(unittest.TestCase):
                     self.assertEqual(cells(slug), ["—"] * 6)
         # The totals add only the three pilots read: $100.20 + $100.00 + $100.00.
         self.assertIn(
-            "Strategy Lab pilots total</strong> &middot; 4 of 29 pilots started &middot; Paper balance $300.20 "
+            "Strategy Lab pilots total</strong> &middot; 4 of 42 pilots started &middot; Paper balance $300.20 "
             "&middot; Paper P&amp;L +$0.20 &middot; 1 closed trade &middot; 2 open positions "
             "&middot; 1 started but not read",
             markup,
@@ -12683,8 +12696,12 @@ class StrategyLabPilotsTest(unittest.TestCase):
         markup = self.dashboard(snapshot)
         rows = lab_rows(markup)
         new_slugs = [*started, "residual-halt"]
-        self.assertEqual(list(rows)[-12:], [f"/dry-runs/{slug}" for slug in new_slugs])
-        self.assertEqual(list(lab_rows(server.strategy_lab_page(snapshot, built_at=time.monotonic())))[-12:], list(rows)[-12:])
+        shown = [href for href in rows if href.rsplit("/", 1)[1] in set(new_slugs)]
+        self.assertEqual(shown, [f"/dry-runs/{slug}" for slug in new_slugs])
+        self.assertEqual(
+            [href for href in lab_rows(server.strategy_lab_page(snapshot, built_at=time.monotonic())) if href in shown],
+            shown,
+        )
         cells = lambda slug: [clean(cell["text"]) for cell in rows[f"/dry-runs/{slug}"]["cells"][1:7]]
         for slug, pair in (
             ("inside-trail-pullback", "ETH-USDT"), ("htf-sweep-cisd", "XRP-USDT"),
@@ -12717,7 +12734,7 @@ class StrategyLabPilotsTest(unittest.TestCase):
         self.assertEqual(cells("residual-halt"), ["—"] * 6)
         self.assertEqual(clean(rows["/dry-runs/residual-halt"]["meta"][0]), "Strategy Lab pilot · ETH-USDT")
         self.assertEqual([path for path in self.pilot_pulls() if "/residual-halt/" in path], [])
-        self.assertIn("11 of 29 pilots started", markup)
+        self.assertIn("11 of 42 pilots started", markup)
         page = server.dry_run_page("residual-halt", snapshot)
         self.assertIn("Dry run has not started", visible_text(page))
         self.assertEqual(parse_shell(page).heading, "Residual Halt")
@@ -13146,7 +13163,7 @@ class StrategyLabPilotsTest(unittest.TestCase):
         # The frozen v1 is never read, so nothing of it shows. A pilot with no version folder reads
         # Not started and names no run.
         self.assertEqual([path for path in self.pilot_pulls() if "/signed-crowd/v1/" in path], [])
-        self.assertIn("2 of 29 pilots started", self.dashboard(snapshot))
+        self.assertIn("2 of 42 pilots started", self.dashboard(snapshot))
         idle = lab["/dry-runs/vortex-williams-r"]
         self.assertEqual(clean(idle["pill"]), "Not started")
         self.assertEqual(clean(idle["meta"][0]), "Strategy Lab pilot · XRP-USDT")
@@ -13238,13 +13255,13 @@ class StrategyLabPilotsTest(unittest.TestCase):
             server.PAGE_STATE["dryruns"].update(runs=snapshot, problem="", built_at=time.monotonic())
             body = get("/dry-runs/strategy-lab")
             self.assertEqual(parse_shell(body).heading, "Strategy Lab")
-            self.assertEqual(len(lab_rows(body)), 29)
+            self.assertEqual(len(lab_rows(body)), 42)
             for slug, name, _pair in OWNER_PILOTS:
                 path = f"/dry-runs/{slug}"
                 body = get(path)
                 self.assertEqual(parse_shell(body).heading, name, path)
                 self.assertIn(f'<article class="card btc-card dry-card" data-style="dry" data-run="{slug}">', body.decode())
-            self.assertEqual(len(lab_rows(get("/"))), 29)
+            self.assertEqual(len(lab_rows(get("/"))), 42)
 
 
 class FakeServer:
